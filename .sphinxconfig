@@ -14,7 +14,8 @@
                      "fix/*",
                      "feature/*",
                      "chore/*",
-                     "release/*"
+                     "release/*",
+                     "crew/*"
                  ],
     "remotes":  [
                     "origin"

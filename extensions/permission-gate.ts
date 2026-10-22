@@ -2,16 +2,20 @@
  * Northernaut permission gate.
  *
  * Asks before a tool call that could do damage:
- * - bash/powershell: dangerous patterns, or Jev rates the command >= 30% destructive.
- *   Only a single plainly read-only command (no shell syntax, no writing options) skips Jev.
- * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob
- *   from risk-map.yml, or the defaults when there is no map, or lies outside the project.
+ * - bash/powershell, in this order:
+ *   1. crew roles (CREW_ROLE set) may never send work outside (git push, gh pr create, curl POST...): blocked.
+ *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
+ *   3. a plainly read-only command (no shell syntax, no writing options): allowed.
+ *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
+ *   5. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
+ * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
+ *   risk-map.yml (defaults when there is no map) or lies outside the project: ask.
  *
- * Fails closed: Jev unreachable -> ask; no UI (print/JSON mode) -> block.
+ * Fails closed: no UI (print/JSON mode, crew steps) -> anything that would ask is blocked.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isDangerous, isReadOnly, isTier2Path } from "./lib/gate-rules.ts";
+import { isDangerous, isOutbound, isReadOnly, isTier2Path, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -47,8 +51,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
+			const crewRole = process.env.CREW_ROLE;
+			if (crewRole && isOutbound(command)) {
+				return { block: true, reason: `crew ${crewRole} may not send work outside (the crew pushes after a human approves): ${command}` };
+			}
 			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
 			if (isReadOnly(command)) return undefined;
+			const tier2 = tier2PathsInCommand(ctx.cwd, command);
+			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);
