@@ -1,6 +1,6 @@
 ---
 name: release
-description: Prepares a SemVer release locally (risk check, changelog, version bump), stops for human approval, then pushes, merges, tags and deploys. Use when asked to cut, prepare or ship a release. Use when asked to cut, prepare or ship a release.
+description: Prepares a SemVer release locally (risk check, changelog, version bump), stops for human approval, then pushes, merges, tags and deploys. Use when asked to cut, prepare or ship a release.
 ---
 
 # Release
