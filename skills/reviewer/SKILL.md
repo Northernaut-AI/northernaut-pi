@@ -22,8 +22,8 @@ description: Reviews a diff against its ticket for correctness, tests, security,
 ## Review: <ticket / branch>
 Reviewer is not the author: yes | no (if no, stop here)
 Highest tier: 0 | 1 | 2
-Tests rerun: pass | fail - <command>
-Lint rerun: pass | fail - <command>
+Tests rerun: pass | fail | not run - <command or reason>
+Lint rerun: pass | fail | not run - <command or reason>
 
 Verdict: APPROVE | REQUEST CHANGES | NEEDS HUMAN
 
