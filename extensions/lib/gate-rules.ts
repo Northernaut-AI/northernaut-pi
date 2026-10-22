@@ -3,7 +3,7 @@
  * without Pi. See tests/gate-rules.test.ts. Lives in lib/ so Pi does not load it as an extension.
  */
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, globSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const DANGEROUS: RegExp[] = [
@@ -130,20 +130,94 @@ export function isTier2Path(cwd: string, raw: string): string | undefined {
 	return undefined;
 }
 
+/** Splits a shell command into words, honouring quotes. Operators (; | & < > ( )) end a word. */
+export function shellWords(command: string): string[] {
+	const words: string[] = [];
+	let cur = "";
+	let quote: string | undefined;
+	let inWord = false;
+	for (const c of command) {
+		if (quote) {
+			if (c === quote) quote = undefined;
+			else cur += c;
+		} else if (c === "'" || c === '"') {
+			quote = c;
+			inWord = true;
+		} else if (/[\s;|&<>()`]/.test(c)) {
+			if (inWord) words.push(cur);
+			cur = "";
+			inWord = false;
+		} else {
+			cur += c;
+			inWord = true;
+		}
+	}
+	if (inWord) words.push(cur);
+	return words;
+}
+
+/** Options whose value is free text, not a path (`git commit -m "update package.json"`). */
+const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--subject", "--description"]);
+
 /**
- * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`:
- * any token (or redirection target) that resolves to a Tier 2 path or lies outside the project.
+ * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
+ * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
+ * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
+ * so it is reported too: the gate asks rather than guesses.
  */
 export function tier2PathsInCommand(cwd: string, command: string): string[] {
-	const tokens = command
-		.split(/[\s;&|()<>`]+/)
-		.map((t) => t.replace(/^["']+|["']+$/g, "").replace(/^\d*>+/, ""))
-		.filter((t) => t && !t.startsWith("-") && !/^[a-z]+:\/\//i.test(t) && /[./\\]/.test(t));
+	const words = shellWords(command);
 	const hits = new Set<string>();
-	for (const t of tokens) {
-		if (t.includes("*") || t.includes("$")) continue;
-		const hit = isTier2Path(cwd, t);
-		if (hit && !hit.endsWith("(outside the project)")) hits.add(hit);
+	for (let i = 0; i < words.length; i++) {
+		let w = words[i];
+		if (TEXT_OPTIONS.has(w)) {
+			i++;
+			continue;
+		}
+		const eq = w.match(/^--?[\w-]+=(.+)$/);
+		if (eq) w = eq[1];
+		else if (w.startsWith("-")) continue;
+		if (!w || /^[a-z][\w+.-]*:\/\//i.test(w) || /^[\w.+-]+@[\w.-]+$/.test(w)) continue;
+		if (w.includes("$")) {
+			if (/[/\\]/.test(w)) hits.add(`${w} (path from a variable, cannot be checked)`);
+			continue;
+		}
+		if (!/[./\\]/.test(w)) continue;
+		if (/[*?[]/.test(w)) {
+			let matches: string[] = [];
+			try {
+				matches = globSync(w, { cwd });
+			} catch {
+				matches = [];
+			}
+			for (const m of matches.length ? matches : [w.replace(/[*?]/g, "x")]) {
+				const hit = isTier2Path(cwd, m);
+				if (hit) hits.add(hit);
+			}
+			continue;
+		}
+		const hit = isTier2Path(cwd, w);
+		if (hit) hits.add(hit);
 	}
 	return [...hits];
+}
+
+/**
+ * Commands that send work outside the machine. Crew roles (CREW_ROLE set) may never run them:
+ * the crew itself pushes, after a human approves.
+ */
+export const OUTBOUND: RegExp[] = [
+	/\bgit\s+(push|spush|send-email|request-pull)\b/i,
+	/\bgh\s+(pr|release|workflow|gist)\s+(create|merge|edit|close|reopen|comment|review|run|delete|upload)\b/i,
+	/\bgh\s+repo\s+(create|delete|edit|fork|rename|archive|sync)\b/i,
+	/\bgh\s+api\b.*(-X|--method)\s*(POST|PUT|PATCH|DELETE)\b/i,
+	/\bgh\s+api\b.*\s(-f|-F|--field|--raw-field|--input)\b/i,
+	/\b(curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b.*(\s-X\s*(POST|PUT|PATCH|DELETE)|\s(-d|--data\S*|-F|--form|--upload-file|-T|--post-data)\b|-Method\s+(Post|Put|Patch|Delete))/i,
+	/\b(npm|bun|pnpm|yarn)\s+publish\b/i,
+	/\b(vercel|railway|eas|netlify|fly|wrangler)\b/i,
+	/\bssh\b|\bscp\b|\brsync\b.*:/i,
+];
+
+export function isOutbound(command: string): boolean {
+	return OUTBOUND.some((p) => p.test(command));
 }
