@@ -12,6 +12,8 @@ Two tools, two jobs:
 
 If either one is missing on this machine, say so in one line and continue with the other. Never install either one yourself.
 
+**Impeccable's launcher** (`<impeccable skill dir>/scripts/impeccable`, or `impeccable.cmd` on a Windows shell without `sh`) runs Impeccable's engine and downloads it into `~/.impeccable/bin` the first time. If no engine is there yet, ask the user before the first launcher call. If they say no, or the launcher fails, use Impeccable's own fallback (read `PRODUCT.md` and `DESIGN.md` directly) and say the detector was not run.
+
 ## Which rules win
 
 1. The user's brief for this task.
@@ -30,11 +32,11 @@ If either one is missing on this machine, say so in one line and continue with t
 
 ## Review UI changes
 
-Use this with the `reviewer` skill on any diff that touches UI files.
+Use this with the `reviewer` skill on any diff that touches UI files. If a check cannot run (tool missing, download not approved), list it as "not run" and continue with the rest.
 
 1. Arc projects: run Arc's review loop (`mcp__arc__get_skill` with `checklist`), including its grep sweeps.
 2. Run Impeccable `audit` (technical: accessibility, performance, responsive) and, for new or redesigned screens, `critique`.
-3. Run the Impeccable detector on the changed files through the skill's launcher (`<impeccable skill dir>/scripts/impeccable detect --json <files>`). Exit 2 means findings.
+3. Run the Impeccable detector on the changed files through the launcher (`<launcher> detect --json <files>`; see "Impeccable's launcher" above). Exit 2 means findings.
 4. Report each finding as a review item with file:line. Detector findings are evidence, not proof: confirm before marking [must].
 
 ## Never
