@@ -129,3 +129,21 @@ export function isTier2Path(cwd: string, raw: string): string | undefined {
 	}
 	return undefined;
 }
+
+/**
+ * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`:
+ * any token (or redirection target) that resolves to a Tier 2 path or lies outside the project.
+ */
+export function tier2PathsInCommand(cwd: string, command: string): string[] {
+	const tokens = command
+		.split(/[\s;&|()<>`]+/)
+		.map((t) => t.replace(/^["']+|["']+$/g, "").replace(/^\d*>+/, ""))
+		.filter((t) => t && !t.startsWith("-") && !/^[a-z]+:\/\//i.test(t) && /[./\\]/.test(t));
+	const hits = new Set<string>();
+	for (const t of tokens) {
+		if (t.includes("*") || t.includes("$")) continue;
+		const hit = isTier2Path(cwd, t);
+		if (hit && !hit.endsWith("(outside the project)")) hits.add(hit);
+	}
+	return [...hits];
+}

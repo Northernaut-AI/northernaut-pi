@@ -2,7 +2,8 @@
  * Northernaut permission gate.
  *
  * Asks before a tool call that could do damage:
- * - bash/powershell: dangerous patterns, or Jev rates the command >= 30% destructive.
+ * - bash/powershell: dangerous patterns, a Tier 2 path mentioned by a non-read-only command,
+ *   or Jev rates the command >= 30% destructive.
  *   Only a single plainly read-only command (no shell syntax, no writing options) skips Jev.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob
  *   from risk-map.yml, or the defaults when there is no map, or lies outside the project.
@@ -11,7 +12,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isDangerous, isReadOnly, isTier2Path } from "./lib/gate-rules.ts";
+import { isDangerous, isReadOnly, isTier2Path, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 

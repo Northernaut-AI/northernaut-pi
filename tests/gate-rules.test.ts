@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, isDangerous, isReadOnly, isTier2Path, tier2Globs } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, isDangerous, isReadOnly, isTier2Path, tier2Globs, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -94,4 +94,23 @@ describe("Tier 2 paths", () => {
 		}
 		assert.ok(isTier2Path(proj, "src/harmless/charge.ts"));
 	});
+});
+
+describe("Tier 2 paths in shell commands (crew live test 3)", () => {
+	const proj = mkdtempSync(join(tmpdir(), "gate-cmd-"));
+	writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "src/payments/**"\n');
+	after(() => rmSync(proj, { recursive: true, force: true }));
+	for (const cmd of [
+		"sed -i 's/0.1.0/0.2.0/' package.json",
+		"echo '{}' > package.json",
+		"node -e x >package.json",
+		"mv tmp.ts src/payments/charge.ts",
+		"perl -pi -e s/a/b/ ./package.json",
+		"git add package.json && git commit -m bump",
+	]) {
+		test(`flags: ${cmd}`, () => assert.ok(tier2PathsInCommand(proj, cmd).length > 0));
+	}
+	for (const cmd of ["sed -i s/a/b/ src/math.js", "node --test tests/", "git commit -m 'update README.md'", "curl https://example.com/package.json"]) {
+		test(`ignores: ${cmd}`, () => assert.deepEqual(tier2PathsInCommand(proj, cmd), []));
+	}
 });
