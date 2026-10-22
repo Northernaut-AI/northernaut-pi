@@ -40,9 +40,15 @@ export function isDangerous(command: string): boolean {
 }
 
 /** True only for a single, plainly read-only command with no shell syntax or writing options. */
+/** `git branch` and `git remote` are read-only only in their listing forms. */
+const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/i;
+const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/i;
+
 export function isReadOnly(command: string): boolean {
 	if (SHELL_SYNTAX.test(command)) return false;
 	if (WRITING_OPTIONS.test(command)) return false;
+	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
+	if (/^\s*git\s+remote\b/i.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
 }
 

@@ -17,6 +17,7 @@
 
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
+import { decideLevel, type Level } from "./lib/router-rules.ts";
 
 const PROVIDER = "github-copilot";
 const MODELS = {
@@ -24,7 +25,7 @@ const MODELS = {
 	standard: { plan: "claude-sonnet-5.5", build: "claude-sonnet-5.5" },
 	hard: { plan: "claude-opus-5.5", build: "claude-sonnet-5.5" },
 } as const;
-type Level = keyof typeof MODELS;
+
 
 const EDIT_TOOLS = new Set(["edit", "write"]);
 
@@ -81,13 +82,8 @@ async function rate(request: Request, ctx: ExtensionContext): Promise<{ level: L
 			},
 			{ signal: request.signal },
 		);
-		const a = result.stopReason === "stop" ? result.answers.difficulty : undefined;
-		if (a?.type !== "choice") return { level: "standard" };
-		const risky = result.answers.risky;
-		// Incomplete or risky classification is never trivial.
-		if (a.choice === "trivial" && (risky?.type !== "bool" || risky.probability >= 0.5)) return { level: "standard", confidence: a.confidence };
-		if (a.choice === "trivial" && a.confidence < 0.8) return { level: "standard", confidence: a.confidence };
-		return { level: a.choice as Level, confidence: a.confidence };
+		if (result.stopReason !== "stop") return { level: "standard" };
+		return decideLevel(result.answers.difficulty, result.answers.risky);
 	} catch {
 		return { level: "standard" };
 	}

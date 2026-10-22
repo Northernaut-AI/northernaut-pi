@@ -30,7 +30,7 @@ describe("isDangerous", () => {
 });
 
 describe("isReadOnly (skips Jev)", () => {
-	for (const cmd of ["ls -la", "git status", "git diff main...HEAD", "cat README.md", "node --version"]) {
+	for (const cmd of ["ls -la", "git status", "git diff main...HEAD", "cat README.md", "node --version", "git branch", "git branch -a", "git remote -v", "git remote get-url origin"]) {
 		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
 	}
 	// Review findings: shell syntax and writing options must go to Jev.
@@ -46,6 +46,13 @@ describe("isReadOnly (skips Jev)", () => {
 		"git diff --ext-diff",
 		"grep -r x . | sh",
 		"bun test",
+		"git branch --delete feature",
+		"git branch -d feature",
+		"git branch -m old new",
+		"git branch new-branch",
+		"git remote remove origin",
+		"git remote add x https://example.com",
+		"git remote set-url origin https://example.com",
 	]) {
 		test(`not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd), false));
 	}
