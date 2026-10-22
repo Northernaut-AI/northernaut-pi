@@ -10,8 +10,8 @@ Install (personal, all projects):
 
 | Folder | What goes here | Phase |
 | --- | --- | --- |
-| `skills/` | planner, researcher, reproducer, fixer, reviewer, release, writer, doc-adr | 1 |
-| `prompts/` | /plan, /reproduce, /fix, /review, /release, /research | 1 |
+| `skills/` | planner, researcher, reproducer, fixer, reviewer, release, writer, doc-adr | 1 ✅ |
+| `prompts/` | /plan, /reproduce, /fix, /review, /release, /research | 1 ✅ |
 | `extensions/` | jev-router, permission-gate | 2 |
 | `extensions/` | /quality (12-point checklist scorer) | 3 |
 | `extensions/` | /improve (Harness2-style self-improvement, opens PRs only) | 5 |
