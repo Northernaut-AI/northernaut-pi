@@ -27,7 +27,7 @@ describe("gate handler behaviour (review round 2)", () => {
 	test("crew role: outbound commands are blocked outright", async () => {
 		process.env.CREW_ROLE = "worker";
 		try {
-			for (const cmd of ["git push origin crew/x", "git -C . push origin crew/x", "gh pr create --fill"]) {
+			for (const cmd of ["git push origin crew/x", "git -C . push origin crew/x", 'git -C "dir with spaces" push', "gh --repo o/r issue create --title x", "gh pr create --fill"]) {
 				const r = (await handler()(bash(cmd), ctx)) as { block?: boolean; reason?: string };
 				assert.equal(r?.block, true, cmd);
 				assert.match(r.reason ?? "", /may not send work outside/);
@@ -106,10 +106,22 @@ describe("isOutbound (crew roles)", () => {
 		"npm publish",
 		"vercel --prod",
 		"scp a host:/tmp",
+		// review round 3
+		'git -C "dir with spaces" push origin crew/x',
+		"git --work-tree . push origin crew/x",
+		"git --git-dir=.git push",
+		"env GIT_TRACE=1 git push",
+		"FOO=1 git push",
+		"/usr/bin/git push",
+		'bash -c "git push origin x"',
+		"gh --repo owner/repo issue create --title x",
+		"gh -R owner/repo pr merge 3",
+		"gh api repos/x/y/issues -XPOST",
+		"cd sub && git push",
 	]) {
 		test(`outbound: ${cmd}`, () => assert.equal(isOutbound(cmd), true));
 	}
-	for (const cmd of ["git commit -m x", "git fetch origin", "git -C . status", "gh pr view 3", "gh pr list", "gh issue list", "curl https://example.com", "npm test"]) {
+	for (const cmd of ["git commit -m x", "git fetch origin", "git -C . status", 'git -C "dir with spaces" log', "git commit -m \"push it later\"", "gh pr view 3", "gh pr list", "gh issue list", "gh --repo o/r issue list", "gh api repos/x/y", "curl https://example.com", "npm test"]) {
 		test(`local: ${cmd}`, () => assert.equal(isOutbound(cmd), false));
 	}
 });

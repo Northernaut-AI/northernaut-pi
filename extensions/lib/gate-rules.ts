@@ -207,14 +207,107 @@ export function tier2PathsInCommand(cwd: string, command: string): string[] {
  * Commands that send work outside the machine. Crew roles (CREW_ROLE set) may never run them:
  * the crew itself pushes, after a human approves.
  */
-/** git, allowing global options before the subcommand: `git -C . -c x=y push`. */
-const GIT = String.raw`\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--[\w-]+(?:=\S+)?|-[A-Za-z]))*\s+`;
+/** Splits a command line into simple commands at ; && || | & and newlines, honouring quotes. */
+export function shellSegments(command: string): string[][] {
+	const segments: string[][] = [];
+	let words: string[] = [];
+	let cur = "";
+	let quote: string | undefined;
+	let inWord = false;
+	const endWord = () => {
+		if (inWord) words.push(cur);
+		cur = "";
+		inWord = false;
+	};
+	const endSegment = () => {
+		endWord();
+		if (words.length) segments.push(words);
+		words = [];
+	};
+	for (const ch of command) {
+		if (quote) {
+			if (ch === quote) quote = undefined;
+			else cur += ch;
+		} else if (ch === "'" || ch === '"') {
+			quote = ch;
+			inWord = true;
+		} else if (/[;|&\n\r()]/.test(ch)) endSegment();
+		else if (/[\s<>]/.test(ch)) endWord();
+		else {
+			cur += ch;
+			inWord = true;
+		}
+	}
+	endSegment();
+	return segments;
+}
 
+const GIT_OUTBOUND = new Set(["push", "spush", "send-email", "request-pull"]);
+/** git global options that take a separate value. */
+const GIT_VALUE_OPTS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--list-cmds", "--attr-source"]);
+/** gh global options that take a separate value. */
+const GH_VALUE_OPTS = new Set(["-R", "--repo", "--hostname"]);
+const GH_WRITE_VERBS = new Set([
+	"create", "merge", "edit", "close", "reopen", "comment", "review", "delete", "upload", "run", "lock", "unlock",
+	"transfer", "pin", "unpin", "develop", "archive", "unarchive", "rename", "sync", "fork", "set", "add", "remove",
+	"cancel", "rerun", "enable", "disable", "ready", "revert", "update-branch",
+]);
+const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice"]);
+
+function commandName(word: string): string {
+	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.exe$/i, "").toLowerCase();
+}
+
+/** Index of the real command word, skipping VAR=x assignments and wrappers like env/command. */
+function commandIndex(words: string[]): number {
+	let i = 0;
+	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || (i > 0 && words[i].startsWith("-")))) i++;
+	return i;
+}
+
+/** First non-option word after the command, skipping options that take a value. */
+function subcommand(words: string[], from: number, valueOpts: Set<string>): number {
+	let i = from;
+	while (i < words.length && words[i].startsWith("-")) {
+		const opt = words[i].split("=")[0];
+		i += valueOpts.has(opt) && !words[i].includes("=") ? 2 : 1;
+	}
+	return i;
+}
+
+function segmentIsOutbound(words: string[]): boolean {
+	const ci = commandIndex(words);
+	const name = words[ci] ? commandName(words[ci]) : "";
+	if (name === "git") {
+		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
+		return GIT_OUTBOUND.has(words[si] ?? "");
+	}
+	if (name === "gh") {
+		const gi = subcommand(words, ci + 1, GH_VALUE_OPTS);
+		const group = words[gi] ?? "";
+		const rest = words.slice(gi + 1);
+		if (group === "api") {
+			return rest.some(
+				(w, k) =>
+					/^(-X|--method)=?["']?(POST|PUT|PATCH|DELETE)$/i.test(w) ||
+					/^-X(POST|PUT|PATCH|DELETE)$/i.test(w) ||
+					((w === "-X" || w === "--method") && /^(POST|PUT|PATCH|DELETE)$/i.test(rest[k + 1] ?? "")) ||
+					/^(-[fF]|--field|--raw-field|--input)(=|$)/.test(w) ||
+					/^-[fF]\S/.test(w),
+			);
+		}
+		const vi = subcommand(words, gi + 1, GH_VALUE_OPTS);
+		return GH_WRITE_VERBS.has(words[vi] ?? "");
+	}
+	return false;
+}
+
+/**
+ * Commands that send work outside the machine. Crew roles (CREW_ROLE set) may never run them:
+ * the crew itself pushes, after a human approves. git and gh are parsed (global options, quoted
+ * values, wrappers); other tools are matched by pattern.
+ */
 export const OUTBOUND: RegExp[] = [
-	new RegExp(GIT + String.raw`(push|spush|send-email|request-pull)\b`, "i"),
-	/\bgh\s+[\w-]+\s+(create|merge|edit|close|reopen|comment|review|delete|upload|run|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|sync|fork|set|add|remove|cancel|rerun|enable|disable)\b/i,
-	/\bgh\s+api\b.*(-X\s*|--method(?:=|\s+))["']?(POST|PUT|PATCH|DELETE)\b/i,
-	/\bgh\s+api\b.*\s(-[fF]|--field|--raw-field|--input)(\s|=|\S)/i,
 	/\b(curl|wget)\b.*(\s-X\s*["']?(POST|PUT|PATCH|DELETE)|\s--request(?:=|\s+)["']?(POST|PUT|PATCH|DELETE)|\s(-d|--data\S*|--json|-F|--form\S*|--upload-file|-T|--post-data|--post-file)(\s|=|$))/i,
 	/\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b.*-Method\s+["']?(Post|Put|Patch|Delete)/i,
 	/\b(npm|bun|pnpm|yarn)\s+publish\b/i,
@@ -222,6 +315,12 @@ export const OUTBOUND: RegExp[] = [
 	/\bssh\b|\bscp\b|\bsftp\b|\brsync\b.*:/i,
 ];
 
-export function isOutbound(command: string): boolean {
-	return OUTBOUND.some((p) => p.test(command));
+export function isOutbound(command: string, depth = 0): boolean {
+	if (OUTBOUND.some((p) => p.test(command))) return true;
+	for (const words of shellSegments(command)) {
+		if (segmentIsOutbound(words)) return true;
+		// A quoted script passed to another shell (bash -c "git push"): check it too.
+		if (depth < 2 && words.some((w) => /\s/.test(w) && isOutbound(w, depth + 1))) return true;
+	}
+	return false;
 }
