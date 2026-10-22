@@ -1,0 +1,31 @@
+{
+    "version":  1,
+    "enabled":  true,
+    "level":  "standard",
+    "distance":  "mixed",
+    "mode":  "block",
+    "events":  [
+                   "pre-push"
+               ],
+    "branches":  [
+                     "main",
+                     "master",
+                     "phase-*",
+                     "fix/*",
+                     "feature/*",
+                     "chore/*",
+                     "release/*"
+                 ],
+    "remotes":  [
+                    "origin"
+                ],
+    "exclude":  [
+
+                ],
+    "backgroundPreparation":  true,
+    "github":  {
+                   "status":  true,
+                   "comment":  false,
+                   "answers":  false
+               }
+}
