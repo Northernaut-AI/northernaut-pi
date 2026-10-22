@@ -27,5 +27,6 @@
                 },
     "engines":  {
                     "node":  "\u003e=22.19"
-                }
+                },
+    "type":  "module"
 }
