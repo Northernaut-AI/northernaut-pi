@@ -1,0 +1,15 @@
+# risk-map.yml for northernaut-pi itself.
+# The gate and router decide what agents may do everywhere, so changing them is Tier 2.
+tier0:
+  - "**/*.md"
+  - "evals/**"
+
+tier1:
+  - "skills/**"
+  - "prompts/**"
+  - "tests/**"
+
+tier2:
+  - "extensions/**"
+  - "package.json"
+  - "risk-map.yml"
