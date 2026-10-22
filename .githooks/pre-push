@@ -1,0 +1,14 @@
+#!/bin/sh
+# Blocks direct pushes to main/master. Changes reach main through a reviewed PR.
+# Emergency override (logged in the commit history by intent): ALLOW_MAIN_PUSH=1 git push ...
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      if [ "$ALLOW_MAIN_PUSH" != "1" ]; then
+        echo "pre-push: direct push to ${remote_ref#refs/heads/} is blocked. Open a PR instead." >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+exit 0
