@@ -1,0 +1,17 @@
+{
+  "name": "northernaut-pi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared Pi skills, prompt templates and extensions for all Northernaut projects",
+  "keywords": ["pi-package"],
+  "pi": {
+    "skills": ["./skills"],
+    "prompts": ["./prompts/*.md"],
+    "extensions": ["./extensions/*.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  }
+}
