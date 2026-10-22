@@ -174,12 +174,13 @@ export function tier2PathsInCommand(cwd: string, command: string): string[] {
 			i++;
 			continue;
 		}
-		const eq = w.match(/^--?[\w-]+=(.+)$/);
-		if (eq) w = eq[1];
+		const eq = w.match(/^(--?[\w-]+)=(.*)$/);
+		if (eq && TEXT_OPTIONS.has(eq[1])) continue;
+		if (eq) w = eq[2];
 		else if (w.startsWith("-")) continue;
 		if (!w || /^[a-z][\w+.-]*:\/\//i.test(w) || /^[\w.+-]+@[\w.-]+$/.test(w)) continue;
 		if (w.includes("$")) {
-			if (/[/\\]/.test(w)) hits.add(`${w} (path from a variable, cannot be checked)`);
+			hits.add(`${w} (built from a variable, cannot be checked)`);
 			continue;
 		}
 		if (!/[./\\]/.test(w)) continue;
@@ -206,16 +207,19 @@ export function tier2PathsInCommand(cwd: string, command: string): string[] {
  * Commands that send work outside the machine. Crew roles (CREW_ROLE set) may never run them:
  * the crew itself pushes, after a human approves.
  */
+/** git, allowing global options before the subcommand: `git -C . -c x=y push`. */
+const GIT = String.raw`\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--[\w-]+(?:=\S+)?|-[A-Za-z]))*\s+`;
+
 export const OUTBOUND: RegExp[] = [
-	/\bgit\s+(push|spush|send-email|request-pull)\b/i,
-	/\bgh\s+(pr|release|workflow|gist)\s+(create|merge|edit|close|reopen|comment|review|run|delete|upload)\b/i,
-	/\bgh\s+repo\s+(create|delete|edit|fork|rename|archive|sync)\b/i,
-	/\bgh\s+api\b.*(-X|--method)\s*(POST|PUT|PATCH|DELETE)\b/i,
-	/\bgh\s+api\b.*\s(-f|-F|--field|--raw-field|--input)\b/i,
-	/\b(curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b.*(\s-X\s*(POST|PUT|PATCH|DELETE)|\s(-d|--data\S*|-F|--form|--upload-file|-T|--post-data)\b|-Method\s+(Post|Put|Patch|Delete))/i,
+	new RegExp(GIT + String.raw`(push|spush|send-email|request-pull)\b`, "i"),
+	/\bgh\s+[\w-]+\s+(create|merge|edit|close|reopen|comment|review|delete|upload|run|lock|unlock|transfer|pin|unpin|develop|archive|unarchive|rename|sync|fork|set|add|remove|cancel|rerun|enable|disable)\b/i,
+	/\bgh\s+api\b.*(-X\s*|--method(?:=|\s+))["']?(POST|PUT|PATCH|DELETE)\b/i,
+	/\bgh\s+api\b.*\s(-[fF]|--field|--raw-field|--input)(\s|=|\S)/i,
+	/\b(curl|wget)\b.*(\s-X\s*["']?(POST|PUT|PATCH|DELETE)|\s--request(?:=|\s+)["']?(POST|PUT|PATCH|DELETE)|\s(-d|--data\S*|--json|-F|--form\S*|--upload-file|-T|--post-data|--post-file)(\s|=|$))/i,
+	/\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b.*-Method\s+["']?(Post|Put|Patch|Delete)/i,
 	/\b(npm|bun|pnpm|yarn)\s+publish\b/i,
-	/\b(vercel|railway|eas|netlify|fly|wrangler)\b/i,
-	/\bssh\b|\bscp\b|\brsync\b.*:/i,
+	/\b(vercel|railway|eas|netlify|fly|flyctl|wrangler|heroku|firebase)\b/i,
+	/\bssh\b|\bscp\b|\bsftp\b|\brsync\b.*:/i,
 ];
 
 export function isOutbound(command: string): boolean {
