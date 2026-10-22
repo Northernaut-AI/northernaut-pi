@@ -118,10 +118,20 @@ describe("isOutbound (crew roles)", () => {
 		"gh -R owner/repo pr merge 3",
 		"gh api repos/x/y/issues -XPOST",
 		"cd sub && git push",
+		// targeted check after round 3: escapes, wrapper options, indirection
+		"git p\\ush origin x",
+		"g\\it push",
+		"gh issue cr\\eate --title x",
+		"env -u HOME git push",
+		"env -S 'git push'",
+		'eval "git push"',
+		"git_cmd=git; $git_cmd push",
+		// accepted false positive: crew steps cannot say "push" in a git command
+		'git commit -m "push it later"',
 	]) {
 		test(`outbound: ${cmd}`, () => assert.equal(isOutbound(cmd), true));
 	}
-	for (const cmd of ["git commit -m x", "git fetch origin", "git -C . status", 'git -C "dir with spaces" log', "git commit -m \"push it later\"", "gh pr view 3", "gh pr list", "gh issue list", "gh --repo o/r issue list", "gh api repos/x/y", "curl https://example.com", "npm test"]) {
+	for (const cmd of ["git commit -m x", "git fetch origin", "git -C . status", 'git -C "dir with spaces" log', "gh pr view 3", "gh pr list", "gh issue list", "gh --repo o/r issue list", "gh api repos/x/y", "curl https://example.com", "npm test"]) {
 		test(`local: ${cmd}`, () => assert.equal(isOutbound(cmd), false));
 	}
 });

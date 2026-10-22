@@ -224,8 +224,17 @@ export function shellSegments(command: string): string[][] {
 		if (words.length) segments.push(words);
 		words = [];
 	};
+	let escaped = false;
 	for (const ch of command) {
-		if (quote) {
+		if (escaped) {
+			escaped = false;
+			if (ch !== "\n") {
+				cur += ch;
+				inWord = true;
+			}
+		} else if (ch === "\\" && quote !== "'") {
+			escaped = true;
+		} else if (quote) {
 			if (ch === quote) quote = undefined;
 			else cur += ch;
 		} else if (ch === "'" || ch === '"') {
@@ -315,8 +324,23 @@ export const OUTBOUND: RegExp[] = [
 	/\bssh\b|\bscp\b|\bsftp\b|\brsync\b.*:/i,
 ];
 
+/**
+ * Fail-closed fallback for crew roles: strip quotes and backslashes, then treat any command that
+ * mentions git together with an outbound verb, or gh together with a write verb, as outbound.
+ * Catches forms the parser cannot follow (`g\it p\ush`, `env -u HOME git push`, aliases in eval...).
+ * The price: a crew step cannot put the word "push" in a git command, e.g. a commit message.
+ */
+function mentionsOutbound(command: string): boolean {
+	const flat = command.replace(/["'`\\]/g, "").toLowerCase();
+	const words = new Set(flat.split(/[^a-z0-9._-]+/).filter(Boolean));
+	if ((words.has("git") || words.has("git.exe")) && [...GIT_OUTBOUND].some((v) => words.has(v))) return true;
+	if ((words.has("gh") || words.has("gh.exe")) && (words.has("api") ? /\b(post|put|patch|delete)\b|\s-[ff]|--(raw-)?field|--input/i.test(flat) : [...GH_WRITE_VERBS].some((v) => words.has(v)))) return true;
+	return false;
+}
+
 export function isOutbound(command: string, depth = 0): boolean {
 	if (OUTBOUND.some((p) => p.test(command))) return true;
+	if (mentionsOutbound(command)) return true;
 	for (const words of shellSegments(command)) {
 		if (segmentIsOutbound(words)) return true;
 		// A quoted script passed to another shell (bash -c "git push"): check it too.
