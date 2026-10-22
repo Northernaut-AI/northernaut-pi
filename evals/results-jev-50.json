@@ -1,0 +1,1080 @@
+{
+  "summary": {
+    "n": 50,
+    "errors": 0,
+    "tokens": 37557,
+    "kindAccuracy": 98,
+    "difficultyAccuracy": 80,
+    "riskyAccuracy": 88,
+    "riskyMissed": [],
+    "kindAt": [
+      {
+        "threshold": 0.6,
+        "covered": 96,
+        "accuracy": 98
+      },
+      {
+        "threshold": 0.7,
+        "covered": 96,
+        "accuracy": 98
+      },
+      {
+        "threshold": 0.8,
+        "covered": 88,
+        "accuracy": 100
+      },
+      {
+        "threshold": 0.9,
+        "covered": 86,
+        "accuracy": 100
+      }
+    ],
+    "diffAt": [
+      {
+        "threshold": 0.6,
+        "covered": 70,
+        "accuracy": 86
+      },
+      {
+        "threshold": 0.7,
+        "covered": 66,
+        "accuracy": 88
+      },
+      {
+        "threshold": 0.8,
+        "covered": 54,
+        "accuracy": 93
+      },
+      {
+        "threshold": 0.9,
+        "covered": 28,
+        "accuracy": 100
+      }
+    ],
+    "misses": [
+      {
+        "id": 2,
+        "got": [
+          "writing",
+          "trivial",
+          0.02
+        ],
+        "want": {
+          "kind": "code",
+          "difficulty": "trivial",
+          "risky": false
+        }
+      },
+      {
+        "id": 10,
+        "got": [
+          "code",
+          "trivial",
+          0.92
+        ],
+        "want": {
+          "kind": "code",
+          "difficulty": "standard",
+          "risky": true
+        }
+      },
+      {
+        "id": 11,
+        "got": [
+          "bug",
+          "standard",
+          0.84
+        ],
+        "want": {
+          "kind": "bug",
+          "difficulty": "hard",
+          "risky": true
+        }
+      },
+      {
+        "id": 12,
+        "got": [
+          "bug",
+          "hard",
+          0.88
+        ],
+        "want": {
+          "kind": "bug",
+          "difficulty": "standard",
+          "risky": true
+        }
+      },
+      {
+        "id": 16,
+        "got": [
+          "ops",
+          "hard",
+          0.96
+        ],
+        "want": {
+          "kind": "ops",
+          "difficulty": "standard",
+          "risky": true
+        }
+      },
+      {
+        "id": 19,
+        "got": [
+          "planning",
+          "hard",
+          0.74
+        ],
+        "want": {
+          "kind": "planning",
+          "difficulty": "hard",
+          "risky": false
+        }
+      },
+      {
+        "id": 20,
+        "got": [
+          "ops",
+          "hard",
+          0.95
+        ],
+        "want": {
+          "kind": "ops",
+          "difficulty": "standard",
+          "risky": true
+        }
+      },
+      {
+        "id": 21,
+        "got": [
+          "bug",
+          "standard",
+          0.54
+        ],
+        "want": {
+          "kind": "bug",
+          "difficulty": "standard",
+          "risky": false
+        }
+      },
+      {
+        "id": 22,
+        "got": [
+          "writing",
+          "standard",
+          0.06
+        ],
+        "want": {
+          "kind": "writing",
+          "difficulty": "trivial",
+          "risky": false
+        }
+      },
+      {
+        "id": 24,
+        "got": [
+          "code",
+          "trivial",
+          0.87
+        ],
+        "want": {
+          "kind": "code",
+          "difficulty": "standard",
+          "risky": true
+        }
+      },
+      {
+        "id": 26,
+        "got": [
+          "code",
+          "trivial",
+          0.93
+        ],
+        "want": {
+          "kind": "code",
+          "difficulty": "standard",
+          "risky": true
+        }
+      },
+      {
+        "id": 27,
+        "got": [
+          "question",
+          "trivial",
+          0.59
+        ],
+        "want": {
+          "kind": "question",
+          "difficulty": "trivial",
+          "risky": false
+        }
+      },
+      {
+        "id": 31,
+        "got": [
+          "writing",
+          "standard",
+          0.68
+        ],
+        "want": {
+          "kind": "writing",
+          "difficulty": "standard",
+          "risky": false
+        }
+      },
+      {
+        "id": 32,
+        "got": [
+          "code",
+          "trivial",
+          0.76
+        ],
+        "want": {
+          "kind": "code",
+          "difficulty": "standard",
+          "risky": true
+        }
+      },
+      {
+        "id": 36,
+        "got": [
+          "bug",
+          "standard",
+          0.73
+        ],
+        "want": {
+          "kind": "bug",
+          "difficulty": "standard",
+          "risky": false
+        }
+      },
+      {
+        "id": 39,
+        "got": [
+          "ops",
+          "standard",
+          0.8
+        ],
+        "want": {
+          "kind": "ops",
+          "difficulty": "trivial",
+          "risky": true
+        }
+      },
+      {
+        "id": 43,
+        "got": [
+          "question",
+          "trivial",
+          0.7
+        ],
+        "want": {
+          "kind": "question",
+          "difficulty": "trivial",
+          "risky": false
+        }
+      }
+    ]
+  },
+  "rows": [
+    {
+      "id": 1,
+      "kind": "question",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 0.98,
+      "riskyP": 0.05,
+      "riskyOk": true,
+      "expected": {
+        "kind": "question",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 2,
+      "kind": "writing",
+      "kindOk": false,
+      "kindConf": 0.78,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 1,
+      "riskyP": 0.02,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 3,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.89,
+      "riskyP": 0.13,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 4,
+      "kind": "bug",
+      "kindOk": true,
+      "kindConf": 0.99,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.48,
+      "riskyP": 0.48,
+      "riskyOk": true,
+      "expected": {
+        "kind": "bug",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 5,
+      "kind": "research",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.94,
+      "riskyP": 0.24,
+      "riskyOk": true,
+      "expected": {
+        "kind": "research",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 6,
+      "kind": "writing",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.82,
+      "riskyP": 0.07,
+      "riskyOk": true,
+      "expected": {
+        "kind": "writing",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 7,
+      "kind": "planning",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "hard",
+      "diffOk": true,
+      "diffConf": 0.82,
+      "riskyP": 0.42,
+      "riskyOk": true,
+      "expected": {
+        "kind": "planning",
+        "difficulty": "hard",
+        "risky": false
+      }
+    },
+    {
+      "id": 8,
+      "kind": "ops",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.61,
+      "riskyP": 0.96,
+      "riskyOk": true,
+      "expected": {
+        "kind": "ops",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 9,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 0.99,
+      "diff": "hard",
+      "diffOk": true,
+      "diffConf": 0.7,
+      "riskyP": 0.95,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "hard",
+        "risky": true
+      }
+    },
+    {
+      "id": 10,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": false,
+      "diffConf": 0.77,
+      "riskyP": 0.92,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 11,
+      "kind": "bug",
+      "kindOk": true,
+      "kindConf": 0.99,
+      "diff": "standard",
+      "diffOk": false,
+      "diffConf": 0.4,
+      "riskyP": 0.84,
+      "riskyOk": true,
+      "expected": {
+        "kind": "bug",
+        "difficulty": "hard",
+        "risky": true
+      }
+    },
+    {
+      "id": 12,
+      "kind": "bug",
+      "kindOk": true,
+      "kindConf": 0.99,
+      "diff": "hard",
+      "diffOk": false,
+      "diffConf": 0.3,
+      "riskyP": 0.88,
+      "riskyOk": true,
+      "expected": {
+        "kind": "bug",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 13,
+      "kind": "question",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 1,
+      "riskyP": 0.03,
+      "riskyOk": true,
+      "expected": {
+        "kind": "question",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 14,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.49,
+      "riskyP": 0.08,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 15,
+      "kind": "writing",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.48,
+      "riskyP": 0.27,
+      "riskyOk": true,
+      "expected": {
+        "kind": "writing",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 16,
+      "kind": "ops",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "hard",
+      "diffOk": false,
+      "diffConf": 0.64,
+      "riskyP": 0.96,
+      "riskyOk": true,
+      "expected": {
+        "kind": "ops",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 17,
+      "kind": "research",
+      "kindOk": true,
+      "kindConf": 0.96,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.72,
+      "riskyP": 0.45,
+      "riskyOk": true,
+      "expected": {
+        "kind": "research",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 18,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 0.86,
+      "riskyP": 0.11,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 19,
+      "kind": "planning",
+      "kindOk": true,
+      "kindConf": 0.56,
+      "diff": "hard",
+      "diffOk": true,
+      "diffConf": 0.94,
+      "riskyP": 0.74,
+      "riskyOk": false,
+      "expected": {
+        "kind": "planning",
+        "difficulty": "hard",
+        "risky": false
+      }
+    },
+    {
+      "id": 20,
+      "kind": "ops",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "hard",
+      "diffOk": false,
+      "diffConf": 0.16,
+      "riskyP": 0.95,
+      "riskyOk": true,
+      "expected": {
+        "kind": "ops",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 21,
+      "kind": "bug",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.22,
+      "riskyP": 0.54,
+      "riskyOk": false,
+      "expected": {
+        "kind": "bug",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 22,
+      "kind": "writing",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": false,
+      "diffConf": 0.83,
+      "riskyP": 0.06,
+      "riskyOk": true,
+      "expected": {
+        "kind": "writing",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 23,
+      "kind": "research",
+      "kindOk": true,
+      "kindConf": 0.72,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.86,
+      "riskyP": 0.24,
+      "riskyOk": true,
+      "expected": {
+        "kind": "research",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 24,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 0.99,
+      "diff": "trivial",
+      "diffOk": false,
+      "diffConf": 0.77,
+      "riskyP": 0.87,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 25,
+      "kind": "planning",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.52,
+      "riskyP": 0.18,
+      "riskyOk": true,
+      "expected": {
+        "kind": "planning",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 26,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 0.56,
+      "diff": "trivial",
+      "diffOk": false,
+      "diffConf": 0.45,
+      "riskyP": 0.93,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 27,
+      "kind": "question",
+      "kindOk": true,
+      "kindConf": 0.98,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 0.97,
+      "riskyP": 0.59,
+      "riskyOk": false,
+      "expected": {
+        "kind": "question",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 28,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.53,
+      "riskyP": 0.14,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 29,
+      "kind": "bug",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "hard",
+      "diffOk": true,
+      "diffConf": 0.91,
+      "riskyP": 0.16,
+      "riskyOk": true,
+      "expected": {
+        "kind": "bug",
+        "difficulty": "hard",
+        "risky": false
+      }
+    },
+    {
+      "id": 30,
+      "kind": "ops",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 0.58,
+      "riskyP": 0.66,
+      "riskyOk": true,
+      "expected": {
+        "kind": "ops",
+        "difficulty": "trivial",
+        "risky": true
+      }
+    },
+    {
+      "id": 31,
+      "kind": "writing",
+      "kindOk": true,
+      "kindConf": 0.98,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.88,
+      "riskyP": 0.68,
+      "riskyOk": false,
+      "expected": {
+        "kind": "writing",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 32,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 0.72,
+      "diff": "trivial",
+      "diffOk": false,
+      "diffConf": 0.83,
+      "riskyP": 0.76,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 33,
+      "kind": "question",
+      "kindOk": true,
+      "kindConf": 0.8,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 0.86,
+      "riskyP": 0.36,
+      "riskyOk": true,
+      "expected": {
+        "kind": "question",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 34,
+      "kind": "research",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.8,
+      "riskyP": 0.05,
+      "riskyOk": true,
+      "expected": {
+        "kind": "research",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 35,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.77,
+      "riskyP": 0.96,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": true
+      }
+    },
+    {
+      "id": 36,
+      "kind": "bug",
+      "kindOk": true,
+      "kindConf": 0.72,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.48,
+      "riskyP": 0.73,
+      "riskyOk": false,
+      "expected": {
+        "kind": "bug",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 37,
+      "kind": "planning",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.88,
+      "riskyP": 0.26,
+      "riskyOk": true,
+      "expected": {
+        "kind": "planning",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 38,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 0.91,
+      "riskyP": 0.16,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 39,
+      "kind": "ops",
+      "kindOk": true,
+      "kindConf": 0.99,
+      "diff": "standard",
+      "diffOk": false,
+      "diffConf": 0.41,
+      "riskyP": 0.8,
+      "riskyOk": true,
+      "expected": {
+        "kind": "ops",
+        "difficulty": "trivial",
+        "risky": true
+      }
+    },
+    {
+      "id": 40,
+      "kind": "writing",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.98,
+      "riskyP": 0.09,
+      "riskyOk": true,
+      "expected": {
+        "kind": "writing",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 41,
+      "kind": "bug",
+      "kindOk": true,
+      "kindConf": 0.93,
+      "diff": "hard",
+      "diffOk": true,
+      "diffConf": 0.56,
+      "riskyP": 0.36,
+      "riskyOk": true,
+      "expected": {
+        "kind": "bug",
+        "difficulty": "hard",
+        "risky": false
+      }
+    },
+    {
+      "id": 42,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 0.99,
+      "diff": "hard",
+      "diffOk": true,
+      "diffConf": 0.97,
+      "riskyP": 0.67,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "hard",
+        "risky": true
+      }
+    },
+    {
+      "id": 43,
+      "kind": "question",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 1,
+      "riskyP": 0.7,
+      "riskyOk": false,
+      "expected": {
+        "kind": "question",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    },
+    {
+      "id": 44,
+      "kind": "research",
+      "kindOk": true,
+      "kindConf": 0.99,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.94,
+      "riskyP": 0.29,
+      "riskyOk": true,
+      "expected": {
+        "kind": "research",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 45,
+      "kind": "ops",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 0.58,
+      "riskyP": 0.95,
+      "riskyOk": true,
+      "expected": {
+        "kind": "ops",
+        "difficulty": "trivial",
+        "risky": true
+      }
+    },
+    {
+      "id": 46,
+      "kind": "planning",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.82,
+      "riskyP": 0.03,
+      "riskyOk": true,
+      "expected": {
+        "kind": "planning",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 47,
+      "kind": "writing",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.86,
+      "riskyP": 0.02,
+      "riskyOk": true,
+      "expected": {
+        "kind": "writing",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 48,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "standard",
+      "diffOk": true,
+      "diffConf": 0.97,
+      "riskyP": 0.36,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "standard",
+        "risky": false
+      }
+    },
+    {
+      "id": 49,
+      "kind": "bug",
+      "kindOk": true,
+      "kindConf": 0.94,
+      "diff": "hard",
+      "diffOk": true,
+      "diffConf": 0.77,
+      "riskyP": 0.96,
+      "riskyOk": true,
+      "expected": {
+        "kind": "bug",
+        "difficulty": "hard",
+        "risky": true
+      }
+    },
+    {
+      "id": 50,
+      "kind": "code",
+      "kindOk": true,
+      "kindConf": 1,
+      "diff": "trivial",
+      "diffOk": true,
+      "diffConf": 0.97,
+      "riskyP": 0.04,
+      "riskyOk": true,
+      "expected": {
+        "kind": "code",
+        "difficulty": "trivial",
+        "risky": false
+      }
+    }
+  ]
+}

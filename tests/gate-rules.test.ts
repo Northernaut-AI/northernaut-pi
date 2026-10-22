@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import { DEFAULT_TIER2, isDangerous, isReadOnly, isTier2Path, tier2Globs } from "../extensions/lib/gate-rules.ts";
+
+describe("isDangerous", () => {
+	for (const cmd of [
+		"rm -rf ./build",
+		"find . -name '*.txt' -delete",
+		"find . -exec rm {} \\;",
+		"ls | xargs rm",
+		"git push --force origin feature",
+		"git push origin main",
+		"git reset --hard HEAD~1",
+		"git checkout -- .",
+		"git stash drop",
+		"supabase db reset",
+		"psql -c 'DROP TABLE bookings'",
+		"npm publish",
+		"vercel deploy --prod",
+		"Remove-Item -Recurse dist",
+	]) {
+		test(cmd, () => assert.equal(isDangerous(cmd), true));
+	}
+	for (const cmd of ["git status", "bun test", "ls -la", "git push -u origin feature-x"]) {
+		test(`safe: ${cmd}`, () => assert.equal(isDangerous(cmd), false));
+	}
+});
+
+describe("isReadOnly (skips Jev)", () => {
+	for (const cmd of ["ls -la", "git status", "git diff main...HEAD", "cat README.md", "node --version", "git branch", "git branch -a", "git remote -v", "git remote get-url origin"]) {
+		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
+	}
+	// Review findings: shell syntax and writing options must go to Jev.
+	for (const cmd of [
+		'echo $(node -e "require(\'fs\').rmSync(\'x\')")',
+		"echo ok\nnode -e x",
+		"echo `rm x`",
+		"cat a > b",
+		"ls; rm x",
+		"ls && rm x",
+		"git diff --output=important.txt",
+		"git log -o out.txt",
+		"git diff --ext-diff",
+		"grep -r x . | sh",
+		"bun test",
+		"git branch --delete feature",
+		"git branch -d feature",
+		"git branch -m old new",
+		"git branch new-branch",
+		"git remote remove origin",
+		"git remote add x https://example.com",
+		"git remote set-url origin https://example.com",
+	]) {
+		test(`not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd), false));
+	}
+});
+
+describe("Tier 2 paths", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-"));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+
+	test("no risk-map.yml -> defaults, not nothing", () => {
+		assert.deepEqual(tier2Globs(dir), DEFAULT_TIER2);
+		assert.ok(isTier2Path(dir, "supabase/migrations/001_init.sql"));
+		assert.ok(isTier2Path(dir, ".env.local"));
+		assert.equal(isTier2Path(dir, "src/app.ts"), undefined);
+	});
+
+	test("risk-map.yml globs, and the map itself is always Tier 2", () => {
+		const proj = join(dir, "proj");
+		mkdirSync(proj);
+		writeFileSync(join(proj, "risk-map.yml"), 'tier1:\n  - "src/**"\ntier2:\n  - "src/payments/**"\n');
+		assert.ok(isTier2Path(proj, "src/payments/charge.ts"));
+		assert.ok(isTier2Path(proj, "src\\payments\\charge.ts"));
+		assert.ok(isTier2Path(proj, "risk-map.yml"));
+		assert.equal(isTier2Path(proj, "src/ui/button.tsx"), undefined);
+	});
+
+	test("path outside the project is Tier 2", () => {
+		assert.match(isTier2Path(join(dir, "proj"), "../other/file.txt") ?? "", /outside/);
+	});
+
+	test("symlink/junction to a Tier 2 folder is caught", (t) => {
+		const proj = join(dir, "proj");
+		mkdirSync(join(proj, "src", "payments"), { recursive: true });
+		try {
+			symlinkSync(join(proj, "src", "payments"), join(proj, "src", "harmless"), "junction");
+		} catch {
+			t.skip("cannot create junctions here");
+			return;
+		}
+		assert.ok(isTier2Path(proj, "src/harmless/charge.ts"));
+	});
+});

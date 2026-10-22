@@ -1,0 +1,71 @@
+/**
+ * Northernaut permission gate.
+ *
+ * Asks before a tool call that could do damage:
+ * - bash/powershell: dangerous patterns, or Jev rates the command >= 30% destructive.
+ *   Only a single plainly read-only command (no shell syntax, no writing options) skips Jev.
+ * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob
+ *   from risk-map.yml, or the defaults when there is no map, or lies outside the project.
+ *
+ * Fails closed: Jev unreachable -> ask; no UI (print/JSON mode) -> block.
+ */
+
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isDangerous, isReadOnly, isTier2Path } from "./lib/gate-rules.ts";
+
+const JEV_THRESHOLD = 0.3;
+
+async function jevDestructiveProbability(command: string, ctx: ExtensionContext): Promise<number | undefined> {
+	const jev = ctx.modelRegistry.findOfType("classifier", "typesafe", "jev-latest");
+	if (!jev) return undefined;
+	const result = await ctx.modelRegistry.classify(
+		jev,
+		{
+			state: { command: command.slice(0, 4000), shell: process.platform === "win32" ? "git-bash on Windows" : "bash" },
+			questions: {
+				destructive: {
+					type: "bool",
+					instructions:
+						"Could running `command` delete or overwrite files or data, rewrite git history, publish or deploy something, or change system settings?",
+					criteria: { true: "Destructive or irreversible", false: "Safe: reads, builds, tests, or local reversible changes" },
+				},
+			},
+		},
+		{ signal: ctx.signal },
+	);
+	const answer = result.stopReason === "stop" ? result.answers.destructive : undefined;
+	return answer?.type === "bool" ? answer.probability : undefined;
+}
+
+async function ask(ctx: ExtensionContext, title: string, detail: string) {
+	if (!ctx.hasUI) return { block: true as const, reason: `${title} (blocked: no UI to confirm): ${detail}` };
+	const choice = await ctx.ui.select(`⚠️ ${title}\n\n  ${detail}\n\nAllow?`, ["No", "Yes"]);
+	return choice === "Yes" ? undefined : { block: true as const, reason: `${title}: not approved` };
+}
+
+export default function (pi: ExtensionAPI) {
+	pi.on("tool_call", async (event, ctx) => {
+		if (event.toolName === "bash" || event.toolName === "powershell") {
+			const command = String(event.input.command ?? "");
+			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
+			if (isReadOnly(command)) return undefined;
+			let probability: number | undefined;
+			try {
+				probability = await jevDestructiveProbability(command, ctx);
+			} catch {
+				probability = undefined;
+			}
+			if (probability === undefined) return ask(ctx, "Unchecked command (Jev unavailable)", command);
+			if (probability >= JEV_THRESHOLD) return ask(ctx, `Jev: possibly destructive (${Math.round(probability * 100)}%)`, command);
+			return undefined;
+		}
+
+		if (event.toolName === "edit" || event.toolName === "write") {
+			const raw = String(event.input.path ?? event.input.file_path ?? "");
+			if (!raw) return ask(ctx, "File change with no path", event.toolName);
+			const hit = isTier2Path(ctx.cwd, raw);
+			if (hit) return ask(ctx, "Tier 2 file", hit);
+		}
+		return undefined;
+	});
+}
