@@ -11,6 +11,7 @@ description: Reviews a diff against its ticket for correctness, tests, security,
 4. Tests: is there a test that failed before and passes now? Were any tests weakened, skipped or deleted?
 5. Security: secrets, injection, missing auth checks, unsafe input, logging of personal or payment data.
 6. Code quality: readable; no giant files or functions; dependencies point one way (no cycles); no business rules in UI code; no copy-paste.
+   If the diff touches UI files, also follow the `ui-expert` skill's "Review UI changes" steps and add its findings here (list any check that could not run as "not run").
 7. Risk: look up every changed path in `risk-map.yml` and note the highest tier.
 8. Rerun the tests and lint yourself. Do not trust the author's report.
 9. Verdict: APPROVE, REQUEST CHANGES, or NEEDS HUMAN (any Tier 2 path). Every item needs file:line.
@@ -21,8 +22,8 @@ description: Reviews a diff against its ticket for correctness, tests, security,
 ## Review: <ticket / branch>
 Reviewer is not the author: yes | no (if no, stop here)
 Highest tier: 0 | 1 | 2
-Tests rerun: pass | fail - <command>
-Lint rerun: pass | fail - <command>
+Tests rerun: pass | fail | not run - <command or reason>
+Lint rerun: pass | fail | not run - <command or reason>
 
 Verdict: APPROVE | REQUEST CHANGES | NEEDS HUMAN
 
