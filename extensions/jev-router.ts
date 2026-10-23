@@ -11,7 +11,8 @@
  *
  * Risky work (auth, money, data isolation, schema, production, deps) is never trivial.
  *
- * Models come from GitHub Copilot. Jev unavailable or unsure about "trivial" -> standard.
+ * Models come from Anthropic directly, never GitHub Copilot. Jev unavailable or unsure about
+ * "trivial" -> standard.
  * Usage: pi --model northernaut/auto
  */
 
@@ -19,11 +20,11 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import { decideLevel, type Level } from "./lib/router-rules.ts";
 
-const PROVIDER = "github-copilot";
+const PROVIDER = "anthropic";
 const MODELS = {
-	trivial: { plan: "claude-haiku-5.5", build: "claude-haiku-5.5" },
-	standard: { plan: "claude-sonnet-5.5", build: "claude-sonnet-5.5" },
-	hard: { plan: "claude-opus-5.5", build: "claude-sonnet-5.5" },
+	trivial: { plan: "claude-haiku-5-5", build: "claude-haiku-5-5" },
+	standard: { plan: "claude-sonnet-5-5", build: "claude-sonnet-5-5" },
+	hard: { plan: "claude-opus-5-5", build: "claude-sonnet-5-5" },
 } as const;
 
 
