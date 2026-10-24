@@ -7,7 +7,9 @@
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
  *   3. a plainly read-only command (no shell syntax, no writing options): allowed.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
- *   5. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
+ *   5. crew CI (CREW_ROLE set and CREW_ALLOWED_COMMANDS a JSON array of strings): a command that is exactly
+ *      one of the product's own commands, or one followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
+ *   6. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map) or lies outside the project: ask.
  *
@@ -15,7 +17,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isDangerous, isOutbound, isReadOnly, isTier2Path, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, parseAllowedCommands, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -59,6 +61,7 @@ export default function (pi: ExtensionAPI) {
 			if (isReadOnly(command)) return undefined;
 			const tier2 = tier2PathsInCommand(ctx.cwd, command);
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
+			if (crewRole && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);

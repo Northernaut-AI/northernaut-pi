@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { isOutbound, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { isOutbound, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "gate-cmd2-"));
 writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "extensions/**"\n  - "src/payments/**"\n');
@@ -48,6 +48,87 @@ describe("gate handler behaviour (review round 2)", () => {
 	});
 	test("edit of a Tier 2 file is blocked without a UI", async () => {
 		const r = (await handler()({ toolName: "edit", input: { path: "extensions/gate.ts" } }, ctx)) as { block?: boolean };
+		assert.equal(r?.block, true);
+	});
+});
+
+describe("crew CI allowlist (CREW_ALLOWED_COMMANDS)", () => {
+	const LIST = JSON.stringify(["npm ci", "  npm test  ", "node scripts/build.js && node scripts/check.js", "rm -rf dist", "git push origin x"]);
+	/** Runs the gate on `cmd` with the given env (undefined = unset); restores the env afterwards. */
+	async function gateWith(env: { role?: string; allowed?: string }, cmd: string) {
+		const saved = { role: process.env.CREW_ROLE, allowed: process.env.CREW_ALLOWED_COMMANDS };
+		const set = (k: string, v: string | undefined) => (v === undefined ? delete process.env[k] : (process.env[k] = v));
+		set("CREW_ROLE", env.role);
+		set("CREW_ALLOWED_COMMANDS", env.allowed);
+		try {
+			return (await handler()(bash(cmd), ctx)) as { block?: boolean; reason?: string } | undefined;
+		} finally {
+			set("CREW_ROLE", saved.role);
+			set("CREW_ALLOWED_COMMANDS", saved.allowed);
+		}
+	}
+	const ci = { role: "worker", allowed: LIST };
+
+	for (const cmd of ["npm ci", "npm test", "  npm test ", "node scripts/build.js && node scripts/check.js"]) {
+		test(`allowed exactly: ${cmd}`, async () => assert.equal(await gateWith(ci, cmd), undefined));
+	}
+	for (const cmd of ["npm test -- tests/a.test.ts", "npm test -- --grep=totals --reporter=spec", "npm ci --no-audit"]) {
+		test(`allowed with plain args: ${cmd}`, async () => assert.equal(await gateWith(ci, cmd), undefined));
+	}
+	for (const cmd of [
+		"npm test; node -e x",
+		"npm test && node -e x",
+		"npm test || node -e x",
+		"npm test | sh",
+		"npm test & node -e x",
+		"npm test > out.txt",
+		"npm test < in.txt",
+		"npm test $(node -e x)",
+		"npm test `node -e x`",
+		"npm test (node -e x)",
+		"npm test $HOME",
+		"npm test ${X}",
+		'npm test "a;b"',
+		"npm test 'a'",
+		"npm test\nnode -e x",
+		"npm test %PATH%",
+		"npm test @args",
+		"npm test -- tests\\a.ts",
+		"npm test -- tests/*.ts",
+		"npm testx",
+		"npm",
+		"node scripts/build.js",
+		"node scripts/build.js && node scripts/check.js; node -e x",
+	]) {
+		test(`not allowed: ${JSON.stringify(cmd)}`, async () => assert.equal((await gateWith(ci, cmd))?.block, true));
+	}
+	test("dangerous or outbound commands stay blocked even if listed", async () => {
+		assert.match((await gateWith(ci, "rm -rf dist"))?.reason ?? "", /Dangerous/);
+		assert.match((await gateWith(ci, "git push origin x"))?.reason ?? "", /may not send work outside/);
+	});
+	test("a Tier 2 path in the extra arguments is still blocked", async () => {
+		assert.match((await gateWith(ci, "npm test -- package.json"))?.reason ?? "", /Tier 2/);
+	});
+	for (const allowed of [undefined, "", "not json", '"npm test"', '{"test":"npm test"}', '["npm test", 1]', "[]"]) {
+		test(`absent or malformed allowlist ${JSON.stringify(allowed)}: unchanged (Jev decides, blocked without it)`, async () => {
+			assert.match((await gateWith({ role: "worker", allowed }, "npm test"))?.reason ?? "", /Jev unavailable/);
+		});
+	}
+	test("no CREW_ROLE (interactive): the allowlist is ignored", async () => {
+		assert.match((await gateWith({ allowed: LIST }, "npm test"))?.reason ?? "", /Jev unavailable/);
+	});
+	test("product-pack.yml is Tier 2 (root or nested, with or without a risk-map.yml)", async () => {
+		const bare = mkdtempSync(join(tmpdir(), "gate-pack-"));
+		try {
+			for (const dir of [proj, bare]) {
+				assert.ok(isTier2Path(dir, "product-pack.yml"), dir);
+				assert.ok(isTier2Path(dir, "apps/web/product-pack.yml"), dir);
+			}
+		} finally {
+			rmSync(bare, { recursive: true, force: true });
+		}
+		assert.ok(tier2PathsInCommand(proj, "sed -i s/a/b/ product-pack.yml").length > 0);
+		const r = (await handler()({ toolName: "write", input: { path: "product-pack.yml" } }, ctx)) as { block?: boolean };
 		assert.equal(r?.block, true);
 	});
 });
