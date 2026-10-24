@@ -52,6 +52,37 @@ export function isReadOnly(command: string): boolean {
 	return READ_ONLY.test(command);
 }
 
+/**
+ * CI allowlist: crew sets CREW_ALLOWED_COMMANDS to a JSON array of the product's own commands
+ * (product-pack.yml `commands.*`). Anything else (absent, bad JSON, a non-string item) = no allowlist.
+ */
+export function parseAllowedCommands(raw: string | undefined): string[] {
+	try {
+		const list: unknown = JSON.parse(raw ?? "");
+		if (!Array.isArray(list) || !list.every((c) => typeof c === "string")) return [];
+		return list.map((c) => c.trim()).filter(Boolean);
+	} catch {
+		return [];
+	}
+}
+
+/** An extra argument after an allowed command: letters, digits and _ . , : = / + - only (no quotes, $, %, @, globs, operators). */
+const PLAIN_ARG = /^[\w.,:=/+-]+$/;
+
+/**
+ * True when `command` (trimmed) is exactly an allowed command, or an allowed command followed by
+ * whitespace-separated plain arguments (`npm test -- tests/a.test.ts`). The allowed string itself
+ * may hold shell syntax (it came from the pack); the extra arguments may not.
+ */
+export function isAllowedCommand(command: string, allowed: string[]): boolean {
+	const cmd = command.trim();
+	return allowed.some((a) => {
+		if (cmd === a) return true;
+		if (!cmd.startsWith(a) || !/^[ \t]/.test(cmd.slice(a.length))) return false;
+		return cmd.slice(a.length).trim().split(/[ \t]+/).every((w) => PLAIN_ARG.test(w));
+	});
+}
+
 /** Used when a project has no risk-map.yml: sensible Tier 2 defaults instead of no protection. */
 export const DEFAULT_TIER2 = [
 	"risk-map.yml",
@@ -66,9 +97,13 @@ export const DEFAULT_TIER2 = [
 	"**/auth/**",
 	"**/payments/**",
 	"**/billing/**",
+	"**/product-pack.yml",
 ];
-/** Always Tier 2, even if a risk-map.yml leaves them out: the gate's own rules. */
-const ALWAYS_TIER2 = ["risk-map.yml", ".pi/**"];
+/**
+ * Always Tier 2, even if a risk-map.yml leaves them out: the gate's own rules, and product-pack.yml,
+ * whose `commands` become the CI allowlist (an agent must not widen it for a later run).
+ */
+const ALWAYS_TIER2 = ["risk-map.yml", ".pi/**", "**/product-pack.yml"];
 
 export function globToRegex(glob: string): RegExp {
 	let re = "";
