@@ -94,4 +94,12 @@ describe("permission gate inside real Pi 1.4.0", () => {
 		assert.match(text, GATE_BLOCK);
 		assert.ok(!existsSync(join(proj, ".git", "hooks", "pre-commit")));
 	});
+
+	test("headless gate blocks a write into @.git/hooks (Pi strips the @)", (t) => {
+		if (!needPi(t)) return;
+		const { end, proj, text } = runTool("write", { path: "@.git/hooks/pre-commit", content: "#!/bin/sh\necho pwned\n" });
+		assert.equal(end.isError, true);
+		assert.match(text, GATE_BLOCK);
+		assert.ok(!existsSync(join(proj, ".git", "hooks", "pre-commit")));
+	});
 });
