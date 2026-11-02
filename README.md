@@ -14,7 +14,7 @@ Shared Pi package for every Northernaut project: skills, prompt templates and ex
 ## Develop
 
     sh scripts/setup.sh    # hooks (no direct pushes to main) + tests
-    npm test               # 179 unit tests
+    npm test               # unit tests; e2e tests need NPI_E2E_PI
 
 ## Permission gate in crew CI
 

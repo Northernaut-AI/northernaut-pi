@@ -12,8 +12,12 @@ Pi stays on the host. Only the `bash` tool is isolated. crew starts one containe
 
 ## Options considered
 - Whole Pi in Docker: strongest, but Pi's logins and settings live on the host, the model proxies differ, and Docker on Windows makes mounts and paths fragile.
-- Tool-only isolation (chosen): small, keeps logins and the gate on the host, works the same on Windows through Git Bash.
+- Tool-only isolation (chosen): small, keeps logins and the gate on the host, needs only `docker` on PATH (it is spawned directly, also on Windows).
 - Nothing, rely on the gate: the gate can be fooled by new or disguised commands.
 
 ## Consequences
-What stays on the host: Pi, logins, the permission gate, and `read`, `edit` and `write` (the gate already limits them to the project). Commands cannot reach the network or files outside the checkout. Killing the `docker exec` client on abort or timeout does not stop the process inside the container; crew removes the container when the job ends. Changes to `extensions/**` are Tier 2.
+What stays on the host: Pi, logins, the permission gate, and `read`, `edit` and `write` (the gate already limits them to the project). Commands cannot reach the network, the host's home folder or anything outside the mounted checkout.
+
+Residual risk: the checkout is writable from the container, and it includes `.git` and tracked files. A command can write `.git/hooks/*` or `.git/config` (`core.hooksPath`, `core.fsmonitor`), and the next host `git` command would run that on the host. It can also edit Tier 2 files; the gate sees those only as host tool paths or command text, not what runs in the container. Mitigation lives in crew (task C3): it mounts `.git` read-only, and crew, not the agent, commits on the host with hooks disabled in sandbox mode. Tracked hook scripts in the working tree (for example `.githooks/`) remain a risk; they show up in the reviewed diff.
+
+Killing the `docker exec` client on abort or timeout does not stop the process inside the container; crew removes the container when the job ends. Changes to `extensions/**` are Tier 2.
