@@ -13,4 +13,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
+      - run: npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.4.0
       - run: npm test
+        env:
+          CREW_E2E_REQUIRED: "1"
+          NPI_E2E_PI: ${{ runner.temp }}/pi/node_modules/.bin/pi
