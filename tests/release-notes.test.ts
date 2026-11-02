@@ -16,6 +16,16 @@ test("release notes: throws for a version with no section", () => {
 	assert.throws(() => releaseNotes(read("CHANGELOG.md"), "9.9.9"), /no CHANGELOG section for 9\.9\.9/);
 });
 
+test("release notes: throws when the section body is blank", () => {
+	assert.throws(() => releaseNotes("## [1.0.0] - 2026-01-01\n\n  \n## [0.9.0] - 2025-12-01\n- x\n", "1.0.0"), /empty CHANGELOG section for 1\.0\.0/);
+});
+
+test("release notes: refuses a section that is still unreleased or has no date", () => {
+	assert.throws(() => releaseNotes("## [1.0.0] - unreleased\n- x\n", "1.0.0"), /CHANGELOG section for 1\.0\.0 is not dated/);
+	assert.throws(() => releaseNotes("## [1.0.0]\n- x\n", "1.0.0"), /is not dated/);
+	assert.equal(releaseNotes("## [1.0.0] - 2026-11-02\n- x\n", "1.0.0"), "- x");
+});
+
 // The eval is a codemode script (no `export`), so the test loads the function from its source.
 test("latency summary: nearest-rank p50, p95 and max", () => {
 	const src = read("evals/run-jev-50.js");
