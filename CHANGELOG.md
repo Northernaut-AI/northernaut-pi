@@ -11,6 +11,7 @@ All notable changes. Newest first. Versions follow SemVer.
 - Decision process in `CONTRIBUTING.md`, ADR template, tag-triggered Release workflow (`scripts/release-notes.mjs`), Jev latency (`summary.latencyMs`) in the eval.
 ### Changed
 - `permission-gate`: `.git` (a folder or a worktree's file, at any depth) is always Tier 2, whatever `risk-map.yml` says, so the host `edit`/`write` tools cannot plant a hook or config that git would run. `.gitignore` and `.github` are not affected by this rule.
+- `permission-gate`: paths are normalised the way Pi 1.4.0 resolves them before any check: unicode spaces, one leading `@`, `~`, `file://` URLs and Windows shell drive paths (`/c/...`). So `@.git/hooks/x` is caught like `.git/hooks/x`. The names Windows opens as `.git` (`.git.`, `.git `, `GIT~1`, `.git::$INDEX_ALLOCATION`) are Tier 2 too.
 - `permission-gate`: `product-pack.yml` (any folder) is always Tier 2, so an agent cannot widen its own allowlist.
 - `northernaut/auto` routes to Anthropic models directly (`anthropic/claude-*-5-5`), no longer GitHub Copilot.
 
