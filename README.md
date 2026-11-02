@@ -24,11 +24,12 @@ In headless CI nobody can answer the gate and Jev may be unavailable, so it fail
 
 | Folder | What | Phase |
 | --- | --- | --- |
-| `skills/` | planner, researcher, reproducer, fixer, reviewer, release, writer, doc-adr | 1 ? |
-| `prompts/` | /plan, /research, /reproduce, /fix, /review, /release | 1 ? |
-| `extensions/` | `permission-gate`, `jev-router` (`northernaut/auto`); pure logic in `extensions/lib/` | 2 ? |
-| `evals/` | 50-example Jev test and results | 2 ? |
-| `skills/quality`, `prompts/quality.md` | /quality: 12-point checklist score (max 60) | 3 |
-| `extensions/` | /improve (Harness2-style self-improvement, opens PRs only) | 5 |
+| `skills/` | planner, researcher, reproducer, fixer, reviewer, release, writer, doc-adr | 1 (done) |
+| `prompts/` | /plan, /research, /reproduce, /fix, /review, /release | 1 (done) |
+| `extensions/` | `permission-gate`, `jev-router` (`northernaut/auto`); pure logic in `extensions/lib/` | 2 (done) |
+| `evals/` | 50-example Jev test and results | 2 (done) |
+| `skills/quality`, `prompts/quality.md` | /quality: 12-point checklist score (max 60) | 3 (done) |
+
+Self-improvement lives in crew (`crew improve`).
 
 Decisions: `docs/adr/`. How to contribute: `CONTRIBUTING.md`. Security: `SECURITY.md`.

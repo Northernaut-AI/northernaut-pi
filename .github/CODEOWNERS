@@ -1,6 +1,5 @@
 # Tier 2 paths need an approval from an owner (Furkan or his friend, whoever sees it first).
-/extensions/   @furkanemirsefa
-/package.json  @furkanemirsefa
-/risk-map.yml  @furkanemirsefa
-/.github/      @furkanemirsefa
-# Add your friend's GitHub handle next to each line.
+/extensions/   @furkanemirsefa @oecer
+/package.json  @furkanemirsefa @oecer
+/risk-map.yml  @furkanemirsefa @oecer
+/.github/      @furkanemirsefa @oecer
