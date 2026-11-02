@@ -29,7 +29,7 @@ test("release notes: refuses a section that is still unreleased or has no date",
 // The eval is a codemode script (no `export`), so the test loads the function from its source.
 test("latency summary: nearest-rank p50, p95 and max", () => {
 	const src = read("evals/run-jev-50.js");
-	const fn = src.match(/function latencySummary[\s\S]*?\n}\n/)?.[0];
+	const fn = src.match(/function latencySummary[\s\S]*?\r?\n}\r?\n/)?.[0];
 	assert.ok(fn, "latencySummary not found in evals/run-jev-50.js");
 	const latencySummary = new Function(`${fn}; return latencySummary;`)();
 	assert.deepEqual(latencySummary([100, 200, 300, 400]), { p50: 200, p95: 400, max: 400 });
