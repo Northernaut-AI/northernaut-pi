@@ -28,4 +28,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --title "$TAG" --notes "$(node scripts/release-notes.mjs "${TAG#v}")"
+        run: |
+          notes="$(node scripts/release-notes.mjs "${TAG#v}")"
+          gh release create "$TAG" --title "$TAG" --notes "$notes"
