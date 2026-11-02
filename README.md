@@ -19,7 +19,7 @@ Shared Pi package for every Northernaut project: skills, prompt templates and ex
 
 ## Permission gate in crew CI
 
-In headless CI nobody can answer the gate and Jev may be unavailable, so it fails closed. crew passes the product's own commands (`product-pack.yml` `commands.*`, plus the test command it resolved) as `CREW_ALLOWED_COMMANDS`, a JSON array. With `CREW_ROLE` set, the gate allows a command that exactly equals one of them (trimmed), or one followed by plain arguments: whitespace-separated words of `A-Z a-z 0-9 _ . , : = / + -` only (no quotes, `$`, `%`, `@`, globs, backslashes or operators), e.g. `npm test -- tests/totals.test.ts`. Outbound, dangerous and Tier 2 path checks run first and still block. Absent or malformed JSON means no allowlist; without `CREW_ROLE` the variable is ignored. `product-pack.yml` is always Tier 2.
+In headless CI nobody can answer the gate and Jev may be unavailable, so it fails closed. crew passes the product's own commands (`product-pack.yml` `commands.*`, plus the test command it resolved) as `CREW_ALLOWED_COMMANDS`, a JSON array. With `CREW_ROLE` set, the gate allows a command that exactly equals one of them (trimmed), or one followed by plain arguments: whitespace-separated words of `A-Z a-z 0-9 _ . , : = / + -` only (no quotes, `$`, `%`, `@`, globs, backslashes or operators), e.g. `npm test -- tests/totals.test.ts`. Outbound, dangerous and Tier 2 path checks run first and still block. Absent or malformed JSON means no allowlist; without `CREW_ROLE` the variable is ignored. `product-pack.yml` is always Tier 2, and so is anything inside a `.git` folder (or a worktree's `.git` file), at any depth.
 
 ## Sandbox
 

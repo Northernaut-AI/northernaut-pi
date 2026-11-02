@@ -10,6 +10,7 @@ All notable changes. Newest first. Versions follow SemVer.
 - `sandbox-bash` extension: with `CREW_SANDBOX` (container name) and `CREW_SANDBOX_ROOT` (host folder mounted at `/work`) set, the `bash` tool runs via `docker exec` in that container. Does nothing when `CREW_SANDBOX` is absent.
 - Decision process in `CONTRIBUTING.md`, ADR template, tag-triggered Release workflow (`scripts/release-notes.mjs`), Jev latency (`summary.latencyMs`) in the eval.
 ### Changed
+- `permission-gate`: `.git` (a folder or a worktree's file, at any depth) is always Tier 2, whatever `risk-map.yml` says, so the host `edit`/`write` tools cannot plant a hook or config that git would run. `.gitignore` and `.github` are not affected by this rule.
 - `permission-gate`: `product-pack.yml` (any folder) is always Tier 2, so an agent cannot widen its own allowlist.
 - `northernaut/auto` routes to Anthropic models directly (`anthropic/claude-*-5-5`), no longer GitHub Copilot.
 

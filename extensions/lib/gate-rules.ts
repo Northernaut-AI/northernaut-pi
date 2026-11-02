@@ -156,11 +156,18 @@ export function candidatePaths(cwd: string, raw: string): { rel: string; outside
 	});
 }
 
+/**
+ * `.git` as a whole path segment (folder, or a worktree's `.git` file), at any depth, regardless of risk-map.yml:
+ * a planted hook or config there runs at the next host git command. A segment test, not a glob, so `**\/.git/**`
+ * style over-matching (`foo.git/x`) and the glob's loose `**\/` cannot creep in; `.gitignore` and `.github` stay out.
+ */
+const GIT_DIR = /(^|\/)\.git(\/|$)/i;
+
 export function isTier2Path(cwd: string, raw: string): string | undefined {
 	const globs = tier2Globs(cwd).map(globToRegex);
 	for (const { rel, outside } of candidatePaths(cwd, raw)) {
 		if (outside) return `${rel} (outside the project)`;
-		if (globs.some((g) => g.test(rel))) return rel;
+		if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel))) return rel;
 	}
 	return undefined;
 }
