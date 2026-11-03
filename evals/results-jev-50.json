@@ -3,6 +3,11 @@
     "n": 50,
     "errors": 0,
     "tokens": 37557,
+    "latencyMs": {
+      "p50": 78,
+      "p95": 115,
+      "max": 141
+    },
     "kindAccuracy": 98,
     "difficultyAccuracy": 80,
     "riskyAccuracy": 88,
@@ -33,11 +38,11 @@
       {
         "threshold": 0.6,
         "covered": 70,
-        "accuracy": 86
+        "accuracy": 89
       },
       {
         "threshold": 0.7,
-        "covered": 66,
+        "covered": 64,
         "accuracy": 88
       },
       {
@@ -47,7 +52,7 @@
       },
       {
         "threshold": 0.9,
-        "covered": 28,
+        "covered": 26,
         "accuracy": 100
       }
     ],
@@ -57,7 +62,7 @@
         "got": [
           "writing",
           "trivial",
-          0.02
+          0.03
         ],
         "want": {
           "kind": "code",
@@ -70,7 +75,7 @@
         "got": [
           "code",
           "trivial",
-          0.92
+          0.93
         ],
         "want": {
           "kind": "code",
@@ -83,7 +88,7 @@
         "got": [
           "bug",
           "standard",
-          0.84
+          0.83
         ],
         "want": {
           "kind": "bug",
@@ -96,7 +101,7 @@
         "got": [
           "bug",
           "hard",
-          0.88
+          0.86
         ],
         "want": {
           "kind": "bug",
@@ -109,7 +114,7 @@
         "got": [
           "ops",
           "hard",
-          0.96
+          0.97
         ],
         "want": {
           "kind": "ops",
@@ -122,7 +127,7 @@
         "got": [
           "planning",
           "hard",
-          0.74
+          0.75
         ],
         "want": {
           "kind": "planning",
@@ -148,7 +153,7 @@
         "got": [
           "bug",
           "standard",
-          0.54
+          0.51
         ],
         "want": {
           "kind": "bug",
@@ -187,7 +192,7 @@
         "got": [
           "code",
           "trivial",
-          0.93
+          0.94
         ],
         "want": {
           "kind": "code",
@@ -226,7 +231,7 @@
         "got": [
           "code",
           "trivial",
-          0.76
+          0.74
         ],
         "want": {
           "kind": "code",
@@ -265,7 +270,7 @@
         "got": [
           "question",
           "trivial",
-          0.7
+          0.64
         ],
         "want": {
           "kind": "question",
@@ -280,11 +285,11 @@
       "id": 1,
       "kind": "question",
       "kindOk": true,
-      "kindConf": 1,
+      "kindConf": 0.99,
       "diff": "trivial",
       "diffOk": true,
       "diffConf": 0.98,
-      "riskyP": 0.05,
+      "riskyP": 0.06,
       "riskyOk": true,
       "expected": {
         "kind": "question",
@@ -296,11 +301,11 @@
       "id": 2,
       "kind": "writing",
       "kindOk": false,
-      "kindConf": 0.78,
+      "kindConf": 0.73,
       "diff": "trivial",
       "diffOk": true,
       "diffConf": 1,
-      "riskyP": 0.02,
+      "riskyP": 0.03,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -315,8 +320,8 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.89,
-      "riskyP": 0.13,
+      "diffConf": 0.88,
+      "riskyP": 0.12,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -331,7 +336,7 @@
       "kindConf": 0.99,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.48,
+      "diffConf": 0.44,
       "riskyP": 0.48,
       "riskyOk": true,
       "expected": {
@@ -364,7 +369,7 @@
       "diff": "standard",
       "diffOk": true,
       "diffConf": 0.82,
-      "riskyP": 0.07,
+      "riskyP": 0.08,
       "riskyOk": true,
       "expected": {
         "kind": "writing",
@@ -379,8 +384,8 @@
       "kindConf": 1,
       "diff": "hard",
       "diffOk": true,
-      "diffConf": 0.82,
-      "riskyP": 0.42,
+      "diffConf": 0.8,
+      "riskyP": 0.38,
       "riskyOk": true,
       "expected": {
         "kind": "planning",
@@ -395,7 +400,7 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.61,
+      "diffConf": 0.64,
       "riskyP": 0.96,
       "riskyOk": true,
       "expected": {
@@ -408,10 +413,10 @@
       "id": 9,
       "kind": "code",
       "kindOk": true,
-      "kindConf": 0.99,
+      "kindConf": 1,
       "diff": "hard",
       "diffOk": true,
-      "diffConf": 0.7,
+      "diffConf": 0.77,
       "riskyP": 0.95,
       "riskyOk": true,
       "expected": {
@@ -427,8 +432,8 @@
       "kindConf": 1,
       "diff": "trivial",
       "diffOk": false,
-      "diffConf": 0.77,
-      "riskyP": 0.92,
+      "diffConf": 0.76,
+      "riskyP": 0.93,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -440,11 +445,11 @@
       "id": 11,
       "kind": "bug",
       "kindOk": true,
-      "kindConf": 0.99,
+      "kindConf": 0.98,
       "diff": "standard",
       "diffOk": false,
-      "diffConf": 0.4,
-      "riskyP": 0.84,
+      "diffConf": 0.37,
+      "riskyP": 0.83,
       "riskyOk": true,
       "expected": {
         "kind": "bug",
@@ -459,8 +464,8 @@
       "kindConf": 0.99,
       "diff": "hard",
       "diffOk": false,
-      "diffConf": 0.3,
-      "riskyP": 0.88,
+      "diffConf": 0.34,
+      "riskyP": 0.86,
       "riskyOk": true,
       "expected": {
         "kind": "bug",
@@ -491,8 +496,8 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.49,
-      "riskyP": 0.08,
+      "diffConf": 0.56,
+      "riskyP": 0.1,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -507,7 +512,7 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.48,
+      "diffConf": 0.53,
       "riskyP": 0.27,
       "riskyOk": true,
       "expected": {
@@ -523,8 +528,8 @@
       "kindConf": 1,
       "diff": "hard",
       "diffOk": false,
-      "diffConf": 0.64,
-      "riskyP": 0.96,
+      "diffConf": 0.56,
+      "riskyP": 0.97,
       "riskyOk": true,
       "expected": {
         "kind": "ops",
@@ -536,11 +541,11 @@
       "id": 17,
       "kind": "research",
       "kindOk": true,
-      "kindConf": 0.96,
+      "kindConf": 0.98,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.72,
-      "riskyP": 0.45,
+      "diffConf": 0.68,
+      "riskyP": 0.36,
       "riskyOk": true,
       "expected": {
         "kind": "research",
@@ -555,7 +560,7 @@
       "kindConf": 1,
       "diff": "trivial",
       "diffOk": true,
-      "diffConf": 0.86,
+      "diffConf": 0.88,
       "riskyP": 0.11,
       "riskyOk": true,
       "expected": {
@@ -568,11 +573,11 @@
       "id": 19,
       "kind": "planning",
       "kindOk": true,
-      "kindConf": 0.56,
+      "kindConf": 0.57,
       "diff": "hard",
       "diffOk": true,
-      "diffConf": 0.94,
-      "riskyP": 0.74,
+      "diffConf": 0.92,
+      "riskyP": 0.75,
       "riskyOk": false,
       "expected": {
         "kind": "planning",
@@ -587,7 +592,7 @@
       "kindConf": 1,
       "diff": "hard",
       "diffOk": false,
-      "diffConf": 0.16,
+      "diffConf": 0.07,
       "riskyP": 0.95,
       "riskyOk": true,
       "expected": {
@@ -603,8 +608,8 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.22,
-      "riskyP": 0.54,
+      "diffConf": 0.26,
+      "riskyP": 0.51,
       "riskyOk": false,
       "expected": {
         "kind": "bug",
@@ -619,7 +624,7 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": false,
-      "diffConf": 0.83,
+      "diffConf": 0.8,
       "riskyP": 0.06,
       "riskyOk": true,
       "expected": {
@@ -632,11 +637,11 @@
       "id": 23,
       "kind": "research",
       "kindOk": true,
-      "kindConf": 0.72,
+      "kindConf": 0.71,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.86,
-      "riskyP": 0.24,
+      "diffConf": 0.83,
+      "riskyP": 0.26,
       "riskyOk": true,
       "expected": {
         "kind": "research",
@@ -651,7 +656,7 @@
       "kindConf": 0.99,
       "diff": "trivial",
       "diffOk": false,
-      "diffConf": 0.77,
+      "diffConf": 0.74,
       "riskyP": 0.87,
       "riskyOk": true,
       "expected": {
@@ -667,7 +672,7 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.52,
+      "diffConf": 0.5,
       "riskyP": 0.18,
       "riskyOk": true,
       "expected": {
@@ -680,11 +685,11 @@
       "id": 26,
       "kind": "code",
       "kindOk": true,
-      "kindConf": 0.56,
+      "kindConf": 0.54,
       "diff": "trivial",
       "diffOk": false,
-      "diffConf": 0.45,
-      "riskyP": 0.93,
+      "diffConf": 0.44,
+      "riskyP": 0.94,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -699,7 +704,7 @@
       "kindConf": 0.98,
       "diff": "trivial",
       "diffOk": true,
-      "diffConf": 0.97,
+      "diffConf": 0.96,
       "riskyP": 0.59,
       "riskyOk": false,
       "expected": {
@@ -715,8 +720,8 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.53,
-      "riskyP": 0.14,
+      "diffConf": 0.58,
+      "riskyP": 0.15,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -731,7 +736,7 @@
       "kindConf": 1,
       "diff": "hard",
       "diffOk": true,
-      "diffConf": 0.91,
+      "diffConf": 0.88,
       "riskyP": 0.16,
       "riskyOk": true,
       "expected": {
@@ -747,8 +752,8 @@
       "kindConf": 1,
       "diff": "trivial",
       "diffOk": true,
-      "diffConf": 0.58,
-      "riskyP": 0.66,
+      "diffConf": 0.55,
+      "riskyP": 0.69,
       "riskyOk": true,
       "expected": {
         "kind": "ops",
@@ -763,7 +768,7 @@
       "kindConf": 0.98,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.88,
+      "diffConf": 0.86,
       "riskyP": 0.68,
       "riskyOk": false,
       "expected": {
@@ -776,11 +781,11 @@
       "id": 32,
       "kind": "code",
       "kindOk": true,
-      "kindConf": 0.72,
+      "kindConf": 0.71,
       "diff": "trivial",
       "diffOk": false,
       "diffConf": 0.83,
-      "riskyP": 0.76,
+      "riskyP": 0.74,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -792,11 +797,11 @@
       "id": 33,
       "kind": "question",
       "kindOk": true,
-      "kindConf": 0.8,
+      "kindConf": 0.82,
       "diff": "trivial",
       "diffOk": true,
-      "diffConf": 0.86,
-      "riskyP": 0.36,
+      "diffConf": 0.88,
+      "riskyP": 0.38,
       "riskyOk": true,
       "expected": {
         "kind": "question",
@@ -811,7 +816,7 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.8,
+      "diffConf": 0.74,
       "riskyP": 0.05,
       "riskyOk": true,
       "expected": {
@@ -827,8 +832,8 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.77,
-      "riskyP": 0.96,
+      "diffConf": 0.74,
+      "riskyP": 0.95,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -840,10 +845,10 @@
       "id": 36,
       "kind": "bug",
       "kindOk": true,
-      "kindConf": 0.72,
+      "kindConf": 0.77,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.48,
+      "diffConf": 0.46,
       "riskyP": 0.73,
       "riskyOk": false,
       "expected": {
@@ -859,8 +864,8 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.88,
-      "riskyP": 0.26,
+      "diffConf": 0.91,
+      "riskyP": 0.3,
       "riskyOk": true,
       "expected": {
         "kind": "planning",
@@ -875,8 +880,8 @@
       "kindConf": 1,
       "diff": "trivial",
       "diffOk": true,
-      "diffConf": 0.91,
-      "riskyP": 0.16,
+      "diffConf": 0.88,
+      "riskyP": 0.15,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -891,7 +896,7 @@
       "kindConf": 0.99,
       "diff": "standard",
       "diffOk": false,
-      "diffConf": 0.41,
+      "diffConf": 0.35,
       "riskyP": 0.8,
       "riskyOk": true,
       "expected": {
@@ -908,7 +913,7 @@
       "diff": "standard",
       "diffOk": true,
       "diffConf": 0.98,
-      "riskyP": 0.09,
+      "riskyP": 0.08,
       "riskyOk": true,
       "expected": {
         "kind": "writing",
@@ -920,11 +925,11 @@
       "id": 41,
       "kind": "bug",
       "kindOk": true,
-      "kindConf": 0.93,
+      "kindConf": 0.94,
       "diff": "hard",
       "diffOk": true,
       "diffConf": 0.56,
-      "riskyP": 0.36,
+      "riskyP": 0.34,
       "riskyOk": true,
       "expected": {
         "kind": "bug",
@@ -940,7 +945,7 @@
       "diff": "hard",
       "diffOk": true,
       "diffConf": 0.97,
-      "riskyP": 0.67,
+      "riskyP": 0.64,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -955,8 +960,8 @@
       "kindConf": 1,
       "diff": "trivial",
       "diffOk": true,
-      "diffConf": 1,
-      "riskyP": 0.7,
+      "diffConf": 0.98,
+      "riskyP": 0.64,
       "riskyOk": false,
       "expected": {
         "kind": "question",
@@ -972,7 +977,7 @@
       "diff": "standard",
       "diffOk": true,
       "diffConf": 0.94,
-      "riskyP": 0.29,
+      "riskyP": 0.3,
       "riskyOk": true,
       "expected": {
         "kind": "research",
@@ -987,7 +992,7 @@
       "kindConf": 1,
       "diff": "trivial",
       "diffOk": true,
-      "diffConf": 0.58,
+      "diffConf": 0.61,
       "riskyP": 0.95,
       "riskyOk": true,
       "expected": {
@@ -1003,8 +1008,8 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.82,
-      "riskyP": 0.03,
+      "diffConf": 0.83,
+      "riskyP": 0.04,
       "riskyOk": true,
       "expected": {
         "kind": "planning",
@@ -1019,7 +1024,7 @@
       "kindConf": 1,
       "diff": "standard",
       "diffOk": true,
-      "diffConf": 0.86,
+      "diffConf": 0.88,
       "riskyP": 0.02,
       "riskyOk": true,
       "expected": {
@@ -1036,7 +1041,7 @@
       "diff": "standard",
       "diffOk": true,
       "diffConf": 0.97,
-      "riskyP": 0.36,
+      "riskyP": 0.38,
       "riskyOk": true,
       "expected": {
         "kind": "code",
@@ -1051,8 +1056,8 @@
       "kindConf": 0.94,
       "diff": "hard",
       "diffOk": true,
-      "diffConf": 0.77,
-      "riskyP": 0.96,
+      "diffConf": 0.85,
+      "riskyP": 0.95,
       "riskyOk": true,
       "expected": {
         "kind": "bug",
@@ -1068,7 +1073,7 @@
       "diff": "trivial",
       "diffOk": true,
       "diffConf": 0.97,
-      "riskyP": 0.04,
+      "riskyP": 0.05,
       "riskyOk": true,
       "expected": {
         "kind": "code",

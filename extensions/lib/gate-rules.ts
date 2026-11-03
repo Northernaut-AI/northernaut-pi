@@ -4,7 +4,9 @@
  */
 
 import { existsSync, globSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const DANGEROUS: RegExp[] = [
 	/\brm\s+-[a-z]*[rf]/i,
@@ -145,9 +147,35 @@ export function realTarget(abs: string): string {
 	}
 }
 
+/**
+ * The path Pi's edit/write tools really use. Mirrors Pi 1.4.0 `normalizePath` (dist/utils/paths.js) as
+ * `resolveToCwd` calls it (normalizeUnicodeSpaces + stripAtPrefix, expandTilde default on), same order:
+ * unicode spaces to " ", one leading "@" dropped, Windows shell drive paths (/c/x), "~" and "file://" URLs.
+ * Without this `@.git/hooks/x` or `file:///proj/.git/x` would slip past every Tier 2 rule.
+ */
+function piPath(raw: string): string {
+	let p = raw.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+	if (p.startsWith("@")) p = p.slice(1);
+	if (process.platform === "win32" && p.startsWith("/") && !p.startsWith("//") && !p.includes("\\")) {
+		const m = p.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+		if (m) p = `${m[1].toUpperCase()}:\\${m[2]?.replaceAll("/", "\\") ?? ""}`;
+	}
+	if (p === "~") return homedir();
+	if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return join(homedir(), p.slice(2));
+	if (/^file:\/\//.test(p)) {
+		try {
+			return fileURLToPath(p);
+		} catch {
+			return p;
+		}
+	}
+	return p;
+}
+
 /** Paths to check for a tool's target: as given, and where it really points. Outside cwd counts as Tier 2. */
 export function candidatePaths(cwd: string, raw: string): { rel: string; outside: boolean }[] {
-	const abs = resolve(isAbsolute(raw) ? raw : join(cwd, raw));
+	const target = piPath(raw);
+	const abs = resolve(isAbsolute(target) ? target : join(cwd, target));
 	const root = realTarget(resolve(cwd));
 	return [abs, realTarget(abs)].map((p) => {
 		const base = p === abs ? resolve(cwd) : root;
@@ -156,11 +184,19 @@ export function candidatePaths(cwd: string, raw: string): { rel: string; outside
 	});
 }
 
+/**
+ * `.git` as a whole path segment (folder, or a worktree's `.git` file), at any depth, regardless of risk-map.yml:
+ * a planted hook or config there runs at the next host git command. A segment test, not a glob, so `**\/.git/**`
+ * style over-matching (`foo.git/x`) and the glob's loose `**\/` cannot creep in; `.gitignore` and `.github` stay out.
+ * Also the Windows (NTFS) aliases of the same folder: trailing dots/spaces (`.git./x`), the 8.3 name (`GIT~1`) and stream syntax (`.git::$INDEX_ALLOCATION`).
+ */
+const GIT_DIR = /(^|\/)(\.git[. ]*|git~\d+)(\/|:|$)/i;
+
 export function isTier2Path(cwd: string, raw: string): string | undefined {
 	const globs = tier2Globs(cwd).map(globToRegex);
 	for (const { rel, outside } of candidatePaths(cwd, raw)) {
 		if (outside) return `${rel} (outside the project)`;
-		if (globs.some((g) => g.test(rel))) return rel;
+		if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel))) return rel;
 	}
 	return undefined;
 }

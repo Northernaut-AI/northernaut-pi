@@ -96,6 +96,40 @@ describe("Tier 2 paths", () => {
 	});
 });
 
+describe(".git is always Tier 2", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-git-"));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const bare = join(dir, "bare");
+	const mapped = join(dir, "mapped");
+	mkdirSync(bare);
+	mkdirSync(mapped);
+	writeFileSync(join(mapped, "risk-map.yml"), 'tier2:\n  - "src/payments/**"\n');
+	for (const [name, proj] of [["no map", bare], ["map without it", mapped]] as const) {
+		for (const p of [".git/hooks/pre-commit", ".git/config", "sub/.git/config", ".git", "sub/.git", "sub\\.git\\hooks\\x", ".GIT/config", "@.git/config", "@.git/hooks/pre-commit", ".git./config", ".git /config", ".git../config", "GIT~1/config", "sub/git~2/hooks/x", ".git::$INDEX_ALLOCATION/config", ".git::$INDEX_ALLOCATION", ".git\u00A0/config", "file://" + bare.replace(/\\/g, "/") + "/.git/config"]) {
+			test(`${name}: ${p} is Tier 2`, () => assert.ok(isTier2Path(proj, p)));
+		}
+		for (const p of [".gitignore", ".gitattributes", "src/git.ts", "src/my.git.ts", "src/.github/x.yml", ".gitmodules", "x/.git.bak/y", "@src/git.ts", "src/git~/x"]) {
+			test(`${name}: ${p} is not Tier 2`, () => assert.equal(isTier2Path(proj, p), undefined));
+		}
+	}
+	test(".github/** is decided by its own entry only", () => {
+		assert.equal(isTier2Path(mapped, ".github/workflows/x.yml"), undefined);
+		assert.ok(isTier2Path(bare, ".github/workflows/x.yml"));
+	});
+	test("a leading @ (Pi strips it) cannot hide a Tier 2 path", () => {
+		const proj = join(dir, "atmap");
+		mkdirSync(proj);
+		writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n');
+		assert.ok(isTier2Path(proj, "@package.json"));
+		assert.ok(isTier2Path(proj, "@risk-map.yml"));
+		assert.equal(isTier2Path(proj, "@src/app.ts"), undefined);
+	});
+	test("shell command writing into .git is reported", () => {
+		assert.ok(tier2PathsInCommand(bare, "cp x .git/hooks/pre-push").includes(".git/hooks/pre-push"));
+		assert.ok(tier2PathsInCommand(mapped, "cp x .git/hooks/pre-push").includes(".git/hooks/pre-push"));
+	});
+});
+
 describe("Tier 2 paths in shell commands (crew live test 3)", () => {
 	const proj = mkdtempSync(join(tmpdir(), "gate-cmd-"));
 	writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "src/payments/**"\n');
