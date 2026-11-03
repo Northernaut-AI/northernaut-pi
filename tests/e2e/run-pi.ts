@@ -11,7 +11,7 @@ export const pi = process.env.NPI_E2E_PI;
 /** Skips without Pi; fails instead when CREW_E2E_REQUIRED=1 (CI). */
 export function needPi(t: TestContext): boolean {
 	if (pi) return true;
-	const reason = "NPI_E2E_PI not set (path to a Pi 1.4.0 binary)";
+	const reason = "NPI_E2E_PI not set (path to a Pi 1.5.0 binary)";
 	if (process.env.CREW_E2E_REQUIRED === "1") assert.fail(reason);
 	t.skip(reason);
 	return false;

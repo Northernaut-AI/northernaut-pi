@@ -42,7 +42,7 @@ function runBash(command: string, env: Record<string, string> = {}) {
 	return runTool("bash", { command }, env);
 }
 
-describe("permission gate inside real Pi 1.4.0", () => {
+describe("permission gate inside real Pi 1.5.0", () => {
 	test("headless gate blocks a dangerous command", (t) => {
 		if (!needPi(t)) return;
 		const { end, proj, text } = runBash("rm -rf build");
