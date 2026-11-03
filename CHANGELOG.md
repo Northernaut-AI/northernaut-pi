@@ -2,7 +2,7 @@
 
 All notable changes. Newest first. Versions follow SemVer.
 
-## [0.3.0] - unreleased
+## [0.3.0] - 2026-11-02
 ### Added
 - Phase 3: `quality` skill and `/quality` prompt (12-point checklist, max 60).
 - CI workflow (`npm test`), pre-push guard against direct pushes to `main`, `scripts/setup.sh`.
