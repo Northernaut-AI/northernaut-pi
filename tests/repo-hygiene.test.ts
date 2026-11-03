@@ -6,8 +6,8 @@ const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), "u
 
 test("peer dependencies are pinned", () => {
 	const peers = JSON.parse(read("package.json")).peerDependencies;
-	assert.equal(peers["@earendil-works/pi-coding-agent"], "~1.4.0");
-	assert.equal(peers["@earendil-works/pi-ai"], "~1.4.0");
+	assert.equal(peers["@earendil-works/pi-coding-agent"], "~1.5.0");
+	assert.equal(peers["@earendil-works/pi-ai"], "~1.5.0");
 	assert.equal(peers.typebox, "~1.3.27");
 });
 

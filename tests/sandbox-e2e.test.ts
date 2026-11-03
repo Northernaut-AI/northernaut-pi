@@ -43,7 +43,7 @@ function run(sandbox: boolean, { gate = false, command = "ls" } = {}) {
 	return { end, proj, argv: existsSync(argvFile) ? (JSON.parse(readFileSync(argvFile, "utf8")) as string[]) : undefined };
 }
 
-describe("sandbox-bash inside real Pi 1.4.0", () => {
+describe("sandbox-bash inside real Pi 1.5.0", () => {
 	test("with CREW_SANDBOX, bash goes through docker exec", (t) => {
 		// The fake docker is a POSIX script: Windows cannot run it. Linux CI covers this wiring.
 		if (process.platform === "win32") return t.skip("the fake docker needs a POSIX host; Linux CI covers this test");

@@ -2,6 +2,10 @@
 
 All notable changes. Newest first. Versions follow SemVer.
 
+## [Unreleased]
+### Changed
+- Pi 1.5.0: peers `~1.5.0` (`pi-coding-agent`, `pi-ai`), CI and Release install 1.5.0. `normalizePath` and `resolveToCwd`, which the gate mirrors, are unchanged in 1.5.0; all gate and sandbox end-to-end tests pass on it.
+
 ## [0.3.0] - 2026-11-02
 ### Added
 - Phase 3: `quality` skill and `/quality` prompt (12-point checklist, max 60).

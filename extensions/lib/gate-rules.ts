@@ -148,7 +148,7 @@ export function realTarget(abs: string): string {
 }
 
 /**
- * The path Pi's edit/write tools really use. Mirrors Pi 1.4.0 `normalizePath` (dist/utils/paths.js) as
+ * The path Pi's edit/write tools really use. Mirrors Pi 1.4.0 and 1.5.0 `normalizePath` (dist/utils/paths.js, same in both) as
  * `resolveToCwd` calls it (normalizeUnicodeSpaces + stripAtPrefix, expandTilde default on), same order:
  * unicode spaces to " ", one leading "@" dropped, Windows shell drive paths (/c/x), "~" and "file://" URLs.
  * Without this `@.git/hooks/x` or `file:///proj/.git/x` would slip past every Tier 2 rule.
