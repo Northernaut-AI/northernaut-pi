@@ -3,6 +3,9 @@
 All notable changes. Newest first. Versions follow SemVer.
 
 ## [Unreleased]
+### Added
+- Crew roles (`CREW_ROLE` set) may not run crew's person-only commands: `crew merge`, `crew pr-ready`, `crew approve`, `crew reject`, `crew resume`, `crew delete`, `crew publish`, `crew run`, `crew board`, `crew fix-pr`, `crew improve`, `crew panel` and `crew issues --file`, also through `node .../crew/src/cli.ts`, `npx` and wrappers. A step steered by issue text could otherwise merge a PR or approve its own job (Northernaut-AI/crew#78).
+- Crew roles may not read or change crew's own state with any tool: `~/.crew/panel` (the panel token), `~/.crew/settings.json` and `~/.crew/jobs`, or the same under `CREW_HOME`. Worktrees under it stay usable (Northernaut-AI/crew#78, #36).
 ### Changed
 - Pi 1.5.0: peers `~1.5.0` (`pi-coding-agent`, `pi-ai`), CI and Release install 1.5.0. `normalizePath` and `resolveToCwd`, which the gate mirrors, are unchanged in 1.5.0; all gate and sandbox end-to-end tests pass on it.
 

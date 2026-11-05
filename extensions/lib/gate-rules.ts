@@ -333,6 +333,12 @@ const GH_WRITE_VERBS = new Set([
 	"cancel", "rerun", "enable", "disable", "ready", "revert", "update-branch",
 ]);
 const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice"]);
+/** crew commands that act for a person (approve, merge, push, start or spend): a crew step must never run them. */
+const CREW_PERSON_ONLY = new Set(["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel"]);
+/** Programs that run the crew CLI as an argument: `node .../crew/src/cli.ts merge`, `npx crew merge`. */
+const JS_RUNNERS = new Set(["node", "npx", "bunx", "bun", "tsx", "deno", "npm", "pnpm", "yarn"]);
+/** In the fallback only the rare words, so `cd crew && npm run build` still runs. */
+const CREW_PERSON_RARE = ["merge", "pr-ready", "approve", "fix-pr", "publish"];
 
 function commandName(word: string): string {
 	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.exe$/i, "").toLowerCase();
@@ -358,6 +364,12 @@ function subcommand(words: string[], from: number, valueOpts: Set<string>): numb
 function segmentIsOutbound(words: string[]): boolean {
 	const ci = commandIndex(words);
 	const name = words[ci] ? commandName(words[ci]) : "";
+	// `crew merge`, and the CLI run directly: `node /x/crew/src/cli.ts approve`, `npx crew merge`.
+	const crewAt = name === "crew" ? ci : JS_RUNNERS.has(name) ? words.findIndex((w, k) => k > ci && (commandName(w) === "crew" || /(^|\/)crew\/src\/cli\.ts$/.test(w.replace(/\\/g, "/")))) : -1;
+	if (crewAt >= 0) {
+		const sub = words.slice(crewAt + 1).find((w) => !w.startsWith("-"));
+		if (sub && (CREW_PERSON_ONLY.has(sub) || (sub === "issues" && words.includes("--file")))) return true;
+	}
 	if (name === "git") {
 		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
 		return GIT_OUTBOUND.has(words[si] ?? "");
@@ -406,6 +418,7 @@ function mentionsOutbound(command: string): boolean {
 	const words = new Set(flat.split(/[^a-z0-9._-]+/).filter(Boolean));
 	if ((words.has("git") || words.has("git.exe")) && [...GIT_OUTBOUND].some((v) => words.has(v))) return true;
 	if ((words.has("gh") || words.has("gh.exe")) && (words.has("api") ? /\b(post|put|patch|delete)\b|\s-[ff]|--(raw-)?field|--input/i.test(flat) : [...GH_WRITE_VERBS].some((v) => words.has(v)))) return true;
+	if ((words.has("crew") || /crew[/]src[/]cli\.ts/.test(flat.replace(/\\/g, "/"))) && CREW_PERSON_RARE.some((v) => words.has(v))) return true;
 	return false;
 }
 
@@ -418,4 +431,18 @@ export function isOutbound(command: string, depth = 0): boolean {
 		if (depth < 2 && words.some((w) => /\s/.test(w) && isOutbound(w, depth + 1))) return true;
 	}
 	return false;
+}
+
+/**
+ * crew's own state: the panel token, the settings that can skip approvals, the job files. A crew step that reads the token can
+ * drive the panel (approve its own job, merge); one that writes the others can skip its own approvals. `crewHome`: CREW_HOME.
+ */
+export function touchesCrewState(text: string, crewHome?: string): boolean {
+	// JSON doubles each backslash, and a Windows path may use either separator.
+	const flat = text.replace(/[\\/]+/g, "/");
+	if (/(^|[^A-Za-z0-9_.-])\.crew\/(panel|settings\.json|jobs)(\b|\/|$)/.test(flat)) return true;
+	if (!crewHome) return false;
+	const home = crewHome.replace(/[\\/]+/g, "/").replace(/\/$/, "");
+	// Not the whole folder: worktree jobs run inside <CREW_HOME>/worktrees.
+	return home.length > 1 && ["/panel", "/settings.json", "/jobs"].some((p) => flat.includes(home + p));
 }

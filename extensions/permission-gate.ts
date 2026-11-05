@@ -3,7 +3,8 @@
  *
  * Asks before a tool call that could do damage:
  * - bash/powershell, in this order:
- *   1. crew roles (CREW_ROLE set) may never send work outside (git push, gh pr create, curl POST...): blocked.
+ *   1. crew roles (CREW_ROLE set) may never send work outside (git push, gh pr create, curl POST, crew merge...)
+ *      or touch crew's own state (~/.crew/panel, settings.json, jobs): blocked.
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
  *   3. a plainly read-only command (no shell syntax, no writing options): allowed.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
@@ -17,7 +18,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, parseAllowedCommands, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, parseAllowedCommands, tier2PathsInCommand, touchesCrewState } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -51,6 +52,11 @@ async function ask(ctx: ExtensionContext, title: string, detail: string) {
 
 export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
+		const role = process.env.CREW_ROLE;
+		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.
+		if (role && touchesCrewState(JSON.stringify(event.input ?? {}), process.env.CREW_HOME)) {
+			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job files): ${event.toolName}` };
+		}
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
 			const crewRole = process.env.CREW_ROLE;
