@@ -36,6 +36,63 @@ describe("gate handler behaviour (review round 2)", () => {
 			delete process.env.CREW_ROLE;
 		}
 	});
+	test("crew role: crew's person-only commands are blocked, however they are spelled", async () => {
+		process.env.CREW_ROLE = "worker";
+		try {
+			for (const cmd of [
+				"crew merge --repo . --pr 7 --sha abc",
+				"crew pr-ready --repo . --pr 7",
+				"crew approve j202611051044ffkm",
+				"env -u CREW_ROLE crew merge --repo . --pr 7 --sha abc",
+				"CREW_ROLE= crew approve j1",
+				"node /home/me/dev/crew/src/cli.ts merge --repo . --pr 7",
+				"npx crew approve j1",
+				"cd /x && crew run fix-it",
+				"crew issues j1 --file",
+				'bash -c "crew merge --pr 7"',
+				"cr\\ew mer\\ge --pr 7",
+			]) {
+				const r = (await handler()(bash(cmd), ctx)) as { block?: boolean; reason?: string };
+				assert.equal(r?.block, true, cmd);
+				assert.match(r.reason ?? "", /may not send work outside/, cmd);
+			}
+			for (const cmd of ["crew status", "crew log j1", "crew issues j1", "ls crew", "cd crew && npm run build", "git -C crew status"]) {
+				const r = (await handler()(bash(cmd), ctx)) as { block?: boolean; reason?: string } | undefined;
+				assert.doesNotMatch(r?.reason ?? "", /may not send work outside/, cmd);
+			}
+		} finally {
+			delete process.env.CREW_ROLE;
+		}
+	});
+	test("crew role: crew's own state is off limits to every tool", async () => {
+		process.env.CREW_ROLE = "worker";
+		process.env.CREW_HOME = "/srv/crewhome";
+		try {
+			const calls = [
+				bash("cat ~/.crew/panel/token"),
+				bash("cat $HOME/.crew/settings.json"),
+				bash('cd ~ && sed -i "s/false/true/" .crew/settings.json'),
+				bash("ls /srv/crewhome/jobs"),
+				bash("type C:\\Users\\me\\.crew\\panel\\token"),
+				{ toolName: "read", input: { path: "/home/me/.crew/panel/token" } },
+				{ toolName: "write", input: { path: "/home/me/.crew/jobs/j1.json", content: "{}" } },
+				{ toolName: "edit", input: { path: "/srv/crewhome/settings.json" } },
+			];
+			for (const call of calls) {
+				const r = (await handler()(call, ctx)) as { block?: boolean; reason?: string };
+				assert.equal(r?.block, true, JSON.stringify(call));
+				assert.match(r.reason ?? "", /crew's own state/);
+			}
+			assert.equal(await handler()({ toolName: "read", input: { path: join(proj, ".crew.json") } }, ctx), undefined, "a repo's .crew.json is not crew state");
+			for (const path of ["/srv/crewhome/worktrees/crew-j1/src/a.ts", "/home/me/.crew/worktrees/crew-j1/src/a.ts"]) {
+				assert.equal(await handler()({ toolName: "read", input: { path } }, ctx), undefined, `a worktree job works in ${path}`);
+			}
+		} finally {
+			delete process.env.CREW_ROLE;
+			delete process.env.CREW_HOME;
+		}
+		assert.equal(await handler()({ toolName: "read", input: { path: "/home/me/.crew/panel/token" } }, ctx), undefined, "only crew steps are limited");
+	});
 	test("Tier 2 path in a shell command is blocked without a UI", async () => {
 		const r = (await handler()(bash("sed -i s/0.1.0/0.2.0/ package.json"), ctx)) as { block?: boolean; reason?: string };
 		assert.equal(r?.block, true);
