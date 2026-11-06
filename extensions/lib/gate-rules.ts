@@ -215,8 +215,11 @@ export class RealPaths {
 	private lists = new Map<string, { byName: Map<string, Dirent>; folded: Set<string> } | undefined>();
 	private steps = new Map<string, string | undefined>();
 	readonly budget: number;
-	constructor(budget = Infinity) {
+	/** The OS whose name rules apply (a test can ask for darwin or win32 rules on Linux). */
+	readonly platform: NodeJS.Platform;
+	constructor(budget = Infinity, platform: NodeJS.Platform = process.platform) {
 		this.budget = budget;
+		this.platform = platform;
 	}
 
 	/** Real target of absolute `abs`: follows symlinks/junctions, also for a path that does not exist yet (deepest existing folder, then the rest). */
@@ -274,9 +277,12 @@ export class RealPaths {
 		const entry = list.byName.get(name);
 		// A link, a junction (listed as a link on Windows) or anything unusual: ask where it really points.
 		if (entry) return entry.isDirectory() || entry.isFile() ? key : this.realpath(key);
-		if (process.platform === "linux") return undefined;
-		// Elsewhere names are case-insensitive, and Windows also opens aliases: 8.3 names (`FURKAN~1`), trailing dots and spaces, `:streams`.
-		return /~|[. ]$|:/.test(name) || list.folded.has(name.toLowerCase()) ? this.realpath(key) : undefined;
+		if (this.platform === "linux") return undefined;
+		// Elsewhere the OS may open a name the folder lists differently: another case, another Unicode normalization (APFS),
+		// another case folding (NTFS), or a Windows alias (8.3 `FURKAN~1`, trailing dots and spaces, `:streams`). Only for printable
+		// ASCII does toLowerCase fold exactly as NTFS and APFS do, so only then may an unlisted name count as not existing.
+		const plainAscii = /^[\x20-\x7e]*$/.test(name) && !/~|[. ]$|:/.test(name);
+		return plainAscii && !list.folded.has(name.toLowerCase()) ? undefined : this.realpath(key);
 	}
 }
 

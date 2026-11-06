@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -242,5 +242,43 @@ describe("globMatcher: linear time, same meaning", () => {
 		assert.equal(globMatcher(`${"**/".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
 		assert.equal(globMatcher(`${"***".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
 		assert.ok(Date.now() - start < 200, `took ${Date.now() - start} ms`);
+	});
+});
+
+describe("RealPaths: a name the folder does not list (darwin and win32 rules)", () => {
+	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "gate-names-")));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const nfc = "café";
+	const nfd = "café";
+	mkdirSync(join(dir, nfc));
+	mkdirSync(join(dir, "Istanbul"));
+	/** File-system calls `rp` makes to resolve `name` in `dir`, after `dir` itself is listed. */
+	const callsFor = (rp: RealPaths, name: string) => {
+		rp.real(join(dir, "warm-up"));
+		const before = rp.calls;
+		rp.real(join(dir, name));
+		return rp.calls - before;
+	};
+	for (const platform of ["darwin", "win32"] as const) {
+		test(`${platform}: plain ASCII not listed counts as not existing, with no call`, () => {
+			assert.equal(callsFor(new RealPaths(Infinity, platform), "missing.ts"), 0);
+		});
+		test(`${platform}: an ASCII case variant of a listed name is asked`, () => {
+			assert.equal(callsFor(new RealPaths(Infinity, platform), "ISTANBUL"), 1);
+		});
+		test(`${platform}: the NFD form of a listed NFC name is asked (APFS ignores normalization)`, () => {
+			assert.equal(callsFor(new RealPaths(Infinity, platform), nfd), 1);
+		});
+		test(`${platform}: a non-ASCII case variant is asked (NTFS folding is not toLowerCase)`, () => {
+			assert.equal(callsFor(new RealPaths(Infinity, platform), "İSTANBUL"), 1);
+			assert.equal(callsFor(new RealPaths(Infinity, platform), "ıstanbul"), 1);
+		});
+	}
+	test("linux: a name not listed does not exist, with no call", () => {
+		assert.equal(callsFor(new RealPaths(Infinity, "linux"), nfd), 0);
+	});
+	test("darwin only: the NFD name resolves to the real NFC folder", (t) => {
+		if (process.platform !== "darwin") return t.skip("APFS normalization only exists on macOS");
+		assert.equal(new RealPaths().real(join(dir, nfd, "x")).normalize("NFC"), join(dir, nfc, "x"));
 	});
 });
