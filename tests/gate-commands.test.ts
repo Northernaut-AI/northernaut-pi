@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_CHECKED_COMMAND, isOutbound, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_CHECKED_COMMAND, isOutbound, outsidePathsInCommand, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "gate-cmd2-"));
 writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "extensions/**"\n  - "src/payments/**"\n');
@@ -515,5 +515,30 @@ describe("crew state: forms the shell expands (security review)", () => {
 		const under = await gateIn(env, bash(`cat ${Array.from({ length: MAX_CHECKED_COMMAND / 14 }, (_, i) => `src/f${i}.ts`).join(" ")}`.slice(0, MAX_CHECKED_COMMAND)), c);
 		assert.doesNotMatch(under?.reason ?? "", /too large/);
 		assert.ok(Date.now() - start < 3000, `took ${Date.now() - start} ms`);
+	});
+});
+
+describe("crew roles: outside paths in attached values and tilde forms (security review)", () => {
+	for (const cmd of ["cat ~root/.bashrc", "cat ~+/../x", "grep -f/etc/hostname x src", "head -n1 ~/x", "cd", "cd --", "cd -P"]) {
+		test(`crew: ${cmd} is not allowed outright`, async () => {
+			const r = await gateIn({ CREW_ROLE: "worker" }, bash(cmd));
+			assert.equal(r?.block, true, cmd);
+			assert.match(r?.reason ?? "", /outside the project|cannot be checked/, cmd);
+		});
+	}
+	test("outsidePathsInCommand names each form", () => {
+		assert.deepEqual(outsidePathsInCommand(proj, "cat ~root/.bashrc"), ["~root/.bashrc (a ~ form that cannot be checked)"]);
+		assert.deepEqual(outsidePathsInCommand(proj, "cat ~+/../x"), ["~+/../x (a ~ form that cannot be checked)"]);
+		assert.match(outsidePathsInCommand(proj, "grep -f/etc/hostname x src").join(), /etc\/hostname \(outside the project\)/);
+		assert.deepEqual(outsidePathsInCommand(proj, "cd --"), ["~ (outside the project)"]);
+		assert.deepEqual(outsidePathsInCommand(proj, "cd -- -x"), []);
+		assert.deepEqual(outsidePathsInCommand(proj, "cd src"), []);
+	});
+	test("person: unchanged", async () => {
+		for (const cmd of ["cat ~root/.bashrc", "grep -f/etc/hostname x src"]) assert.equal(await gateIn({}, bash(cmd)), undefined, cmd);
+	});
+	test("a Tier 2 path inside braces is found (person and crew)", async () => {
+		assert.ok(tier2PathsInCommand(proj, "sed -i s/a/b/ {package.json,x}").length > 0);
+		assert.match((await gateIn({}, bash("sed -i s/a/b/ {package.json,x}")))?.reason ?? "", /Tier 2/);
 	});
 });

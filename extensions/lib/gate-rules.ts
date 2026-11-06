@@ -265,20 +265,36 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: st
 }
 
 /**
- * Paths a command names outside the project (`..`, `/etc/x`, `~`, or a symlink that points out). For crew roles even a
- * read-only command that names one is not allowed outright: it asks, as any command with such a path does.
+ * Paths a command names outside the project (`..`, `/etc/x`, `~`, a symlink that points out, also as an attached option
+ * value: `-f/etc/x`), and what cannot be checked (`~user`, `~+`). A `cd` with no target goes to `~`. For crew roles even a
+ * read-only command that names one is not allowed outright: it asks.
  */
 export function outsidePathsInCommand(cwd: string, command: string): string[] {
-	const home = shellWords(command).filter((w) => /^~[^/\\]*$/.test(w)).map((w) => `${w} (outside the project)`);
-	return [...home, ...pathsInCommand(cwd, command, (p) => {
+	const outside = (p: string) => {
 		const out = candidatePaths(cwd, p).find((c) => c.outside);
 		return out && `${out.rel} (outside the project)`;
-	})];
+	};
+	const hits: string[] = [];
+	for (const words of shellSegments(command)) {
+		const ci = commandIndex(words);
+		if (CD_COMMANDS.has(commandName(words[ci] ?? "")) && cdTarget(words, ci) === undefined) hits.push("~ (outside the project)");
+		for (const v of words.flatMap(wordValues)) {
+			if (UNCHECKABLE_TILDE.test(v)) hits.push(`${v} (a ~ form that cannot be checked)`);
+			else if (v === "~") hits.push(outside(v) ?? "");
+		}
+	}
+	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true)])];
 }
 
-/** The path-like words of a command (globs expanded against `cwd`), each passed to `check`; what it returns, deduplicated. */
-function pathsInCommand(cwd: string, command: string, check: (path: string) => string | undefined): string[] {
-	const words = shellWords(command);
+/**
+ * The path-like words of a command (braces and globs expanded against `cwd`), each passed to `check`; what it returns,
+ * deduplicated. `attached`: also the value of a short option written together with it (`-f/etc/x`).
+ */
+function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false): string[] {
+	const words = shellWords(command).flatMap((w) => expandBraces(w) ?? [`${w} (brace expansion too large to check)`]);
+	// Each distinct path checked once: a long command often repeats them.
+	const seen = new Map<string, string | undefined>();
+	const check = (p: string) => (seen.has(p) ? seen.get(p) : seen.set(p, checkPath(p)).get(p));
 	const hits = new Set<string>();
 	for (let i = 0; i < words.length; i++) {
 		let w = words[i];
@@ -286,9 +302,15 @@ function pathsInCommand(cwd: string, command: string, check: (path: string) => s
 			i++;
 			continue;
 		}
+		if (w.endsWith(" (brace expansion too large to check)")) {
+			hits.add(w);
+			continue;
+		}
 		const eq = w.match(/^(--?[\w-]+)=(.*)$/);
-		if (eq && TEXT_OPTIONS.has(eq[1])) continue;
+		const short = attached ? w.match(/^(-[A-Za-z])(.+)$/) : null;
+		if ((eq && TEXT_OPTIONS.has(eq[1])) || (short && TEXT_OPTIONS.has(short[1]))) continue;
 		if (eq) w = eq[2];
+		else if (short) w = short[2];
 		else if (w.startsWith("-")) continue;
 		if (!w || /^[a-z][\w+.-]*:\/\//i.test(w) || /^[\w.+-]+@[\w.-]+$/.test(w)) continue;
 		if (w.includes("$")) {
