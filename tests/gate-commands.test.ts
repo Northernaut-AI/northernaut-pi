@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test, type TestContext } from "node:test";
@@ -24,6 +25,30 @@ function linkFileOrSkip(t: TestContext, target: string, path: string): boolean {
 		if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
 		t.skip("Windows refuses file symlinks without admin rights or developer mode");
 		return false;
+	}
+}
+
+/**
+ * Counts every node:fs call the gate makes while `fn` runs (the ESM bindings are swapped through syncBuiltinESMExports),
+ * so a test can bound the file-system work without depending on the machine's speed.
+ */
+async function countFsCalls<T>(fn: () => Promise<T>): Promise<{ result: T; calls: number }> {
+	// The fs module object is patched by name; its functions have many overloads, so they are typed loosely here only.
+	const mod = fs as unknown as Record<string, ((...a: unknown[]) => unknown) & { native?: (...a: unknown[]) => unknown }>;
+	const names = ["existsSync", "readdirSync", "readFileSync", "globSync", "lstatSync", "statSync", "realpathSync", "opendirSync"];
+	const saved = new Map(names.map((n) => [n, mod[n]]));
+	let calls = 0;
+	for (const n of names) {
+		const orig = saved.get(n)!;
+		const wrapped = Object.assign((...a: unknown[]) => (calls++, orig(...a)), orig.native ? { native: (...a: unknown[]) => (calls++, orig.native!(...a)) } : {});
+		mod[n] = wrapped;
+	}
+	syncBuiltinESMExports();
+	try {
+		return { result: await fn(), calls };
+	} finally {
+		for (const n of names) mod[n] = saved.get(n)!;
+		syncBuiltinESMExports();
 	}
 }
 
@@ -553,9 +578,18 @@ describe("crew state: forms the shell expands (security review)", () => {
 		const r = await gateIn(env, bash(`echo ${"a".repeat(MAX_CHECKED_COMMAND)}`), c);
 		assert.match(r?.reason ?? "", /crew's own state.*too large to check/);
 		const start = Date.now();
-		const under = await gateIn(env, bash(`cat ${Array.from({ length: MAX_CHECKED_COMMAND / 14 }, (_, i) => `src/f${i}.ts`).join(" ")}`.slice(0, MAX_CHECKED_COMMAND)), c);
-		assert.doesNotMatch(under?.reason ?? "", /too large/);
-		assert.ok(Date.now() - start < 3000, `took ${Date.now() - start} ms`);
+		const many = `cat ${Array.from({ length: MAX_CHECKED_COMMAND / 14 }, (_, i) => `src/f${i}.ts`).join(" ")}`.slice(0, MAX_CHECKED_COMMAND);
+		const { result: under, calls } = await countFsCalls(() => gateIn(env, bash(many), c));
+		assert.doesNotMatch(under?.reason ?? "", /too large|could not be checked/);
+		// About 3500 distinct paths in one folder: each folder is listed once, so the calls do not grow with the paths.
+		assert.ok(calls > 0 && calls <= 60, `${calls} file-system calls`);
+		assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`);
+	});
+	test("over the file-system budget a crew command blocks as too large to check", async () => {
+		for (let i = 0; i < 600; i++) mkdirSync(join(wt, "src", `d${i}`), { recursive: true });
+		const r = await gateIn(env, bash(`cat ${Array.from({ length: 600 }, (_, i) => `src/d${i}/x/y`).join(" ")}`), c);
+		assert.match(r?.reason ?? "", /too large to check/);
+		assert.equal((await gateIn({}, bash(`cat ${Array.from({ length: 600 }, (_, i) => `src/d${i}/x/y`).join(" ")}`), c)), undefined, "a person is not limited");
 	});
 });
 

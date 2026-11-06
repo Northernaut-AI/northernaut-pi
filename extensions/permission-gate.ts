@@ -21,7 +21,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -57,7 +57,9 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		const role = process.env.CREW_ROLE;
 		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.
-		const state = role ? crewStateHit(ctx.cwd, event.toolName, event.input, process.env.CREW_HOME) : undefined;
+		// One resolver per tool call: each folder is read once for all checks, and a crew role has a file-system budget.
+		const fsr = new RealPaths(role ? FS_BUDGET : Infinity);
+		const state = role ? crewStateHit(ctx.cwd, event.toolName, event.input, process.env.CREW_HOME, fsr) : undefined;
 		if (state) {
 			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job and run files): ${event.toolName}: ${state}` };
 		}
@@ -68,9 +70,15 @@ export default function (pi: ExtensionAPI) {
 				return { block: true, reason: `crew ${role} may not send work outside (the crew pushes after a human approves): ${command}` };
 			}
 			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
-			const outside = role ? outsidePathsInCommand(ctx.cwd, command) : [];
+			let outside: string[];
+			let tier2: string[];
+			try {
+				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
+				tier2 = isReadOnly(command) && !outside.length ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
+			} catch (e) {
+				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
+			}
 			if (isReadOnly(command) && !outside.length) return undefined;
-			const tier2 = [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role)])];
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
@@ -88,7 +96,12 @@ export default function (pi: ExtensionAPI) {
 		if (event.toolName === "edit" || event.toolName === "write") {
 			const raw = String(event.input.path ?? event.input.file_path ?? "");
 			if (!raw) return ask(ctx, "File change with no path", event.toolName);
-			const hit = isTier2Path(ctx.cwd, raw, extraTier2);
+			let hit: string | undefined;
+			try {
+				hit = isTier2Path(ctx.cwd, raw, extraTier2, fsr);
+			} catch (e) {
+				return ask(ctx, `File change could not be checked (${e instanceof Error ? e.message : String(e)})`, raw);
+			}
 			if (hit) return ask(ctx, "Tier 2 file", hit);
 		}
 		return undefined;

@@ -3,7 +3,7 @@
  * without Pi. See tests/gate-rules.test.ts. Lives in lib/ so Pi does not load it as an extension.
  */
 
-import { existsSync, globSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { type Dirent, existsSync, globSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -202,18 +202,87 @@ export function tier2Globs(cwd: string, extra: string[] = []): string[] {
 	return globs;
 }
 
+/** More file-system calls than this for one crew tool call, and the gate stops and blocks: on Windows each costs 1-3 ms. */
+export const FS_BUDGET = 500;
+
+/**
+ * Real paths for one gate check. Each folder is listed once and each link resolved once, so a command with thousands of
+ * paths in a few folders costs a few calls, not a few per path. `budget`: the most file-system calls; one more throws
+ * ("too large to check"), and the caller blocks.
+ */
+export class RealPaths {
+	calls = 0;
+	private lists = new Map<string, { byName: Map<string, Dirent>; folded: Set<string> } | undefined>();
+	private steps = new Map<string, string | undefined>();
+	readonly budget: number;
+	constructor(budget = Infinity) {
+		this.budget = budget;
+	}
+
+	/** Real target of absolute `abs`: follows symlinks/junctions, also for a path that does not exist yet (deepest existing folder, then the rest). */
+	real(abs: string): string {
+		const { root } = parse(abs);
+		const parts = abs.slice(root.length).split(sep).filter(Boolean);
+		let cur = root;
+		for (let i = 0; i < parts.length; i++) {
+			const key = join(cur, parts[i]);
+			if (!this.steps.has(key)) this.steps.set(key, this.step(cur, parts[i], key));
+			const next = this.steps.get(key);
+			if (next === undefined) return join(cur, ...parts.slice(i));
+			cur = next;
+		}
+		return cur;
+	}
+
+	/** The names in folder `dir`, or undefined when it cannot be listed (not a folder, gone, no permission). */
+	names(dir: string): string[] | undefined {
+		const list = this.list(dir);
+		return list && [...list.byName.keys()];
+	}
+
+	private count(): void {
+		if (++this.calls > this.budget) throw new Error(`too large to check: more than ${this.budget} file-system calls`);
+	}
+
+	private list(dir: string) {
+		if (!this.lists.has(dir)) {
+			this.count();
+			let entries: Dirent[] | undefined;
+			try {
+				entries = readdirSync(dir, { withFileTypes: true });
+			} catch {
+				entries = undefined; // cannot be listed: step() then asks realpath for each name instead
+			}
+			this.lists.set(dir, entries && { byName: new Map(entries.map((d) => [d.name, d])), folded: new Set(entries.map((d) => d.name.toLowerCase())) });
+		}
+		return this.lists.get(dir);
+	}
+
+	private realpath(p: string): string | undefined {
+		this.count();
+		try {
+			return realpathSync.native(p);
+		} catch {
+			return undefined; // does not exist, or a dangling link: the path ends here
+		}
+	}
+
+	/** Real path of `name` in real folder `dir` (`key` = both joined), or undefined when it does not exist. */
+	private step(dir: string, name: string, key: string): string | undefined {
+		const list = this.list(dir);
+		if (!list) return this.realpath(key);
+		const entry = list.byName.get(name);
+		// A link, a junction (listed as a link on Windows) or anything unusual: ask where it really points.
+		if (entry) return entry.isDirectory() || entry.isFile() ? key : this.realpath(key);
+		if (process.platform === "linux") return undefined;
+		// Elsewhere names are case-insensitive, and Windows also opens aliases: 8.3 names (`FURKAN~1`), trailing dots and spaces, `:streams`.
+		return /~|[. ]$|:/.test(name) || list.folded.has(name.toLowerCase()) ? this.realpath(key) : undefined;
+	}
+}
+
 /** Real target of a path: follows symlinks/junctions, also for a file that does not exist yet (deepest existing folder, then the rest). */
 export function realTarget(abs: string): string {
-	const { root } = parse(abs);
-	const parts = abs.slice(root.length).split(sep).filter(Boolean);
-	// Top down, so a long string (a file's content checked as a path) costs one lookup per existing folder, not one per segment.
-	let n = 0;
-	while (n < parts.length && existsSync(join(root, ...parts.slice(0, n + 1)))) n++;
-	try {
-		return join(realpathSync.native(join(root, ...parts.slice(0, n))), ...parts.slice(n));
-	} catch {
-		return abs;
-	}
+	return new RealPaths().real(abs);
 }
 
 /**
@@ -242,11 +311,11 @@ function piPath(raw: string): string {
 }
 
 /** Paths to check for a tool's target: as given, and where it really points. Outside cwd counts as Tier 2. */
-export function candidatePaths(cwd: string, raw: string): { rel: string; outside: boolean }[] {
+export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths()): { rel: string; outside: boolean }[] {
 	const target = piPath(raw);
 	const abs = resolve(isAbsolute(target) ? target : join(cwd, target));
-	const root = realTarget(resolve(cwd));
-	return [abs, realTarget(abs)].map((p) => {
+	const root = fsr.real(resolve(cwd));
+	return [abs, fsr.real(abs)].map((p) => {
 		const base = p === abs ? resolve(cwd) : root;
 		const rel = relative(base, p).replace(/\\/g, "/");
 		return { rel, outside: rel.startsWith("../") || rel === ".." || isAbsolute(rel) };
@@ -261,15 +330,15 @@ export function candidatePaths(cwd: string, raw: string): { rel: string; outside
  */
 const GIT_DIR = /(^|\/)(\.git[. ]*|git~\d+)(\/|:|$)/i;
 
-export function isTier2Path(cwd: string, raw: string, extraGlobs: string[] = []): string | undefined {
-	return tier2Matcher(cwd, extraGlobs)(raw);
+export function isTier2Path(cwd: string, raw: string, extraGlobs: string[] = [], fsr = new RealPaths()): string | undefined {
+	return tier2Matcher(cwd, extraGlobs, fsr)(raw);
 }
 
 /** isTier2Path with the map read and the globs compiled once, for checking many paths. */
-function tier2Matcher(cwd: string, extraGlobs: string[]): (raw: string) => string | undefined {
+function tier2Matcher(cwd: string, extraGlobs: string[], fsr: RealPaths): (raw: string) => string | undefined {
 	const globs = tier2Globs(cwd, extraGlobs).map((g) => globMatcher(g));
 	return (raw) => {
-		for (const { rel, outside } of candidatePaths(cwd, raw)) {
+		for (const { rel, outside } of candidatePaths(cwd, raw, fsr)) {
 			if (outside) return `${rel} (outside the project)`;
 			if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel))) return rel;
 		}
@@ -312,8 +381,8 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
  * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 globs.
  */
-export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: string[] = [], crew = false): string[] {
-	return pathsInCommand(cwd, command, tier2Matcher(cwd, extraGlobs), false, crew);
+export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: string[] = [], crew = false, fsr = new RealPaths()): string[] {
+	return pathsInCommand(cwd, command, tier2Matcher(cwd, extraGlobs, fsr), false, crew, fsr);
 }
 
 /**
@@ -321,9 +390,9 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: st
  * value: `-f/etc/x`), and what cannot be checked (`~user`, `~+`). A `cd` with no target goes to `~`. For crew roles even a
  * read-only command that names one is not allowed outright: it asks.
  */
-export function outsidePathsInCommand(cwd: string, command: string): string[] {
+export function outsidePathsInCommand(cwd: string, command: string, fsr = new RealPaths()): string[] {
 	const outside = (p: string) => {
-		const out = candidatePaths(cwd, p).find((c) => c.outside);
+		const out = candidatePaths(cwd, p, fsr).find((c) => c.outside);
 		return out && `${out.rel} (outside the project)`;
 	};
 	const hits: string[] = [];
@@ -335,15 +404,16 @@ export function outsidePathsInCommand(cwd: string, command: string): string[] {
 			else if (v === "~") hits.push(outside(v) ?? "");
 		}
 	}
-	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true)])];
+	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true, fsr)])];
 }
 
 /**
  * The path-like words of a command (braces and globs expanded against `cwd`), each passed to `check`; what it returns,
  * deduplicated. `attached`: also the value of a short option written together with it (`-f/x`). `crew`: a crew role, so a brace
- * word with more than 64 expansions is reported instead of left as it is.
+ * word with more than 64 expansions is reported instead of left as it is, and globs are matched through `fsr` (folders listed
+ * once, within its budget) as bash matches them; for a person they go to node's globSync, as before.
  */
-function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false): string[] {
+function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths()): string[] {
 	// Over the brace limit a crew role is refused; a person's word stays as it is, as before brace expansion was added.
 	const words = shellWords(command).flatMap((w) => expandBraces(w) ?? [crew ? `${w} (brace expansion too large to check)` : w]);
 	// Each distinct path checked once: a long command often repeats them.
@@ -375,7 +445,7 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 		if (/[*?[]/.test(w)) {
 			let matches: string[] = [];
 			try {
-				matches = globSync(w, { cwd });
+				matches = crew ? globPaths(cwd, w, fsr) : globSync(w, { cwd });
 			} catch {
 				matches = [];
 			}
@@ -587,43 +657,43 @@ export function inCrewState(abs: string, home: string, windows = process.platfor
 }
 
 /** The crew homes as given and where they really point. A relative CREW_HOME cannot be checked: it throws, and the caller blocks. */
-function crewRoots(homes: string[]): string[] {
+function crewRoots(homes: string[], fsr: RealPaths): string[] {
 	return [...new Set(homes.flatMap((h) => {
 		if (!isAbsolute(h)) throw new Error(`CREW_HOME ${h} is not an absolute path, so nothing can be checked`);
-		return [resolve(h), realTarget(resolve(h))];
+		return [resolve(h), fsr.real(resolve(h))];
 	}))];
 }
 
 const SEP = sep === "\\" ? /[\\/]+/ : /\/+/;
 
 /** Where `raw` leads as the kernel walks it from `dir`: a `..` after a symlink goes to the parent of the link's target. */
-function physicalTarget(dir: string, raw: string): string {
+function physicalTarget(dir: string, raw: string, fsr: RealPaths): string {
 	const { root } = parse(raw);
 	let cur = root ? resolve(dir, root) : dir;
 	let pending: string[] = [];
 	for (const seg of raw.slice(root.length).split(SEP)) {
 		if (seg === "..") {
-			cur = dirname(realTarget(join(cur, ...pending)));
+			cur = dirname(fsr.real(join(cur, ...pending)));
 			pending = [];
 		} else if (seg && seg !== ".") pending.push(seg);
 	}
-	return realTarget(join(cur, ...pending));
+	return fsr.real(join(cur, ...pending));
 }
 
 /** The crew-state path `raw` names from `dir`: as Pi resolves it, through symlinks/junctions, and as the kernel walks `..`. */
-function stateTarget(dir: string, raw: string, roots: string[]): string | undefined {
+function stateTarget(dir: string, raw: string, roots: string[], fsr: RealPaths): string | undefined {
 	const p = piPath(raw);
 	const abs = resolve(dir, p);
-	const real = realTarget(abs);
+	const real = fsr.real(abs);
 	// Without a `..` the kernel's walk ends where realTarget does.
-	const walked = /(^|[\\/])\.\.([\\/]|$)/.test(p) ? physicalTarget(dir, p) : real;
+	const walked = /(^|[\\/])\.\.([\\/]|$)/.test(p) ? physicalTarget(dir, p, fsr) : real;
 	for (const t of new Set([abs, real, walked])) if (roots.some((r) => inCrewState(t, r))) return t;
 	return undefined;
 }
 
 /** The crew-state path `raw` names, resolved against `cwd`, or undefined. Throws for a relative CREW_HOME. */
-export function crewStatePath(cwd: string, raw: string, homes: string[]): string | undefined {
-	return stateTarget(cwd, raw, crewRoots(homes));
+export function crewStatePath(cwd: string, raw: string, homes: string[], fsr = new RealPaths()): string | undefined {
+	return stateTarget(cwd, raw, crewRoots(homes, fsr), fsr);
 }
 
 const GLOB_CHARS = /[*?[]/;
@@ -644,12 +714,12 @@ function isUnder(child: string, parent: string): boolean {
 }
 
 /** The paths a glob matches from `dir`, walked as the kernel does; a string when it cannot be checked. */
-function globTargets(dir: string, pattern: string, roots: string[], budget: { left: number }): string[] | string {
+function globTargets(dir: string, pattern: string, roots: string[], budget: { left: number }, fsr: RealPaths): string[] | string {
 	const { root } = parse(pattern);
 	let paths = [root ? resolve(dir, root) : dir];
 	for (const seg of pattern.slice(root.length).split(SEP)) {
 		if (!seg || seg === ".") continue;
-		if (seg === "..") paths = paths.map((p) => dirname(realTarget(p)));
+		if (seg === "..") paths = paths.map((p) => dirname(fsr.real(p)));
 		else if (!GLOB_CHARS.test(seg)) paths = paths.map((p) => join(p, seg));
 		else {
 			// With globstar `**` goes down any depth: a crew home below one of these folders could be reached.
@@ -657,13 +727,8 @@ function globTargets(dir: string, pattern: string, roots: string[], budget: { le
 			const re = segmentMatcher(seg);
 			const next: string[] = [];
 			for (const p of paths) {
-				let names: string[];
-				try {
-					names = readdirSync(p);
-					budget.left -= names.length + 1;
-				} catch {
-					continue; // not a folder, or gone: bash matches nothing there either
-				}
+				const names = fsr.names(p) ?? []; // not a folder, or gone: bash matches nothing there either
+				budget.left -= names.length + 1;
 				for (const n of names) if (re.test(n)) next.push(join(p, n));
 			}
 			if (next.length > GLOB_LIMIT || budget.left < 0) return `${pattern} (matches too many paths to check)`;
@@ -671,6 +736,13 @@ function globTargets(dir: string, pattern: string, roots: string[], budget: { le
 		}
 	}
 	return paths;
+}
+
+/** A crew command's glob word as bash expands it (paths through `fsr`); too many matches cannot be checked: it throws. */
+function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
+	const found = globTargets(cwd, piPath(word), [], { left: GLOB_BUDGET }, fsr);
+	if (typeof found === "string") throw new Error(found);
+	return found;
 }
 
 /**
@@ -745,8 +817,8 @@ function cdTarget(words: string[], ci: number): string | undefined {
  * `.`, a tilde form other than `~` and `~/`, or a glob or brace word with too many matches. A quoted script
  * (`bash -c "..."`, `node -e "..."`) is checked the same way. Also run with `\` as `/`, for Windows paths.
  */
-export function crewStateInCommand(cwd: string, command: string, homes: string[], depth = 0, budget = { left: GLOB_BUDGET }): string | undefined {
-	const roots = crewRoots(homes);
+export function crewStateInCommand(cwd: string, command: string, homes: string[], depth = 0, budget = { left: GLOB_BUDGET }, fsr = new RealPaths(FS_BUDGET)): string | undefined {
+	const roots = crewRoots(homes, fsr);
 	const hiddenVar = HIDDEN_CODE_VARS.exec(command);
 	if (hiddenVar) return `${hiddenVar[0]} (changes where cd goes or runs hidden code, so it cannot be followed)`;
 	const segments = shellSegments(command);
@@ -773,15 +845,15 @@ export function crewStateInCommand(cwd: string, command: string, homes: string[]
 					if (!pieces) return `${v} (brace expansion too large to check)`;
 					for (const piece of pieces) {
 						if (UNCHECKABLE_TILDE.test(piece)) return `${piece} (a ~ form that cannot be checked)`;
-						const found = GLOB_CHARS.test(piece) ? globTargets(dir, piPath(piece), roots, budget) : [piece];
+						const found = GLOB_CHARS.test(piece) ? globTargets(dir, piPath(piece), roots, budget, fsr) : [piece];
 						if (typeof found === "string") return found;
 						for (const f of found) {
-							const hit = stateTarget(dir, f, roots);
+							const hit = stateTarget(dir, f, roots, fsr);
 							if (hit) return hit;
 						}
 					}
 				}
-				const inner = depth < 2 && /[\s;|&()<>'"`]/.test(w) ? crewStateInCommand(dir, w, homes, depth + 1, budget) : undefined;
+				const inner = depth < 2 && /[\s;|&()<>'"`]/.test(w) ? crewStateInCommand(dir, w, homes, depth + 1, budget, fsr) : undefined;
 				if (inner) return inner;
 			}
 			if (CD_COMMANDS.has(name)) {
@@ -818,19 +890,19 @@ export const MAX_CHECKED_COMMAND = 50_000;
  * Why a crew step's tool call touches crew's state, or undefined. For any tool: the text check, then every string in the input
  * resolved as a path against `cwd`; for bash and powershell also each word of the command. An error while checking is a hit.
  */
-export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome?: string): string | undefined {
+export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome?: string, fsr = new RealPaths(FS_BUDGET)): string | undefined {
 	try {
 		if (touchesCrewState(JSON.stringify(input ?? {}), crewHome)) return "named in the input";
 		const homes = crewHomes(crewHome);
-		const roots = crewRoots(homes);
+		const roots = crewRoots(homes, fsr);
 		for (const s of inputStrings(input)) {
-			const hit = stateTarget(cwd, s, roots);
+			const hit = stateTarget(cwd, s, roots, fsr);
 			if (hit) return hit;
 		}
 		const command = (input as { command?: unknown } | undefined)?.command;
 		if ((tool !== "bash" && tool !== "powershell") || typeof command !== "string") return undefined;
 		if (command.length > MAX_CHECKED_COMMAND) return `command too large to check (${command.length} characters, at most ${MAX_CHECKED_COMMAND})`;
-		return crewStateInCommand(cwd, command, homes);
+		return crewStateInCommand(cwd, command, homes, 0, { left: GLOB_BUDGET }, fsr);
 	} catch (e) {
 		return `could not be checked (${e instanceof Error ? e.message : String(e)})`;
 	}
