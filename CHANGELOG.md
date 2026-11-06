@@ -11,6 +11,9 @@ All notable changes. Newest first. Versions follow SemVer.
 ### Changed
 - Crew state is now all of the crew home (`CREW_HOME`, and `~/.crew`) except `worktrees/` and `trials/`, so also `lists/`, `git-pins/`, `push-urls.json`, `proposals.json` and job caps. Paths are resolved, not only matched as text: `../../panel/token` from a worktree, a symlink into the crew home, or `cd ../.. && cat panel/token` is blocked for every tool (ADR 0003).
 - For crew roles a read-only command that names a path outside the project (`cat ../x`, `ls ~`) is no longer allowed outright; with no UI it is blocked.
+- Crew state in shell commands also follows `cd` after shell keywords (`{ cd; }`, `if :; then cd; fi`, `builtin cd`), expands braces and globs, walks `..` after a symlink as the kernel does, and blocks what it cannot follow: `~user`, `~+`, `~-`, `~N`, `eval`, `source`, `.`, a `cd` it cannot place or whose target it cannot know, and commands over 100 000 characters.
+- Read-only commands may not use `find -ok/-okdir/-fprint0/-fprintf`, `rg --pre/--pre-glob/--hostname-bin`, or a shortened long option git would read as `--output`, `--ext-diff`, `--textconv` or `--exec`.
+- The Tier 2 check expands braces (`{package.json,x}`). `CREW_TIER2_GLOBS` entries are at most 200 characters and 100 entries, and `**/**` is merged into `**` in every glob.
 - Pi 1.5.0: peers `~1.5.0` (`pi-coding-agent`, `pi-ai`), CI and Release install 1.5.0. `normalizePath` and `resolveToCwd`, which the gate mirrors, are unchanged in 1.5.0; all gate and sandbox end-to-end tests pass on it.
 
 ## [0.3.0] - 2026-11-02
