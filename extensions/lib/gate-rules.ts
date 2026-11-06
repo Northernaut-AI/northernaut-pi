@@ -612,7 +612,10 @@ function physicalTarget(dir: string, raw: string): string {
 function stateTarget(dir: string, raw: string, roots: string[]): string | undefined {
 	const p = piPath(raw);
 	const abs = resolve(dir, p);
-	for (const t of new Set([abs, realTarget(abs), physicalTarget(dir, p)])) if (roots.some((r) => inCrewState(t, r))) return t;
+	const real = realTarget(abs);
+	// Without a `..` the kernel's walk ends where realTarget does.
+	const walked = /(^|[\\/])\.\.([\\/]|$)/.test(p) ? physicalTarget(dir, p) : real;
+	for (const t of new Set([abs, real, walked])) if (roots.some((r) => inCrewState(t, r))) return t;
 	return undefined;
 }
 
@@ -624,6 +627,8 @@ export function crewStatePath(cwd: string, raw: string, homes: string[]): string
 const GLOB_CHARS = /[*?[]/;
 /** More matches than this for one glob segment, or one glob, and the gate does not try: it blocks. */
 const GLOB_LIMIT = 5000;
+/** Folders read plus names compared, for all globs of one command together: over it the gate stops and blocks. */
+const GLOB_BUDGET = 50_000;
 
 /** One glob segment as bash matches a name (here also a leading dot). A `[[:class:]]` matches anything. */
 function segmentMatcher(seg: string): { test(name: string): boolean } {
@@ -637,7 +642,7 @@ function isUnder(child: string, parent: string): boolean {
 }
 
 /** The paths a glob matches from `dir`, walked as the kernel does; a string when it cannot be checked. */
-function globTargets(dir: string, pattern: string, roots: string[]): string[] | string {
+function globTargets(dir: string, pattern: string, roots: string[], budget: { left: number }): string[] | string {
 	const { root } = parse(pattern);
 	let paths = [root ? resolve(dir, root) : dir];
 	for (const seg of pattern.slice(root.length).split(SEP)) {
@@ -653,12 +658,13 @@ function globTargets(dir: string, pattern: string, roots: string[]): string[] | 
 				let names: string[];
 				try {
 					names = readdirSync(p);
+					budget.left -= names.length + 1;
 				} catch {
 					continue; // not a folder, or gone: bash matches nothing there either
 				}
 				for (const n of names) if (re.test(n)) next.push(join(p, n));
 			}
-			if (next.length > GLOB_LIMIT) return `${pattern} (matches too many paths to check)`;
+			if (next.length > GLOB_LIMIT || budget.left < 0) return `${pattern} (matches too many paths to check)`;
 			paths = next;
 		}
 	}
@@ -734,7 +740,7 @@ function cdTarget(words: string[], ci: number): string | undefined {
  * `.`, a tilde form other than `~` and `~/`, or a glob or brace word with too many matches. A quoted script
  * (`bash -c "..."`, `node -e "..."`) is checked the same way. Also run with `\` as `/`, for Windows paths.
  */
-export function crewStateInCommand(cwd: string, command: string, homes: string[], depth = 0): string | undefined {
+export function crewStateInCommand(cwd: string, command: string, homes: string[], depth = 0, budget = { left: GLOB_BUDGET }): string | undefined {
 	const roots = crewRoots(homes);
 	const hiddenVar = HIDDEN_CODE_VARS.exec(command);
 	if (hiddenVar) return `${hiddenVar[0]} (changes where cd goes or runs hidden code, so it cannot be followed)`;
@@ -762,7 +768,7 @@ export function crewStateInCommand(cwd: string, command: string, homes: string[]
 					if (!pieces) return `${v} (brace expansion too large to check)`;
 					for (const piece of pieces) {
 						if (UNCHECKABLE_TILDE.test(piece)) return `${piece} (a ~ form that cannot be checked)`;
-						const found = GLOB_CHARS.test(piece) ? globTargets(dir, piPath(piece), roots) : [piece];
+						const found = GLOB_CHARS.test(piece) ? globTargets(dir, piPath(piece), roots, budget) : [piece];
 						if (typeof found === "string") return found;
 						for (const f of found) {
 							const hit = stateTarget(dir, f, roots);
@@ -770,7 +776,7 @@ export function crewStateInCommand(cwd: string, command: string, homes: string[]
 						}
 					}
 				}
-				const inner = depth < 2 && /[\s;|&()<>'"`]/.test(w) ? crewStateInCommand(dir, w, homes, depth + 1) : undefined;
+				const inner = depth < 2 && /[\s;|&()<>'"`]/.test(w) ? crewStateInCommand(dir, w, homes, depth + 1, budget) : undefined;
 				if (inner) return inner;
 			}
 			if (CD_COMMANDS.has(name)) {
@@ -795,8 +801,12 @@ function inputStrings(v: unknown, out: string[] = []): string[] {
 	return out;
 }
 
-/** A crew step's shell command longer than this is not checked word by word: it blocks. Keeps a check well under 0.5 s. */
-export const MAX_CHECKED_COMMAND = 100_000;
+/**
+ * A crew step's shell command longer than this is not checked word by word: it blocks. Measured at this size (Linux dev
+ * container, whole gate): 0.16 to 0.39 s for the worst inputs found (distinct paths, `..` chains, globs, brace words, a quoted
+ * script, attached option values); 100 000 took up to 0.8 s.
+ */
+export const MAX_CHECKED_COMMAND = 50_000;
 
 /**
  * Why a crew step's tool call touches crew's state, or undefined. For any tool: the text check, then every string in the input

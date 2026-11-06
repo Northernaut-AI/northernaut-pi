@@ -503,6 +503,13 @@ describe("crew state: forms the shell expands (security review)", () => {
 	for (const cmd of ["cat ~/.cre?/panel/token", "cat ~/.c*/settings.json", "cat ../../pa*/token", "cat ../../p?nel/token", "cat ../../[p]anel/token", "cat ../../{panel,x}/token", "cat ../../{a..z}*/token", "cat src/p*/token", "cat src/p/../settings.json", "ls ../../*", "cat ~/**/token", `cat ${base}/**/token`]) {
 		test(`globs, braces and .. after a symlink are expanded: ${cmd}`, () => blocked(cmd));
 	}
+	test("globs that read too many folders and names in one command block", async () => {
+		mkdirSync(join(wt, "many"));
+		for (let i = 0; i < 600; i++) writeFileSync(join(wt, "many", `f${i}`), "");
+		const r = await gateIn(env, bash(`cat ${Array.from({ length: 100 }, (_, i) => `many/*x${i}`).join(" ")}`), c);
+		assert.match(r?.reason ?? "", /crew's own state.*too many paths/);
+		assert.doesNotMatch((await gateIn(env, bash("ls many/*"), c))?.reason ?? "", /crew's own state/);
+	});
 	test("ordinary globs, braces and cd stay usable", async () => {
 		for (const cmd of ["ls src/*.ts", "cat src/{a,b}.ts", "cd src && ls", "git log --oneline", "grep -rn x src", "ls ../*", "{ cd src; } && cat a.ts", "if true; then cd src; fi"]) {
 			assert.doesNotMatch((await gateIn(env, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
