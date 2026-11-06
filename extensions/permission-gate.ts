@@ -70,7 +70,7 @@ export default function (pi: ExtensionAPI) {
 			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
 			const outside = role ? outsidePathsInCommand(ctx.cwd, command) : [];
 			if (isReadOnly(command) && !outside.length) return undefined;
-			const tier2 = [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2)])];
+			const tier2 = [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role)])];
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;

@@ -312,8 +312,8 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
  * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 globs.
  */
-export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: string[] = []): string[] {
-	return pathsInCommand(cwd, command, tier2Matcher(cwd, extraGlobs));
+export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: string[] = [], crew = false): string[] {
+	return pathsInCommand(cwd, command, tier2Matcher(cwd, extraGlobs), false, crew);
 }
 
 /**
@@ -335,15 +335,17 @@ export function outsidePathsInCommand(cwd: string, command: string): string[] {
 			else if (v === "~") hits.push(outside(v) ?? "");
 		}
 	}
-	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true)])];
+	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true)])];
 }
 
 /**
  * The path-like words of a command (braces and globs expanded against `cwd`), each passed to `check`; what it returns,
- * deduplicated. `attached`: also the value of a short option written together with it (`-f/x`).
+ * deduplicated. `attached`: also the value of a short option written together with it (`-f/x`). `crew`: a crew role, so a brace
+ * word with more than 64 expansions is reported instead of left as it is.
  */
-function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false): string[] {
-	const words = shellWords(command).flatMap((w) => expandBraces(w) ?? [`${w} (brace expansion too large to check)`]);
+function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false): string[] {
+	// Over the brace limit a crew role is refused; a person's word stays as it is, as before brace expansion was added.
+	const words = shellWords(command).flatMap((w) => expandBraces(w) ?? [crew ? `${w} (brace expansion too large to check)` : w]);
 	// Each distinct path checked once: a long command often repeats them.
 	const seen = new Map<string, string | undefined>();
 	const check = (p: string) => (seen.has(p) ? seen.get(p) : seen.set(p, checkPath(p)).get(p));

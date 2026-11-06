@@ -561,6 +561,11 @@ describe("crew roles: outside paths in attached values and tilde forms (security
 	test("person: unchanged", async () => {
 		for (const cmd of ["cat ~root/.bashrc", "grep -f/etc/hostname x src"]) assert.equal(await gateIn({}, bash(cmd)), undefined, cmd);
 	});
+	test("N5 person sessions: a brace word over the limit stays as it is; for crew it is reported", () => {
+		const many = `sed -i s/a/b/ ${"{a,b}".repeat(10)}.txt`;
+		assert.deepEqual(tier2PathsInCommand(proj, many), []);
+		assert.match(tier2PathsInCommand(proj, many, [], true).join(), /brace expansion too large/);
+	});
 	test("a Tier 2 path inside braces is found (person and crew)", async () => {
 		assert.ok(tier2PathsInCommand(proj, "sed -i s/a/b/ {package.json,x}").length > 0);
 		assert.match((await gateIn({}, bash("sed -i s/a/b/ {package.json,x}")))?.reason ?? "", /Tier 2/);
