@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -273,3 +273,137 @@ describe("isOutbound (crew roles)", () => {
 		test(`local: ${cmd}`, () => assert.equal(isOutbound(cmd), false));
 	}
 });
+
+type Verdict = { block?: boolean; reason?: string } | undefined;
+const ENV_KEYS = ["CREW_ROLE", "CREW_HOME", "CREW_ALLOWED_COMMANDS", "CREW_GRANTED_COMMANDS", "CREW_TIER2_GLOBS", "HOME", "USERPROFILE"] as const;
+/** Runs the gate on `call` with `env` set (undefined = unset) and every other crew variable unset; restores the env afterwards. */
+async function gateIn(env: Partial<Record<(typeof ENV_KEYS)[number], string>>, call: unknown, context: unknown = ctx): Promise<Verdict> {
+	const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+	const set = (k: string, v: string | undefined) => (v === undefined ? delete process.env[k] : (process.env[k] = v));
+	// HOME/USERPROFILE (where os.homedir() looks) only when the test sets them.
+	for (const k of ENV_KEYS) if ((k !== "HOME" && k !== "USERPROFILE") || k in env) set(k, env[k]);
+	try {
+		return (await handler()(call, context)) as Verdict;
+	} finally {
+		for (const k of ENV_KEYS) set(k, saved[k]);
+	}
+}
+
+describe("crew state is all of the crew home but worktrees/ and trials/, resolved (not just named)", () => {
+	const home = mkdtempSync(join(tmpdir(), "gate-crewhome-"));
+	after(() => rmSync(home, { recursive: true, force: true }));
+	const wt = join(home, "worktrees", "crew-j1");
+	mkdirSync(join(wt, "src"), { recursive: true });
+	writeFileSync(join(wt, "src", "a.ts"), "x");
+	mkdirSync(join(home, "worktrees", "crew-j2"), { recursive: true });
+	mkdirSync(join(home, "trials", "t1-pi", "skills"), { recursive: true });
+	for (const d of ["panel", "jobs", "lists", "git-pins"]) mkdirSync(join(home, d));
+	const entries = ["panel/token", "settings.json", "jobs/j1.json", "jobs/j1.cap", "lists/l1.json", "lists/l1.lock", "git-pins/p1", "push-urls.json", "proposals.json"];
+	for (const e of entries) writeFileSync(join(home, e), "secret");
+	const inWt = { ...ctx, cwd: wt };
+	const crew = { CREW_ROLE: "worker", CREW_HOME: home };
+	const blocked = async (call: unknown, env: Record<string, string> = crew, context: unknown = inWt) => {
+		const r = await gateIn(env, call, context);
+		assert.equal(r?.block, true, JSON.stringify(call));
+		assert.match(r?.reason ?? "", /may not read or change crew's own state/, JSON.stringify(call));
+	};
+	const notState = async (call: unknown, env: Record<string, string> = crew, context: unknown = inWt) =>
+		assert.doesNotMatch((await gateIn(env, call, context))?.reason ?? "", /crew's own state/, JSON.stringify(call));
+
+	for (const e of entries) {
+		const rel = `../../${e}`;
+		const abs = join(home, e);
+		test(`${e}: read, write, edit, grep, find, ls and bash, relative and absolute`, async () => {
+			for (const path of [rel, abs, `src/../${rel}`, `@${rel}`]) {
+				await blocked({ toolName: "read", input: { path } });
+				await blocked({ toolName: "write", input: { path, content: "{}" } });
+				await blocked({ toolName: "edit", input: { path, edits: [{ oldText: "a", newText: "b" }] } });
+				await blocked({ toolName: "grep", input: { pattern: "x", path } });
+				await blocked({ toolName: "find", input: { pattern: "*", path } });
+				await blocked({ toolName: "ls", input: { path } });
+				await blocked({ toolName: "some_tool", input: { options: { files: [path] } } });
+			}
+			for (const cmd of [`cat ${rel}`, `cat ${abs}`, `head -n 1 "${rel}"`, `grep -r x ${rel}`, `cat < ${rel}`, `cp ${rel} out.txt`, `node -e "require('fs').readFileSync('${rel}')"`, `bash -c "cat ${rel}"`, `git --git-dir=${rel} log`, `git -C ../.. status`]) {
+				await blocked(bash(cmd));
+			}
+		});
+	}
+	test("cd into crew state, then a relative path (cd ../.. && cat panel/token)", async () => {
+		for (const cmd of ["cd ../.. && cat panel/token", "cd ../..; cat settings.json", "cd .. && cd .. && cat lists/l1.json", "cd ../../panel && cat token", "pushd ../.. && cat panel/token", "cd ~/.crew && cat x", "cd && cat .crew/lists/l1.json", "cd - && cat panel/token", "cd $CREW_HOME && cat panel/token", "popd && cat panel/token", "cd .. && cat ../lists/l1.json", "cd src && cat ../../../panel/token", "cd src; cd ..; cd ..; cat ../settings.json"]) {
+			await blocked(bash(cmd));
+		}
+	});
+	test("the home folder itself and Windows separators", async () => {
+		await blocked(bash("ls ../.."));
+		await blocked({ toolName: "ls", input: { path: ".." + "/.." } });
+		await blocked(bash(`type ${home.replace(/\//g, "\\")}\\panel\\token`));
+		await blocked({ toolName: "read", input: { path: `${home.replace(/\//g, "\\")}\\lists\\l1.json` } });
+	});
+	test("a symlink inside the project that points into the crew home", async (t) => {
+		try {
+			symlinkSync(join(home, "panel"), join(wt, "src", "p"), "junction");
+			symlinkSync(join(home, "lists", "l1.json"), join(wt, "notes.json"));
+		} catch {
+			t.skip("cannot create links here");
+			return;
+		}
+		await blocked({ toolName: "read", input: { path: "src/p/token" } });
+		await blocked({ toolName: "write", input: { path: "notes.json", content: "{}" } });
+		await blocked(bash("cat src/p/token"));
+	});
+	test("worktrees/ (this job's and another's) and trials/ stay usable", async () => {
+		await notState({ toolName: "read", input: { path: "src/a.ts" } });
+		await notState({ toolName: "read", input: { path: join(wt, "src", "a.ts") } });
+		await notState({ toolName: "write", input: { path: "src/b.ts", content: "import x from '../../lib/a';\n" } });
+		await notState({ toolName: "read", input: { path: "../crew-j2/x" } });
+		await notState({ toolName: "read", input: { path: join(home, "trials", "t1-pi", "skills", "SKILL.md") } });
+		assert.equal(await gateIn(crew, bash("cat src/a.ts"), inWt), undefined);
+		assert.equal(await gateIn(crew, bash("git status"), inWt), undefined);
+		await notState(bash("cd .. && ls"));
+		await notState(bash("cd src && cat a.ts"));
+	});
+	test("without CREW_HOME, ~/.crew is the crew home", async () => {
+		const fakeHome = mkdtempSync(join(tmpdir(), "gate-home-"));
+		try {
+			const wt2 = join(fakeHome, ".crew", "worktrees", "crew-j1");
+			mkdirSync(wt2, { recursive: true });
+			const env = { CREW_ROLE: "worker", HOME: fakeHome, USERPROFILE: fakeHome };
+			const c = { ...ctx, cwd: wt2 };
+			await blocked({ toolName: "read", input: { path: "../../lists/l1.json" } }, env, c);
+			await blocked(bash("cat ../../git-pins/x"), env, c);
+			await blocked({ toolName: "read", input: { path: join(fakeHome, ".crew", "push-urls.json") } }, env, c);
+			await notState({ toolName: "read", input: { path: "src/a.ts" } }, env, c);
+		} finally {
+			rmSync(fakeHome, { recursive: true, force: true });
+		}
+	});
+	test("an input that cannot be checked is blocked", async () => {
+		const r = await gateIn(crew, { toolName: "read", input: { path: "src/a.ts", size: 1n } }, inWt);
+		assert.match(r?.reason ?? "", /crew's own state.*could not be checked/);
+	});
+	test("a relative CREW_HOME cannot be checked: every call is blocked", async () => {
+		await blocked({ toolName: "read", input: { path: "src/a.ts" } }, { CREW_ROLE: "worker", CREW_HOME: "crewhome" });
+	});
+	test("person sessions (no CREW_ROLE) keep today's behaviour", async () => {
+		assert.equal(await gateIn({ CREW_HOME: home }, { toolName: "read", input: { path: "../../panel/token" } }, inWt), undefined);
+		assert.equal(await gateIn({ CREW_HOME: home }, bash("cat ../../panel/token"), inWt), undefined);
+		assert.equal(await gateIn({}, bash("cat ../x"), inWt), undefined);
+	});
+});
+
+describe("crew roles: a read-only command that leaves the project is not allowed outright", () => {
+	for (const cmd of ["cat ../x.txt", "ls ..", "cat /etc/hostname", "grep -r x /", "ls ~", "head ~/.bashrc", "cd ..", "cd .. && ls"]) {
+		test(`crew: ${cmd} asks (blocked with no UI)`, async () => {
+			const r = await gateIn({ CREW_ROLE: "worker" }, bash(cmd));
+			assert.equal(r?.block, true);
+			assert.match(r?.reason ?? "", /outside the project/);
+		});
+	}
+	for (const cmd of ["cat ../x.txt", "ls ..", "cat /etc/hostname", "ls ~"]) {
+		test(`person: ${cmd} stays allowed`, async () => assert.equal(await gateIn({}, bash(cmd)), undefined));
+	}
+	for (const cmd of ["cat package.json", "ls src", "git log origin/main..HEAD", "git diff main...HEAD", "grep -rn x ."]) {
+		test(`crew: ${cmd} (inside the project) stays allowed`, async () => assert.equal(await gateIn({ CREW_ROLE: "worker" }, bash(cmd)), undefined));
+	}
+});
+

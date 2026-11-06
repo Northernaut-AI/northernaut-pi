@@ -5,7 +5,7 @@
 
 import { existsSync, globSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DANGEROUS: RegExp[] = [
@@ -136,14 +136,17 @@ export function tier2Globs(cwd: string): string[] {
 	return globs;
 }
 
-/** Real target of a path: follows symlinks/junctions, also for a file that does not exist yet. */
+/** Real target of a path: follows symlinks/junctions, also for a file that does not exist yet (deepest existing folder, then the rest). */
 export function realTarget(abs: string): string {
+	const { root } = parse(abs);
+	const parts = abs.slice(root.length).split(sep).filter(Boolean);
+	// Top down, so a long string (a file's content checked as a path) costs one lookup per existing folder, not one per segment.
+	let n = 0;
+	while (n < parts.length && existsSync(join(root, ...parts.slice(0, n + 1)))) n++;
 	try {
-		return realpathSync.native(abs);
+		return join(realpathSync.native(join(root, ...parts.slice(0, n))), ...parts.slice(n));
 	} catch {
-		const parent = dirname(abs);
-		if (parent === abs) return abs;
-		return join(realTarget(parent), abs.slice(parent.length + 1));
+		return abs;
 	}
 }
 
@@ -237,6 +240,23 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * so it is reported too: the gate asks rather than guesses.
  */
 export function tier2PathsInCommand(cwd: string, command: string): string[] {
+	return pathsInCommand(cwd, command, (p) => isTier2Path(cwd, p));
+}
+
+/**
+ * Paths a command names outside the project (`..`, `/etc/x`, `~`, or a symlink that points out). For crew roles even a
+ * read-only command that names one is not allowed outright: it asks, as any command with such a path does.
+ */
+export function outsidePathsInCommand(cwd: string, command: string): string[] {
+	const home = shellWords(command).filter((w) => /^~[^/\\]*$/.test(w)).map((w) => `${w} (outside the project)`);
+	return [...home, ...pathsInCommand(cwd, command, (p) => {
+		const out = candidatePaths(cwd, p).find((c) => c.outside);
+		return out && `${out.rel} (outside the project)`;
+	})];
+}
+
+/** The path-like words of a command (globs expanded against `cwd`), each passed to `check`; what it returns, deduplicated. */
+function pathsInCommand(cwd: string, command: string, check: (path: string) => string | undefined): string[] {
 	const words = shellWords(command);
 	const hits = new Set<string>();
 	for (let i = 0; i < words.length; i++) {
@@ -263,12 +283,12 @@ export function tier2PathsInCommand(cwd: string, command: string): string[] {
 				matches = [];
 			}
 			for (const m of matches.length ? matches : [w.replace(/[*?]/g, "x")]) {
-				const hit = isTier2Path(cwd, m);
+				const hit = check(m);
 				if (hit) hits.add(hit);
 			}
 			continue;
 		}
-		const hit = isTier2Path(cwd, w);
+		const hit = check(w);
 		if (hit) hits.add(hit);
 	}
 	return [...hits];
@@ -434,15 +454,106 @@ export function isOutbound(command: string, depth = 0): boolean {
 }
 
 /**
- * crew's own state: the panel token, the settings that can skip approvals, the job files. A crew step that reads the token can
- * drive the panel (approve its own job, merge); one that writes the others can skip its own approvals. `crewHome`: CREW_HOME.
+ * crew's own state is all of its home folder (CREW_HOME, and ~/.crew) except these, where steps work: job worktrees, and
+ * `crew improve` trials (worktrees too, and the skill copies a trial reads). The rest holds the panel token, the settings that
+ * can skip approvals, job, list run and grant files, git pins, push URLs and proposals: a step that reads the token can drive
+ * the panel (approve its own job, merge); one that writes the rest can skip its own approvals.
  */
+const CREW_WORK_DIRS = ["worktrees", "trials"];
+const WORK_DIR = "(worktrees|trials)([^\\w.-]|$)";
+
+/** Text check (cheap, and it sees paths no resolver can: `$HOME/.crew/x`, a Windows path on Linux). `crewHome`: CREW_HOME. */
 export function touchesCrewState(text: string, crewHome?: string): boolean {
 	// JSON doubles each backslash, and a Windows path may use either separator.
 	const flat = text.replace(/[\\/]+/g, "/");
-	if (/(^|[^A-Za-z0-9_.-])\.crew\/(panel|settings\.json|jobs)(\b|\/|$)/.test(flat)) return true;
+	if (new RegExp(`(^|[^\\w.-])\\.crew/(?!${WORK_DIR})`, "i").test(flat)) return true;
 	if (!crewHome) return false;
 	const home = crewHome.replace(/[\\/]+/g, "/").replace(/\/$/, "");
-	// Not the whole folder: worktree jobs run inside <CREW_HOME>/worktrees.
-	return home.length > 1 && ["/panel", "/settings.json", "/jobs"].some((p) => flat.includes(home + p));
+	if (home.length <= 1) return false;
+	return new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!/${WORK_DIR})(?![\\w.-])`, "i").test(flat);
+}
+
+/** crew's home folders: CREW_HOME when set, and ~/.crew always. */
+export function crewHomes(crewHome?: string): string[] {
+	return [...new Set([crewHome, join(homedir(), ".crew")].filter((h): h is string => !!h))];
+}
+
+/** Whether absolute path `abs` lies in crew's state under `home`. `windows`: compare as Windows does (either separator, any case). */
+export function inCrewState(abs: string, home: string, windows = process.platform === "win32"): boolean {
+	const p = windows ? win32 : posix;
+	const rel = p.relative(home, abs).replace(/\\/g, "/");
+	if (rel === ".." || rel.startsWith("../") || p.isAbsolute(rel)) return false;
+	const first = rel.split("/")[0];
+	return !CREW_WORK_DIRS.includes(windows ? first.toLowerCase() : first);
+}
+
+/** The crew-state path `raw` names, resolved against `cwd` as Pi resolves it and through symlinks/junctions, or undefined. */
+export function crewStatePath(cwd: string, raw: string, homes: string[]): string | undefined {
+	const abs = resolve(cwd, piPath(raw));
+	for (const home of homes) {
+		if (!isAbsolute(home)) return `${home} (CREW_HOME is not an absolute path, so nothing can be checked)`;
+		for (const h of new Set([resolve(home), realTarget(resolve(home))])) {
+			for (const p of new Set([abs, realTarget(abs)])) if (inCrewState(p, h)) return p;
+		}
+	}
+	return undefined;
+}
+
+/** Commands that change the shell's folder for the rest of the line (bash and PowerShell names). */
+const CD_COMMANDS = new Set(["cd", "pushd", "popd", "chdir", "set-location", "push-location", "pop-location", "sl"]);
+
+/**
+ * The crew-state path a shell command names: every word (and an `x=` or `-x` value) resolved against the folder the
+ * command is in by then, following `cd`. A `cd` that cannot be followed (`cd -`, `popd`, a variable, `~user`) counts as a hit.
+ * A quoted script (`bash -c "..."`, `node -e "..."`) is checked the same way. Also run with `\` as `/`, for Windows paths.
+ */
+export function crewStateInCommand(cwd: string, command: string, homes: string[], depth = 0): string | undefined {
+	for (const cmd of new Set([command, command.replace(/\\/g, "/")])) {
+		let dir = cwd;
+		for (const words of shellSegments(cmd)) {
+			for (const w of words) {
+				for (const p of new Set([w, w.replace(/^[^=]*=/, ""), w.replace(/^-[A-Za-z]/, "")])) {
+					const hit = p ? crewStatePath(dir, p, homes) : undefined;
+					if (hit) return hit;
+				}
+				const inner = depth < 2 && /[\s;|&()<>'"`]/.test(w) ? crewStateInCommand(dir, w, homes, depth + 1) : undefined;
+				if (inner) return inner;
+			}
+			const ci = commandIndex(words);
+			const name = commandName(words[ci] ?? "");
+			if (CD_COMMANDS.has(name)) {
+				const to = words.slice(ci + 1).find((w) => w === "-" || !w.startsWith("-"));
+				if (name.startsWith("pop") || to === "-" || /[$`]|^~[^/]/.test(to ?? "")) return `${words.join(" ")} (cd target cannot be checked)`;
+				dir = resolve(dir, piPath(to ?? "~"));
+			}
+		}
+	}
+	return undefined;
+}
+
+/** Every string in a tool call's input, at any depth. */
+function inputStrings(v: unknown, out: string[] = []): string[] {
+	if (typeof v === "string") out.push(v);
+	else if (Array.isArray(v)) for (const x of v) inputStrings(x, out);
+	else if (v && typeof v === "object") for (const x of Object.values(v)) inputStrings(x, out);
+	return out;
+}
+
+/**
+ * Why a crew step's tool call touches crew's state, or undefined. For any tool: the text check, then every string in the input
+ * resolved as a path against `cwd`; for bash and powershell also each word of the command. An error while checking is a hit.
+ */
+export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome?: string): string | undefined {
+	try {
+		if (touchesCrewState(JSON.stringify(input ?? {}), crewHome)) return "named in the input";
+		const homes = crewHomes(crewHome);
+		for (const s of inputStrings(input)) {
+			const hit = crewStatePath(cwd, s, homes);
+			if (hit) return hit;
+		}
+		const command = (input as { command?: unknown } | undefined)?.command;
+		return (tool === "bash" || tool === "powershell") && typeof command === "string" ? crewStateInCommand(cwd, command, homes) : undefined;
+	} catch (e) {
+		return `could not be checked (${e instanceof Error ? e.message : String(e)})`;
+	}
 }

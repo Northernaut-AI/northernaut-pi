@@ -2,11 +2,14 @@
  * Northernaut permission gate.
  *
  * Asks before a tool call that could do damage:
+ * - any tool, crew roles (CREW_ROLE set): a call whose input names crew's own state is blocked. That is all of the crew
+ *   home (CREW_HOME, and ~/.crew) except `worktrees/` and `trials/`: a path is resolved against the working folder and
+ *   through symlinks, and each word of a shell command against the folder it runs in (following `cd`).
  * - bash/powershell, in this order:
- *   1. crew roles (CREW_ROLE set) may never send work outside (git push, gh pr create, curl POST, crew merge...)
- *      or touch crew's own state (~/.crew/panel, settings.json, jobs): blocked.
+ *   1. crew roles may never send work outside (git push, gh pr create, curl POST, crew merge...): blocked.
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
- *   3. a plainly read-only command (no shell syntax, no writing options): allowed.
+ *   3. a plainly read-only command (no shell syntax, no writing options): allowed. For crew roles only when it names
+ *      no path outside the project.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
  *   5. crew CI (CREW_ROLE set and CREW_ALLOWED_COMMANDS a JSON array of strings): a command that is exactly
  *      one of the product's own commands, or one followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
@@ -18,7 +21,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, parseAllowedCommands, tier2PathsInCommand, touchesCrewState } from "./lib/gate-rules.ts";
+import { crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -54,20 +57,21 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		const role = process.env.CREW_ROLE;
 		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.
-		if (role && touchesCrewState(JSON.stringify(event.input ?? {}), process.env.CREW_HOME)) {
-			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job files): ${event.toolName}` };
+		const state = role ? crewStateHit(ctx.cwd, event.toolName, event.input, process.env.CREW_HOME) : undefined;
+		if (state) {
+			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job and run files): ${event.toolName}: ${state}` };
 		}
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
-			const crewRole = process.env.CREW_ROLE;
-			if (crewRole && isOutbound(command)) {
-				return { block: true, reason: `crew ${crewRole} may not send work outside (the crew pushes after a human approves): ${command}` };
+			if (role && isOutbound(command)) {
+				return { block: true, reason: `crew ${role} may not send work outside (the crew pushes after a human approves): ${command}` };
 			}
 			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
-			if (isReadOnly(command)) return undefined;
-			const tier2 = tier2PathsInCommand(ctx.cwd, command);
+			const outside = role ? outsidePathsInCommand(ctx.cwd, command) : [];
+			if (isReadOnly(command) && !outside.length) return undefined;
+			const tier2 = [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command)])];
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
-			if (crewRole && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
+			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);

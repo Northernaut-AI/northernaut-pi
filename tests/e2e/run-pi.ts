@@ -4,7 +4,7 @@ import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_p
 import type { TestContext } from "node:test";
 
 // Crew's contract for spotting a gate block: GATE_BLOCK in crew src/engine.ts. Keep identical.
-export const GATE_BLOCK = /blocked|may not send work outside|not approved/i;
+export const GATE_BLOCK = /blocked|may not send work outside|may not read or change crew's own state|not approved/i;
 
 export const pi = process.env.NPI_E2E_PI;
 

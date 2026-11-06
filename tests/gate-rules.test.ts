@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, isDangerous, isReadOnly, isTier2Path, tier2Globs, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, inCrewState, isDangerous, isReadOnly, isTier2Path, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -147,4 +147,41 @@ describe("Tier 2 paths in shell commands (crew live test 3)", () => {
 	for (const cmd of ["sed -i s/a/b/ src/math.js", "node --test tests/", "git commit -m 'update README.md'", "curl https://example.com/package.json"]) {
 		test(`ignores: ${cmd}`, () => assert.deepEqual(tier2PathsInCommand(proj, cmd), []));
 	}
+});
+describe("crew state (pure parts)", () => {
+	test("inCrewState: all of the home but worktrees/ and trials/ (POSIX: exact case)", () => {
+		for (const p of ["/h/.crew", "/h/.crew/panel/token", "/h/.crew/lists/l.json", "/h/.crew/push-urls.json", "/h/.crew/Worktrees/x", "/h/.crew/worktrees.x/y"]) {
+			assert.equal(inCrewState(p, "/h/.crew", false), true, p);
+		}
+		for (const p of ["/h/.crew/worktrees", "/h/.crew/worktrees/crew-j1/a.ts", "/h/.crew/trials/t1/x", "/h/.crewx/panel", "/h", "/other"]) {
+			assert.equal(inCrewState(p, "/h/.crew", false), false, p);
+		}
+	});
+	test("inCrewState on Windows: either separator, any case, drive letters", () => {
+		assert.equal(inCrewState("c:\\users\\me\\.crew\\lists\\l.json", "C:\\Users\\me\\.crew", true), true);
+		assert.equal(inCrewState("C:/Users/me/.CREW/panel/token", "c:\\users\\me\\.crew", true), true);
+		assert.equal(inCrewState("C:\\Users\\me\\.crew\\WORKTREES\\crew-j1\\a.ts", "C:\\Users\\me\\.crew", true), false);
+		assert.equal(inCrewState("D:\\Users\\me\\.crew\\panel", "C:\\Users\\me\\.crew", true), false);
+	});
+	test("touchesCrewState text check: every entry but the work folders, under ~/.crew or CREW_HOME", () => {
+		for (const t of ["cat $HOME/.crew/lists/l.json", "type C:\\Users\\me\\.crew\\git-pins\\x", "~/.crew/push-urls.json", '{"path":"~/.CREW/proposals.json"}', "~/.crew/jobs/j1.cap", "~/.crew/worktrees.x/y"]) {
+			assert.equal(touchesCrewState(t), true, t);
+		}
+		for (const t of ["~/.crew/worktrees/crew-j1/a.ts", "~/.crew/trials/t1/x", ".crew.json", "src/.crewrc", "a crew"]) assert.equal(touchesCrewState(t), false, t);
+		assert.equal(touchesCrewState("cat /srv/ch/lists/x", "/srv/ch"), true);
+		assert.equal(touchesCrewState("ls /srv/ch", "/srv/ch"), true);
+		assert.equal(touchesCrewState("C:\\\\srv\\\\ch\\\\settings.json", "C:\\srv\\ch"), true);
+		for (const t of ["cat /srv/ch/worktrees/crew-j1/a", "/srv/ch2/lists/x", "/srv/ch/trials/x"]) assert.equal(touchesCrewState(t, "/srv/ch"), false, t);
+	});
+	test("realTarget: a path that does not exist yet keeps its rest; a very long one is cheap", () => {
+		const dir = realTarget(mkdtempSync(join(tmpdir(), "gate-real-")));
+		try {
+			assert.equal(realTarget(join(dir, "a", "b.txt")), join(dir, "a", "b.txt"));
+			assert.equal(realTarget(join(dir, "zz")), join(dir, "zz"));
+			const long = join(dir, ...Array.from({ length: 20000 }, (_, i) => `s${i}`));
+			assert.equal(realTarget(long), long);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
