@@ -123,11 +123,24 @@ export function globToRegex(glob: string): RegExp {
 	return new RegExp(`^${re}$`, "i");
 }
 
-/** Tier 2 globs from risk-map.yml (items under `tier2:`), or the defaults when there is no map. */
-export function tier2Globs(cwd: string): string[] {
+/**
+ * CREW_TIER2_GLOBS: crew's own Tier 2 globs (settings `tier2Paths`), a JSON array of strings. They only add to the list,
+ * so a bad entry (not a string, or empty) is dropped and the rest still apply; bad JSON or not an array = none.
+ */
+export function parseTier2Globs(raw: string | undefined): string[] {
+	try {
+		const list: unknown = JSON.parse(raw ?? "");
+		return Array.isArray(list) ? list.filter((g): g is string => typeof g === "string").map((g) => g.trim()).filter(Boolean) : [];
+	} catch {
+		return [];
+	}
+}
+
+/** Tier 2 globs from risk-map.yml (items under `tier2:`), or the defaults when there is no map; `extra` (crew's) is added to either. */
+export function tier2Globs(cwd: string, extra: string[] = []): string[] {
 	const file = join(cwd, "risk-map.yml");
-	if (!existsSync(file)) return DEFAULT_TIER2;
-	const globs: string[] = [...ALWAYS_TIER2];
+	if (!existsSync(file)) return extra.length ? [...DEFAULT_TIER2, ...extra] : DEFAULT_TIER2;
+	const globs: string[] = [...ALWAYS_TIER2, ...extra];
 	let inTier2 = false;
 	for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
 		if (/^\S/.test(line)) inTier2 = /^tier2\s*:/.test(line);
@@ -196,8 +209,8 @@ export function candidatePaths(cwd: string, raw: string): { rel: string; outside
  */
 const GIT_DIR = /(^|\/)(\.git[. ]*|git~\d+)(\/|:|$)/i;
 
-export function isTier2Path(cwd: string, raw: string): string | undefined {
-	const globs = tier2Globs(cwd).map(globToRegex);
+export function isTier2Path(cwd: string, raw: string, extraGlobs: string[] = []): string | undefined {
+	const globs = tier2Globs(cwd, extraGlobs).map(globToRegex);
 	for (const { rel, outside } of candidatePaths(cwd, raw)) {
 		if (outside) return `${rel} (outside the project)`;
 		if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel))) return rel;
@@ -238,10 +251,10 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
  * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
- * so it is reported too: the gate asks rather than guesses.
+ * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 globs.
  */
-export function tier2PathsInCommand(cwd: string, command: string): string[] {
-	return pathsInCommand(cwd, command, (p) => isTier2Path(cwd, p));
+export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: string[] = []): string[] {
+	return pathsInCommand(cwd, command, (p) => isTier2Path(cwd, p, extraGlobs));
 }
 
 /**

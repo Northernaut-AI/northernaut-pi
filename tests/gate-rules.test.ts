@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, inCrewState, isDangerous, isReadOnly, isTier2Path, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -180,6 +180,25 @@ describe("crew state (pure parts)", () => {
 			assert.equal(realTarget(join(dir, "zz")), join(dir, "zz"));
 			const long = join(dir, ...Array.from({ length: 20000 }, (_, i) => `s${i}`));
 			assert.equal(realTarget(long), long);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("crew's Tier 2 globs (pure parts)", () => {
+	test("parseTier2Globs: strings only, trimmed; a bad entry is dropped, bad JSON gives none", () => {
+		assert.deepEqual(parseTier2Globs('[" web/** ", 1, "", null, "*.lock"]'), ["web/**", "*.lock"]);
+		for (const raw of [undefined, "", "x", '"web/**"', '{"a":1}']) assert.deepEqual(parseTier2Globs(raw), [], String(raw));
+	});
+	test("tier2Globs adds crew's globs to the map or to the defaults", () => {
+		const dir = mkdtempSync(join(tmpdir(), "gate-extra-"));
+		try {
+			assert.deepEqual(tier2Globs(dir, ["web/**"]), [...DEFAULT_TIER2, "web/**"]);
+			writeFileSync(join(dir, "risk-map.yml"), 'tier2:\n  - "src/payments/**"\n');
+			assert.deepEqual(tier2Globs(dir, ["web/**"]), ["risk-map.yml", ".pi/**", "**/product-pack.yml", "web/**", "src/payments/**"]);
+			assert.ok(isTier2Path(dir, "web/a.ts", ["web/**"]));
+			assert.equal(isTier2Path(dir, "web/a.ts"), undefined);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

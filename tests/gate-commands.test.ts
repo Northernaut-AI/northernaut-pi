@@ -435,3 +435,39 @@ describe("exact grants (CREW_GRANTED_COMMANDS)", () => {
 	});
 });
 
+describe("crew's Tier 2 globs (CREW_TIER2_GLOBS)", () => {
+	const write = (path: string) => ({ toolName: "write", input: { path, content: "x" } });
+	const crew = (globs: string | undefined) => ({ CREW_ROLE: "worker", CREW_TIER2_GLOBS: globs });
+	test("adds to risk-map.yml: write and shell commands", async () => {
+		assert.match((await gateIn(crew('["docs/secret/**", "*.lock"]'), write("docs/secret/a.md")))?.reason ?? "", /Tier 2/);
+		assert.match((await gateIn(crew('["docs/secret/**"]'), bash("sed -i s/a/b/ docs/secret/a.md")))?.reason ?? "", /Tier 2/);
+		assert.match((await gateIn(crew('["*.lock"]'), write("yarn.lock")))?.reason ?? "", /Tier 2/);
+		assert.equal(await gateIn(crew('["docs/secret/**"]'), write("docs/open.md")), undefined);
+	});
+	test("never removes: the map's, the gate's own and .git stay", async () => {
+		for (const p of ["package.json", "extensions/gate.ts", "risk-map.yml", "product-pack.yml", ".git/hooks/x", "../out.txt"]) {
+			assert.equal((await gateIn(crew('["docs/**"]'), write(p)))?.block, true, p);
+		}
+	});
+	test("adds to the defaults when there is no risk-map.yml", async () => {
+		const bare = mkdtempSync(join(tmpdir(), "gate-t2-"));
+		try {
+			const c = { ...ctx, cwd: bare };
+			assert.match((await gateIn(crew('["web/**"]'), write("web/a.ts"), c))?.reason ?? "", /Tier 2/);
+			assert.match((await gateIn(crew('["web/**"]'), write("package.json"), c))?.reason ?? "", /Tier 2/);
+			assert.match((await gateIn(crew('["web/**"]'), write(".env"), c))?.reason ?? "", /Tier 2/);
+		} finally {
+			rmSync(bare, { recursive: true, force: true });
+		}
+	});
+	test("a bad entry is dropped, the rest still apply", async () => {
+		assert.match((await gateIn(crew('[1, "", null, "docs/secret/**"]'), write("docs/secret/a.md")))?.reason ?? "", /Tier 2/);
+	});
+	for (const globs of ["not json", '"docs/**"', '{"a":"docs/**"}', "[]", ""]) {
+		test(`malformed ${JSON.stringify(globs)}: no extra globs, the rest unchanged`, async () => {
+			assert.equal(await gateIn(crew(globs), write("docs/a.md")), undefined);
+			assert.equal((await gateIn(crew(globs), write("package.json")))?.block, true);
+		});
+	}
+	test("no CREW_ROLE: ignored", async () => assert.equal(await gateIn({ CREW_TIER2_GLOBS: '["docs/**"]' }, write("docs/a.md")), undefined));
+});

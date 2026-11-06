@@ -15,13 +15,13 @@
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
  *   6. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
- *   risk-map.yml (defaults when there is no map) or lies outside the project: ask.
+ *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
  *
  * Fails closed: no UI (print/JSON mode, crew steps) -> anything that would ask is blocked.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -61,6 +61,7 @@ export default function (pi: ExtensionAPI) {
 		if (state) {
 			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job and run files): ${event.toolName}: ${state}` };
 		}
+		const extraTier2 = role ? parseTier2Globs(process.env.CREW_TIER2_GLOBS) : [];
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
 			if (role && isOutbound(command)) {
@@ -69,7 +70,7 @@ export default function (pi: ExtensionAPI) {
 			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
 			const outside = role ? outsidePathsInCommand(ctx.cwd, command) : [];
 			if (isReadOnly(command) && !outside.length) return undefined;
-			const tier2 = [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command)])];
+			const tier2 = [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2)])];
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
@@ -87,7 +88,7 @@ export default function (pi: ExtensionAPI) {
 		if (event.toolName === "edit" || event.toolName === "write") {
 			const raw = String(event.input.path ?? event.input.file_path ?? "");
 			if (!raw) return ask(ctx, "File change with no path", event.toolName);
-			const hit = isTier2Path(ctx.cwd, raw);
+			const hit = isTier2Path(ctx.cwd, raw, extraTier2);
 			if (hit) return ask(ctx, "Tier 2 file", hit);
 		}
 		return undefined;
