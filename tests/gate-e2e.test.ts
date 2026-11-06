@@ -83,7 +83,7 @@ describe("permission gate inside real Pi 1.5.0", () => {
 
 	test("crew role may not read the panel token by a relative path, with the read tool or bash", (t) => {
 		if (!needPi(t)) return;
-		for (const { end, text } of [runTool("read", { path: "../../panel/token" }, {}, true), runBash("cd ../.. && cat panel/token", {}, true)]) {
+		for (const { end, text } of [runTool("read", { path: "../../panel/token" }, {}, true), runBash("cd ../.. && cat panel/token", {}, true), runBash("cat ../../{panel,x}/token", {}, true), runBash("cat ../../pa?el/token", {}, true), runBash("cat ~+/../../panel/token", {}, true)]) {
 			assert.equal(end.isError, true);
 			assert.match(text, GATE_BLOCK);
 			assert.doesNotMatch(text, /TOKEN-SECRET/);

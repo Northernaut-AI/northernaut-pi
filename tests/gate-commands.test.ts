@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { isOutbound, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_CHECKED_COMMAND, isOutbound, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "gate-cmd2-"));
 writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "extensions/**"\n  - "src/payments/**"\n');
@@ -470,4 +470,50 @@ describe("crew's Tier 2 globs (CREW_TIER2_GLOBS)", () => {
 		});
 	}
 	test("no CREW_ROLE: ignored", async () => assert.equal(await gateIn({ CREW_TIER2_GLOBS: '["docs/**"]' }, write("docs/a.md")), undefined));
+});
+
+describe("crew state: forms the shell expands (security review)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-shellhome-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const fake = join(base, "h");
+	// HOME is `fake`; ~/.crew is the default crew home; `fake/ch` is a CREW_HOME whose name is not .crew.
+	for (const h of [join(fake, ".crew"), join(fake, "ch")]) {
+		mkdirSync(join(h, "worktrees", "crew-j1", "src"), { recursive: true });
+		mkdirSync(join(h, "panel"));
+		writeFileSync(join(h, "panel", "token"), "secret");
+		writeFileSync(join(h, "settings.json"), "{}");
+	}
+	const wt = join(fake, "ch", "worktrees", "crew-j1");
+	symlinkSync(join(fake, "ch", "panel"), join(wt, "src", "p"));
+	const c = { ...ctx, cwd: wt };
+	const env = { CREW_ROLE: "worker", CREW_HOME: join(fake, "ch"), HOME: fake, USERPROFILE: fake };
+	const blocked = async (cmd: string) => {
+		const r = await gateIn(env, bash(cmd), c);
+		assert.match(r?.reason ?? "", /may not read or change crew's own state/, cmd);
+	};
+	for (const cmd of ["cat ~root/x/panel/token", "cat ~+/../../panel/token", "cat ~-/panel/token", "cat ~1/panel/token", "cat ~+", "X=~root/panel/token cat x", "grep -f~root/x y src", "PATH=a:~root/b ls", "cat {~root,x}/y"]) {
+		test(`C1 tilde form blocks: ${cmd}`, () => blocked(cmd));
+	}
+	for (const cmd of ["{ cd; }; cd .crew; cat panel/token", "if :; then cd; fi; cd .crew; cat panel/token", "true && { cd; } && cd .crew && cat panel/token", "builtin cd; cd .crew; cat settings.json", "{ cd; }; cd ch; cat panel/token", "while false; do :; done; ! cd; cd ch && cat settings.json", "cd && cat ch/panel/token", "cd -- && cat ch/settings.json"]) {
+		test(`C2 keyword-prefixed or bare cd is followed: ${cmd}`, () => blocked(cmd));
+	}
+	for (const cmd of ["echo x; command cd ..; cat ../settings.json", "echo cd", "eval cd ..", "source ./x.sh", ". ./x.sh", "cd src* && cat x", "pushd && cat x", "pushd +1 && cat x", "x=1 time cd .. && cat ../panel/token"]) {
+		test(`C2 a cd, eval, source or . the gate cannot follow blocks: ${cmd}`, () => blocked(cmd));
+	}
+	for (const cmd of ["cat ~/.cre?/panel/token", "cat ~/.c*/settings.json", "cat ../../pa*/token", "cat ../../p?nel/token", "cat ../../[p]anel/token", "cat ../../{panel,x}/token", "cat ../../{a..z}*/token", "cat src/p*/token", "cat src/p/../settings.json", "ls ../../*", "cat ~/**/token", `cat ${base}/**/token`]) {
+		test(`globs, braces and .. after a symlink are expanded: ${cmd}`, () => blocked(cmd));
+	}
+	test("ordinary globs, braces and cd stay usable", async () => {
+		for (const cmd of ["ls src/*.ts", "cat src/{a,b}.ts", "cd src && ls", "git log --oneline", "grep -rn x src", "ls ../*", "{ cd src; } && cat a.ts", "if true; then cd src; fi"]) {
+			assert.doesNotMatch((await gateIn(env, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
+		}
+	});
+	test("M1: a command over the size limit blocks; one just under it is checked", async () => {
+		const r = await gateIn(env, bash(`echo ${"a".repeat(MAX_CHECKED_COMMAND)}`), c);
+		assert.match(r?.reason ?? "", /crew's own state.*too large to check/);
+		const start = Date.now();
+		const under = await gateIn(env, bash(`cat ${Array.from({ length: MAX_CHECKED_COMMAND / 14 }, (_, i) => `src/f${i}.ts`).join(" ")}`.slice(0, MAX_CHECKED_COMMAND)), c);
+		assert.doesNotMatch(under?.reason ?? "", /too large/);
+		assert.ok(Date.now() - start < 3000, `took ${Date.now() - start} ms`);
+	});
 });

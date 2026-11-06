@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, expandBraces, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -202,5 +202,15 @@ describe("crew's Tier 2 globs (pure parts)", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("expandBraces", () => {
+	test("lists, sequences as a wildcard, literal braces, and a limit", () => {
+		assert.deepEqual(expandBraces("a{b,c}d").sort(), ["abd", "acd"]);
+		assert.deepEqual(expandBraces("{a,{b,c}}x").sort(), ["ax", "bx", "cx"]);
+		assert.deepEqual(expandBraces("x{1..9}"), ["x*"]);
+		assert.deepEqual(expandBraces("{x}"), ["{x}"]);
+		assert.equal(expandBraces("{a,b}".repeat(10)), undefined);
 	});
 });
