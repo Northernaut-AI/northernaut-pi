@@ -6,7 +6,11 @@ All notable changes. Newest first. Versions follow SemVer.
 ### Added
 - Crew roles (`CREW_ROLE` set) may not run crew's person-only commands: `crew merge`, `crew pr-ready`, `crew approve`, `crew reject`, `crew resume`, `crew delete`, `crew publish`, `crew run`, `crew board`, `crew fix-pr`, `crew improve`, `crew panel` and `crew issues --file`, also through `node .../crew/src/cli.ts`, `npx` and wrappers. A step steered by issue text could otherwise merge a PR or approve its own job (Northernaut-AI/crew#78).
 - Crew roles may not read or change crew's own state with any tool: `~/.crew/panel` (the panel token), `~/.crew/settings.json` and `~/.crew/jobs`, or the same under `CREW_HOME`. Worktrees under it stay usable (Northernaut-AI/crew#78, #36).
+- `CREW_GRANTED_COMMANDS` (JSON array, crew roles only): a command that exactly equals an entry (trimmed, no extra words) is allowed, after the crew state, outbound, dangerous and Tier 2 checks. For crew's park-and-ask grants (Northernaut-AI/crew ADR 0014).
+- `CREW_TIER2_GLOBS` (JSON array, crew roles only): crew's settings `tier2Paths`, added to the Tier 2 list, never removing one (Northernaut-AI/crew#145).
 ### Changed
+- Crew state is now all of the crew home (`CREW_HOME`, and `~/.crew`) except `worktrees/` and `trials/`, so also `lists/`, `git-pins/`, `push-urls.json`, `proposals.json` and job caps. Paths are resolved, not only matched as text: `../../panel/token` from a worktree, a symlink into the crew home, or `cd ../.. && cat panel/token` is blocked for every tool (ADR 0003).
+- For crew roles a read-only command that names a path outside the project (`cat ../x`, `ls ~`) is no longer allowed outright; with no UI it is blocked.
 - Pi 1.5.0: peers `~1.5.0` (`pi-coding-agent`, `pi-ai`), CI and Release install 1.5.0. `normalizePath` and `resolveToCwd`, which the gate mirrors, are unchanged in 1.5.0; all gate and sandbox end-to-end tests pass on it.
 
 ## [0.3.0] - 2026-11-02
