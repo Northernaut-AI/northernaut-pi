@@ -526,7 +526,7 @@ describe("crew state: forms the shell expands (security review)", () => {
 		for (const cmd of ["cd ./src && cat a.ts", `cd ${wt} && ls`]) assert.doesNotMatch((await gateIn(withCdpath, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
 		assert.doesNotMatch((await gateIn(env, bash("cd src && cat a.ts"), c))?.reason ?? "", /crew's own state/);
 	});
-	for (const cmd of ["shopt -s expand_aliases\nalias up=cd\nup; cd .crew; cat panel/token", 'trap "cd;cd .crew" DEBUG; cat panel/token', "BASH_ENV=x.sh bash -c true", "PROMPT_COMMAND=cd bash -i", "export ENV=x.sh; sh -i", "enable -f ./x.so cd", "builtin alias up=cd", 'bash -c "alias x=cd"']) {
+	for (const cmd of ["shopt -s expand_aliases\nalias up=cd\nup; cd .crew; cat panel/token", 'trap "cd;cd .crew" DEBUG; cat panel/token', "BASH_ENV=x.sh bash -c true", "PROMPT_COMMAND=cd bash -i", "bash --rcfile x.sh -i", "bash --init-file=x.sh -i", "export ENV=x.sh; sh -i", "enable -f ./x.so cd", "builtin alias up=cd", 'bash -c "alias x=cd"']) {
 		test(`N2 hidden code is blocked: ${JSON.stringify(cmd)}`, () => blocked(cmd));
 	}
 	for (const cmd of ["for i in 1 2; do cd ..; done; cat panel/token", "f() { cd ..; }; f; f; cat panel/token", "function f { cd ..; }; f; f; cat panel/token", "while true; do cd ..; break; done; cat panel/token"]) {

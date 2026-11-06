@@ -721,8 +721,11 @@ const UNCHECKABLE_TILDE = /^~(?![/\\]|$)/;
 const CD_COMMANDS = new Set(["cd", "pushd", "popd", "chdir", "set-location", "push-location", "pop-location", "sl"]);
 /** Commands that run text the gate cannot follow as shell: the folder they leave the shell in is unknown. */
 const RUNS_SCRIPT = new Set(["eval", "source", "."]);
-/** Variables that change where `cd` goes or run code the command does not show (BASH_ENV/ENV at shell start, PROMPT_COMMAND). */
-const HIDDEN_CODE_VARS = /\b(CDPATH|BASH_ENV|ENV|PROMPT_COMMAND)\b/;
+/**
+ * Variables and shell options that change where `cd` goes or run code the command does not show: BASH_ENV/ENV and
+ * `--rcfile`/`--init-file` run a file at shell start, PROMPT_COMMAND runs before each prompt.
+ */
+const HIDDEN_CODE_VARS = /\b(CDPATH|BASH_ENV|ENV|PROMPT_COMMAND)\b|--(rcfile|init-file)\b/;
 /** Builtins that make later words run other code: aliases (with `shopt -s expand_aliases`), traps, builtins loaded from a file. */
 const HIDDEN_CODE_COMMANDS = new Set(["alias", "shopt", "trap", "enable"]);
 /** A loop or a function runs its `cd` any number of times, which a single pass cannot follow. */
@@ -804,9 +807,10 @@ function inputStrings(v: unknown, out: string[] = []): string[] {
 }
 
 /**
- * A crew step's shell command longer than this is not checked word by word: it blocks. Measured at this size (Linux dev
- * container, whole gate): 0.16 to 0.44 s over repeated runs for the worst inputs found (distinct paths, `..` chains, globs, brace words, a quoted
- * script, attached option values); 100 000 took up to 0.8 s.
+ * A crew step's shell command longer than this is not checked word by word: it blocks. The target is about half a second for
+ * the whole gate, not a hard limit. Measured near this size: 0.16 to 0.44 s over repeated runs on a Linux dev container (distinct
+ * paths, `..` chains, globs, brace words, a quoted script, attached option values), and 0.13 to 0.65 s on the reviewer's machine
+ * (a 49.5 KB heredoc of distinct paths); 100 000 took up to 0.8 s.
  */
 export const MAX_CHECKED_COMMAND = 50_000;
 
