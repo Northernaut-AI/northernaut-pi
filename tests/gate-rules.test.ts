@@ -34,6 +34,10 @@ describe("isReadOnly (skips Jev)", () => {
 		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
 	}
 	// Review findings: shell syntax and writing options must go to Jev.
+	// Options that run a program (rg --pre, --hostname-bin), git's shortened long options, and commands that are never read-only.
+	for (const cmd of ["rg --pre=./x foo", "rg --pre ./x foo", "rg --pre-glob *.gz foo", "rg --hostname-bin=./x foo", "git diff --ext", "git log --textc", "git log --outp=x", "git diff --exec=x", "find . -exec cat {} +", "find . -ok rm {} ;", "find . -okdir x", "sort --compress-program=x a", "less a", "man -P x ls", "tar --to-command=x -xf a.tar", "tar --use-compress-program=x -xf a", "xargs cat", "git -c alias.st=!x st", "git -p status"]) {
+		test(`runs a program, not read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), false));
+	}
 	for (const cmd of [
 		'echo $(node -e "require(\'fs\').rmSync(\'x\')")',
 		"echo ok\nnode -e x",

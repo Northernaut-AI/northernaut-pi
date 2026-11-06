@@ -33,7 +33,14 @@ export const DANGEROUS: RegExp[] = [
 /** Any shell syntax that can chain, substitute, redirect or hide a second command. */
 const SHELL_SYNTAX = /[\r\n;&|<>`$(){}\\]/;
 /** Options that turn a read-only command into a writing or executing one. */
-const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-delete|-fprint|-fls|--ext-diff|--textconv|-c)(=|\s|$)/i;
+const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls|--ext-diff|--textconv|-c)(=|\s|$)/i;
+/** Long options that write or run a program. git takes any unambiguous start of one (`--ext` for `--ext-diff`), so a start counts. */
+const RUNS_PROGRAM = ["--output", "--ext-diff", "--textconv", "--exec", "--pre", "--pre-glob", "--hostname-bin"];
+const abbreviatesRunsProgram = (command: string) =>
+	command.split(/\s+/).some((w) => {
+		const name = w.split("=")[0].toLowerCase();
+		return name.length > 2 && name.startsWith("--") && RUNS_PROGRAM.some((o) => o.startsWith(name));
+	});
 const READ_ONLY =
 	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|view|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
 
@@ -48,7 +55,7 @@ const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|g
 
 export function isReadOnly(command: string): boolean {
 	if (SHELL_SYNTAX.test(command)) return false;
-	if (WRITING_OPTIONS.test(command)) return false;
+	if (WRITING_OPTIONS.test(command) || abbreviatesRunsProgram(command)) return false;
 	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/i.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
