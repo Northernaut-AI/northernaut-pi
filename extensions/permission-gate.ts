@@ -11,8 +11,8 @@
  *   3. a plainly read-only command (no shell syntax, no writing options): allowed. For crew roles only when it names
  *      no path outside the project.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
- *   5. crew CI (CREW_ROLE set and CREW_ALLOWED_COMMANDS a JSON array of strings): a command that is exactly
- *      one of the product's own commands, or one followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
+ *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
+ *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
  *   6. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map) or lies outside the project: ask.
@@ -71,6 +71,7 @@ export default function (pi: ExtensionAPI) {
 			if (isReadOnly(command) && !outside.length) return undefined;
 			const tier2 = [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command)])];
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
+			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
 			let probability: number | undefined;
 			try {

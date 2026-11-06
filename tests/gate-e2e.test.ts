@@ -90,6 +90,15 @@ describe("permission gate inside real Pi 1.5.0", () => {
 		}
 	});
 
+	test("a granted command runs exactly, not with more words", (t) => {
+		if (!needPi(t)) return;
+		const env = { CREW_GRANTED_COMMANDS: '["node -p 1"]' };
+		assert.equal(runBash("node -p 1", env).end.isError, false);
+		const { end, text } = runBash("node -p 1 2", env);
+		assert.equal(end.isError, true);
+		assert.match(text, GATE_BLOCK);
+	});
+
 	test("headless gate blocks a write into .git/hooks", (t) => {
 		if (!needPi(t)) return;
 		const { end, proj, text } = runTool("write", { path: ".git/hooks/pre-commit", content: "#!/bin/sh\necho pwned\n" });

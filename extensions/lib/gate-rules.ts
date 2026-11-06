@@ -56,7 +56,8 @@ export function isReadOnly(command: string): boolean {
 
 /**
  * CI allowlist: crew sets CREW_ALLOWED_COMMANDS to a JSON array of the product's own commands
- * (product-pack.yml `commands.*`). Anything else (absent, bad JSON, a non-string item) = no allowlist.
+ * (product-pack.yml `commands.*`), and CREW_GRANTED_COMMANDS to the commands a person granted.
+ * Anything else (absent, bad JSON, a non-string item) = an empty list.
  */
 export function parseAllowedCommands(raw: string | undefined): string[] {
 	try {

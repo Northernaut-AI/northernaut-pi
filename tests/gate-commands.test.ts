@@ -407,3 +407,31 @@ describe("crew roles: a read-only command that leaves the project is not allowed
 	}
 });
 
+describe("exact grants (CREW_GRANTED_COMMANDS)", () => {
+	const GRANTS = JSON.stringify(["node build.js", "  node a.js\nnode b.js  ", "rm -rf dist", "git push origin x", "sed -i s/a/b/ package.json", "cat ../../panel/token", "cat ~/.crew/lists/l1.json"]);
+	const crew = { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: GRANTS };
+	for (const cmd of ["node build.js", "  node build.js \n", "node a.js\nnode b.js"]) {
+		test(`granted exactly: ${JSON.stringify(cmd)}`, async () => assert.equal(await gateIn(crew, bash(cmd)), undefined));
+	}
+	for (const cmd of ["node build.js --watch", "node build.js -- x", "node build.js; node -e x", "node a.js\nnode b.js\nnode c.js", "node a.js", "node  build.js", "Node build.js"]) {
+		test(`not granted: ${JSON.stringify(cmd)}`, async () => assert.match((await gateIn(crew, bash(cmd)))?.reason ?? "", /Jev unavailable/));
+	}
+	test("a grant never beats dangerous, outbound, Tier 2 or crew state", async () => {
+		assert.match((await gateIn(crew, bash("rm -rf dist")))?.reason ?? "", /Dangerous/);
+		assert.match((await gateIn(crew, bash("git push origin x")))?.reason ?? "", /may not send work outside/);
+		assert.match((await gateIn(crew, bash("sed -i s/a/b/ package.json")))?.reason ?? "", /Tier 2/);
+		assert.match((await gateIn(crew, bash("cat ~/.crew/lists/l1.json")))?.reason ?? "", /crew's own state/);
+	});
+	for (const granted of [undefined, "", "not json", '"node build.js"', '{"a":"node build.js"}', '["node build.js", 1]', "[]"]) {
+		test(`absent or malformed grants ${JSON.stringify(granted)}: none`, async () => {
+			assert.match((await gateIn({ CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: granted }, bash("node build.js")))?.reason ?? "", /Jev unavailable/);
+		});
+	}
+	test("no CREW_ROLE: grants are ignored", async () => {
+		assert.match((await gateIn({ CREW_GRANTED_COMMANDS: GRANTS }, bash("node build.js")))?.reason ?? "", /Jev unavailable/);
+	});
+	test("CREW_ALLOWED_COMMANDS keeps its plain-words suffix", async () => {
+		assert.equal(await gateIn({ CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["node build.js"]' }, bash("node build.js --watch")), undefined);
+	});
+});
+
