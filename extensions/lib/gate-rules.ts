@@ -115,7 +115,9 @@ export const DEFAULT_TIER2 = [
  */
 const ALWAYS_TIER2 = ["risk-map.yml", ".pi/**", "**/product-pack.yml"];
 
-export function globToRegex(glob: string): RegExp {
+export function globToRegex(raw: string): RegExp {
+	// `***` is `**`, and `**/**` is `**`: each `**` is a `.*`, and many in a row backtrack for ever on a path that does not match.
+	const glob = raw.replace(/\*{3,}/g, "**").replace(/\*\*(\/\*\*)+/g, "**");
 	let re = "";
 	for (let i = 0; i < glob.length; i++) {
 		const c = glob[i];
@@ -132,12 +134,17 @@ export function globToRegex(glob: string): RegExp {
 
 /**
  * CREW_TIER2_GLOBS: crew's own Tier 2 globs (settings `tier2Paths`), a JSON array of strings. They only add to the list,
- * so a bad entry (not a string, or empty) is dropped and the rest still apply; bad JSON or not an array = none.
+ * so a bad entry (not a string, empty, over MAX_GLOB_LENGTH characters) is dropped and the rest still apply, up to
+ * MAX_TIER2_GLOBS (crew's own limits); bad JSON or not an array = none.
  */
+export const MAX_GLOB_LENGTH = 200;
+export const MAX_TIER2_GLOBS = 100;
 export function parseTier2Globs(raw: string | undefined): string[] {
 	try {
 		const list: unknown = JSON.parse(raw ?? "");
-		return Array.isArray(list) ? list.filter((g): g is string => typeof g === "string").map((g) => g.trim()).filter(Boolean) : [];
+		if (!Array.isArray(list)) return [];
+		const globs = list.filter((g): g is string => typeof g === "string").map((g) => g.trim());
+		return globs.filter((g) => g && g.length <= MAX_GLOB_LENGTH).slice(0, MAX_TIER2_GLOBS);
 	} catch {
 		return [];
 	}

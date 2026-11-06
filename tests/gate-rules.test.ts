@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, expandBraces, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, expandBraces, globToRegex, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -194,6 +194,8 @@ describe("crew's Tier 2 globs (pure parts)", () => {
 	test("parseTier2Globs: strings only, trimmed; a bad entry is dropped, bad JSON gives none", () => {
 		assert.deepEqual(parseTier2Globs('[" web/** ", 1, "", null, "*.lock"]'), ["web/**", "*.lock"]);
 		for (const raw of [undefined, "", "x", '"web/**"', '{"a":1}']) assert.deepEqual(parseTier2Globs(raw), [], String(raw));
+		assert.deepEqual(parseTier2Globs(JSON.stringify(["a".repeat(201), "b".repeat(200)])), ["b".repeat(200)]);
+		assert.equal(parseTier2Globs(JSON.stringify(Array.from({ length: 150 }, (_, i) => `g${i}/**`))).length, 100);
 	});
 	test("tier2Globs adds crew's globs to the map or to the defaults", () => {
 		const dir = mkdtempSync(join(tmpdir(), "gate-extra-"));
@@ -216,5 +218,17 @@ describe("expandBraces", () => {
 		assert.deepEqual(expandBraces("x{1..9}"), ["x*"]);
 		assert.deepEqual(expandBraces("{x}"), ["{x}"]);
 		assert.equal(expandBraces("{a,b}".repeat(10)), undefined);
+	});
+});
+
+describe("globToRegex: many ** cannot stall the gate", () => {
+	test("merged ** keeps the meaning and is fast", () => {
+		assert.ok(globToRegex("**/**/x").test("a/b/x"));
+		assert.ok(globToRegex("**/**/x").test("x"));
+		assert.ok(globToRegex("a/***/b").test("a/c/d/b"));
+		const start = Date.now();
+		assert.equal(globToRegex(`${"**/".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
+		assert.equal(globToRegex(`${"***".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
+		assert.ok(Date.now() - start < 200, `took ${Date.now() - start} ms`);
 	});
 });
