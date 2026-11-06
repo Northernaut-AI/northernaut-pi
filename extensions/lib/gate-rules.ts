@@ -713,6 +713,12 @@ const UNCHECKABLE_TILDE = /^~(?![/\\]|$)/;
 const CD_COMMANDS = new Set(["cd", "pushd", "popd", "chdir", "set-location", "push-location", "pop-location", "sl"]);
 /** Commands that run text the gate cannot follow as shell: the folder they leave the shell in is unknown. */
 const RUNS_SCRIPT = new Set(["eval", "source", "."]);
+/** Variables that change where `cd` goes or run code the command does not show (BASH_ENV/ENV at shell start, PROMPT_COMMAND). */
+const HIDDEN_CODE_VARS = /\b(CDPATH|BASH_ENV|ENV|PROMPT_COMMAND)\b/;
+/** Builtins that make later words run other code: aliases (with `shopt -s expand_aliases`), traps, builtins loaded from a file. */
+const HIDDEN_CODE_COMMANDS = new Set(["alias", "shopt", "trap", "enable"]);
+/** A loop or a function runs its `cd` any number of times, which a single pass cannot follow. */
+const REPEATS = /(^|[\s;&|(){}])(for|while|until|select|function)(?=\s|$)|[\w.:-]\s*\(\s*\)/;
 
 /** Where a `cd` segment's target is, or undefined when there is none (bash then goes to `~`). `--` ends the options. */
 function cdTarget(words: string[], ci: number): string | undefined {
@@ -730,6 +736,14 @@ function cdTarget(words: string[], ci: number): string | undefined {
  */
 export function crewStateInCommand(cwd: string, command: string, homes: string[], depth = 0): string | undefined {
 	const roots = crewRoots(homes);
+	const hiddenVar = HIDDEN_CODE_VARS.exec(command);
+	if (hiddenVar) return `${hiddenVar[0]} (changes where cd goes or runs hidden code, so it cannot be followed)`;
+	const segments = shellSegments(command);
+	const hidden = segments.find((w) => HIDDEN_CODE_COMMANDS.has(commandName(w[commandIndex(w)] ?? "")));
+	if (hidden) return `${hidden.join(" ")} (runs hidden code, so it cannot be followed)`;
+	if (REPEATS.test(command) && segments.some((w) => CD_COMMANDS.has(commandName(w[commandIndex(w)] ?? "")))) {
+		return `${command.slice(0, 120)} (a cd in a loop or a function cannot be followed)`;
+	}
 	for (const cmd of new Set([command, command.replace(/\\/g, "/")])) {
 		let dir = cwd;
 		const seen = new Set<string>();
@@ -764,6 +778,8 @@ export function crewStateInCommand(cwd: string, command: string, homes: string[]
 				if (name.startsWith("pop") || (name === "pushd" && to === undefined) || to === "-" || /^[+-]\d+$/.test(to ?? "") || /[$`*?[{]/.test(to ?? "") || UNCHECKABLE_TILDE.test(to ?? "")) {
 					return `${words.join(" ")} (cd target cannot be followed)`;
 				}
+				// With CDPATH set, `cd x` may go to <CDPATH entry>/x: only a target bash never looks up in CDPATH can be followed.
+				if (process.env.CDPATH && to !== undefined && !/^[./~]/.test(to) && !isAbsolute(to)) return `${words.join(" ")} (CDPATH is set, so the cd target cannot be followed)`;
 				dir = resolve(dir, piPath(to ?? "~"));
 			}
 		}

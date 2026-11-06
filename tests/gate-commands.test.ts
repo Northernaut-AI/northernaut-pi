@@ -275,7 +275,7 @@ describe("isOutbound (crew roles)", () => {
 });
 
 type Verdict = { block?: boolean; reason?: string } | undefined;
-const ENV_KEYS = ["CREW_ROLE", "CREW_HOME", "CREW_ALLOWED_COMMANDS", "CREW_GRANTED_COMMANDS", "CREW_TIER2_GLOBS", "HOME", "USERPROFILE"] as const;
+const ENV_KEYS = ["CREW_ROLE", "CREW_HOME", "CREW_ALLOWED_COMMANDS", "CREW_GRANTED_COMMANDS", "CREW_TIER2_GLOBS", "CDPATH", "HOME", "USERPROFILE"] as const;
 /** Runs the gate on `call` with `env` set (undefined = unset) and every other crew variable unset; restores the env afterwards. */
 async function gateIn(env: Partial<Record<(typeof ENV_KEYS)[number], string>>, call: unknown, context: unknown = ctx): Promise<Verdict> {
 	const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -508,6 +508,23 @@ describe("crew state: forms the shell expands (security review)", () => {
 			assert.doesNotMatch((await gateIn(env, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
 		}
 	});
+	for (const cmd of ["export CDPATH=..; cd crew-j1/..; cd worktrees/..; cat panel/token", "CDPATH=.. cd crew-j1/.. && CDPATH=.. cd worktrees/.. && cat panel/token", "declare -x CDPATH=..; cd x", "typeset CDPATH=..", "read CDPATH < f; cd x", "env CDPATH=.. bash -c 'cd x'"]) {
+		test(`N1 CDPATH is blocked: ${cmd}`, () => blocked(cmd));
+	}
+	test("N1 with CDPATH set in the environment, only ./, ../, / and ~ cd targets are followed", async () => {
+		const withCdpath = { ...env, CDPATH: ".." };
+		for (const cmd of ["cd crew-j1/.. && cat x", "cd src && cat a.ts", "pushd src"]) {
+			assert.match((await gateIn(withCdpath, bash(cmd), c))?.reason ?? "", /CDPATH is set/, cmd);
+		}
+		for (const cmd of ["cd ./src && cat a.ts", `cd ${wt} && ls`]) assert.doesNotMatch((await gateIn(withCdpath, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
+		assert.doesNotMatch((await gateIn(env, bash("cd src && cat a.ts"), c))?.reason ?? "", /crew's own state/);
+	});
+	for (const cmd of ["shopt -s expand_aliases\nalias up=cd\nup; cd .crew; cat panel/token", 'trap "cd;cd .crew" DEBUG; cat panel/token', "BASH_ENV=x.sh bash -c true", "PROMPT_COMMAND=cd bash -i", "export ENV=x.sh; sh -i", "enable -f ./x.so cd", "builtin alias up=cd", 'bash -c "alias x=cd"']) {
+		test(`N2 hidden code is blocked: ${JSON.stringify(cmd)}`, () => blocked(cmd));
+	}
+	for (const cmd of ["for i in 1 2; do cd ..; done; cat panel/token", "f() { cd ..; }; f; f; cat panel/token", "function f { cd ..; }; f; f; cat panel/token", "while true; do cd ..; break; done; cat panel/token"]) {
+		test(`a cd in a loop or a function blocks: ${cmd}`, () => blocked(cmd));
+	}
 	test("M1: a command over the size limit blocks; one just under it is checked", async () => {
 		const r = await gateIn(env, bash(`echo ${"a".repeat(MAX_CHECKED_COMMAND)}`), c);
 		assert.match(r?.reason ?? "", /crew's own state.*too large to check/);
