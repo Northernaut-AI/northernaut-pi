@@ -87,15 +87,11 @@ describe("Tier 2 paths", () => {
 		assert.match(isTier2Path(join(dir, "proj"), "../other/file.txt") ?? "", /outside/);
 	});
 
-	test("symlink/junction to a Tier 2 folder is caught", (t) => {
+	test("symlink/junction to a Tier 2 folder is caught", () => {
 		const proj = join(dir, "proj");
 		mkdirSync(join(proj, "src", "payments"), { recursive: true });
-		try {
-			symlinkSync(join(proj, "src", "payments"), join(proj, "src", "harmless"), "junction");
-		} catch {
-			t.skip("cannot create junctions here");
-			return;
-		}
+		// A junction needs no admin rights on Windows, and Node makes a plain symlink elsewhere: no skip.
+		symlinkSync(join(proj, "src", "payments"), join(proj, "src", "harmless"), "junction");
 		assert.ok(isTier2Path(proj, "src/harmless/charge.ts"));
 	});
 });

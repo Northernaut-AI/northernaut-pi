@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, describe, test } from "node:test";
+import { after, describe, test, type TestContext } from "node:test";
 import gate from "../extensions/permission-gate.ts";
 import { MAX_CHECKED_COMMAND, isOutbound, outsidePathsInCommand, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
@@ -11,6 +11,21 @@ writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "exte
 mkdirSync(join(proj, "extensions"));
 writeFileSync(join(proj, "extensions", "gate.ts"), "x");
 after(() => rmSync(proj, { recursive: true, force: true }));
+
+/** A folder link that needs no admin rights: a junction on Windows (Node ignores the type elsewhere). Made once. */
+const linkDir = (target: string, path: string) => existsSync(path) || symlinkSync(target, path, "junction");
+
+/** A file symlink. Windows without developer mode refuses it (EPERM): only then is the test skipped, never elsewhere. */
+function linkFileOrSkip(t: TestContext, target: string, path: string): boolean {
+	try {
+		symlinkSync(target, path, "file");
+		return true;
+	} catch (e) {
+		if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+		t.skip("Windows refuses file symlinks without admin rights or developer mode");
+		return false;
+	}
+}
 
 /** Loads the real gate with a fake Pi and returns its tool_call handler. */
 function handler() {
@@ -339,17 +354,14 @@ describe("crew state is all of the crew home but worktrees/ and trials/, resolve
 		await blocked(bash(`type ${home.replace(/\//g, "\\")}\\panel\\token`));
 		await blocked({ toolName: "read", input: { path: `${home.replace(/\//g, "\\")}\\lists\\l1.json` } });
 	});
-	test("a symlink inside the project that points into the crew home", async (t) => {
-		try {
-			symlinkSync(join(home, "panel"), join(wt, "src", "p"), "junction");
-			symlinkSync(join(home, "lists", "l1.json"), join(wt, "notes.json"));
-		} catch {
-			t.skip("cannot create links here");
-			return;
-		}
+	test("a folder link (junction on Windows) inside the project that points into the crew home", async () => {
+		linkDir(join(home, "panel"), join(wt, "src", "p"));
 		await blocked({ toolName: "read", input: { path: "src/p/token" } });
-		await blocked({ toolName: "write", input: { path: "notes.json", content: "{}" } });
 		await blocked(bash("cat src/p/token"));
+	});
+	test("a file symlink inside the project that points into the crew home", async (t) => {
+		if (!linkFileOrSkip(t, join(home, "lists", "l1.json"), join(wt, "notes.json"))) return;
+		await blocked({ toolName: "write", input: { path: "notes.json", content: "{}" } });
 	});
 	test("worktrees/ (this job's and another's) and trials/ stay usable", async () => {
 		await notState({ toolName: "read", input: { path: "src/a.ts" } });
@@ -484,7 +496,6 @@ describe("crew state: forms the shell expands (security review)", () => {
 		writeFileSync(join(h, "settings.json"), "{}");
 	}
 	const wt = join(fake, "ch", "worktrees", "crew-j1");
-	symlinkSync(join(fake, "ch", "panel"), join(wt, "src", "p"));
 	const c = { ...ctx, cwd: wt };
 	const env = { CREW_ROLE: "worker", CREW_HOME: join(fake, "ch"), HOME: fake, USERPROFILE: fake };
 	const blocked = async (cmd: string) => {
@@ -500,7 +511,7 @@ describe("crew state: forms the shell expands (security review)", () => {
 	for (const cmd of ["echo x; command cd ..; cat ../settings.json", "echo cd", "eval cd ..", "source ./x.sh", ". ./x.sh", "cd src* && cat x", "pushd && cat x", "pushd +1 && cat x", "x=1 time cd .. && cat ../panel/token"]) {
 		test(`C2 a cd, eval, source or . the gate cannot follow blocks: ${cmd}`, () => blocked(cmd));
 	}
-	for (const cmd of ["cat ~/.cre?/panel/token", "cat ~/.c*/settings.json", "cat ../../pa*/token", "cat ../../p?nel/token", "cat ../../[p]anel/token", "cat ../../{panel,x}/token", "cat ../../{a..z}*/token", "cat src/p*/token", "cat src/p/../settings.json", "ls ../../*", "cat ~/**/token", `cat ${base}/**/token`]) {
+	for (const cmd of ["cat ~/.cre?/panel/token", "cat ~/.c*/settings.json", "cat ../../pa*/token", "cat ../../p?nel/token", "cat ../../[p]anel/token", "cat ../../{panel,x}/token", "cat ../../{a..z}*/token", "ls ../../*", "cat ~/**/token", `cat ${base}/**/token`]) {
 		test(`globs, braces and .. after a symlink are expanded: ${cmd}`, () => blocked(cmd));
 	}
 	test("globs that read too many folders and names in one command block", async () => {
@@ -509,6 +520,11 @@ describe("crew state: forms the shell expands (security review)", () => {
 		const r = await gateIn(env, bash(`cat ${Array.from({ length: 100 }, (_, i) => `many/*x${i}`).join(" ")}`), c);
 		assert.match(r?.reason ?? "", /crew's own state.*too many paths/);
 		assert.doesNotMatch((await gateIn(env, bash("ls many/*"), c))?.reason ?? "", /crew's own state/);
+	});
+	test("a glob through a folder link, and .. after it, are followed (junction on Windows)", async () => {
+		linkDir(join(fake, "ch", "panel"), join(wt, "src", "p"));
+		await blocked("cat src/p*/token");
+		await blocked("cat src/p/../settings.json");
 	});
 	test("ordinary globs, braces and cd stay usable", async () => {
 		for (const cmd of ["ls src/*.ts", "cat src/{a,b}.ts", "cd src && ls", "git log --oneline", "grep -rn x src", "ls ../*", "{ cd src; } && cat a.ts", "if true; then cd src; fi"]) {
