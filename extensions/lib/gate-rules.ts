@@ -115,21 +115,59 @@ export const DEFAULT_TIER2 = [
  */
 const ALWAYS_TIER2 = ["risk-map.yml", ".pi/**", "**/product-pack.yml"];
 
-export function globToRegex(raw: string): RegExp {
-	// `***` is `**`, and `**/**` is `**`: each `**` is a `.*`, and many in a row backtrack for ever on a path that does not match.
-	const glob = raw.replace(/\*{3,}/g, "**").replace(/\*\*(\/\*\*)+/g, "**");
-	let re = "";
+/** A glob token: `**` any text, `*` any text but `/`, `?` one character but `/`, a `[...]` class, or one literal character. */
+type GlobToken = { any: true } | { star: true } | { one: true } | { cls: RegExp } | { ch: string };
+
+/**
+ * Matches a glob, case-insensitive, in time linear in glob x path: a set of positions moves along the path, so nothing
+ * backtracks and no glob can stall the gate. Tier 2 syntax: `**` (a `/` after it is part of it), `*`, `?`, and `[` as a
+ * literal. `classes`: `[...]` is a character class, as bash reads it.
+ */
+export function globMatcher(glob: string, classes = false): { test(path: string): boolean } {
+	const toks: GlobToken[] = [];
 	for (let i = 0; i < glob.length; i++) {
 		const c = glob[i];
+		const close = classes && c === "[" ? glob.indexOf("]", i + 2) : -1;
 		if (c === "*" && glob[i + 1] === "*") {
-			re += ".*";
-			i++;
+			toks.push({ any: true });
+			while (glob[i + 1] === "*") i++;
 			if (glob[i + 1] === "/") i++;
-		} else if (c === "*") re += "[^/]*";
-		else if (c === "?") re += "[^/]";
-		else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+		} else if (c === "*") toks.push({ star: true });
+		else if (c === "?") toks.push({ one: true });
+		else if (close > 0) {
+			toks.push({ cls: new RegExp(`[${glob.slice(i + 1, close).replace(/^[!^]/, "^").replace(/\\/g, "\\\\")}]`, "i") });
+			i = close;
+		} else toks.push({ ch: c.toLowerCase() });
 	}
-	return new RegExp(`^${re}$`, "i");
+	const n = toks.length;
+	// A position before `*` or `**` is also a position after it (either may match nothing).
+	const skipStars = (at: Uint8Array) => {
+		for (let i = 0; i < n; i++) if (at[i] && ("any" in toks[i] || "star" in toks[i])) at[i + 1] = 1;
+		return at;
+	};
+	return {
+		test(path: string): boolean {
+			let at = new Uint8Array(n + 1);
+			at[0] = 1;
+			skipStars(at);
+			for (const raw of path) {
+				const c = raw.toLowerCase();
+				const next = new Uint8Array(n + 1);
+				for (let i = 0; i < n; i++) {
+					if (!at[i]) continue;
+					const t = toks[i];
+					if ("any" in t) next[i] = 1;
+					else if ("star" in t) next[i] = c === "/" ? 0 : 1;
+					else if ("one" in t) next[i + 1] ||= c === "/" ? 0 : 1;
+					else if ("cls" in t) next[i + 1] ||= t.cls.test(raw) ? 1 : 0;
+					else if (t.ch === c) next[i + 1] = 1;
+				}
+				at = skipStars(next);
+				if (!at.includes(1)) return false;
+			}
+			return at[n] === 1;
+		},
+	};
 }
 
 /**
@@ -229,7 +267,7 @@ export function isTier2Path(cwd: string, raw: string, extraGlobs: string[] = [])
 
 /** isTier2Path with the map read and the globs compiled once, for checking many paths. */
 function tier2Matcher(cwd: string, extraGlobs: string[]): (raw: string) => string | undefined {
-	const globs = tier2Globs(cwd, extraGlobs).map(globToRegex);
+	const globs = tier2Globs(cwd, extraGlobs).map((g) => globMatcher(g));
 	return (raw) => {
 		for (const { rel, outside } of candidatePaths(cwd, raw)) {
 			if (outside) return `${rel} (outside the project)`;
@@ -302,7 +340,7 @@ export function outsidePathsInCommand(cwd: string, command: string): string[] {
 
 /**
  * The path-like words of a command (braces and globs expanded against `cwd`), each passed to `check`; what it returns,
- * deduplicated. `attached`: also the value of a short option written together with it (`-f/etc/x`).
+ * deduplicated. `attached`: also the value of a short option written together with it (`-f/x`).
  */
 function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false): string[] {
 	const words = shellWords(command).flatMap((w) => expandBraces(w) ?? [`${w} (brace expansion too large to check)`]);
@@ -587,21 +625,9 @@ const GLOB_CHARS = /[*?[]/;
 /** More matches than this for one glob segment, or one glob, and the gate does not try: it blocks. */
 const GLOB_LIMIT = 5000;
 
-/** One glob segment as bash matches a name (here also a leading dot). A `[[:class:]]` or many wildcards match anything. */
-function segmentRegex(seg: string): RegExp {
-	if (seg.includes("[:") || (seg.match(/[*?]/g)?.length ?? 0) > 16) return /^.*$/s;
-	let re = "";
-	for (let i = 0; i < seg.length; i++) {
-		const c = seg[i];
-		const close = c === "[" ? seg.indexOf("]", i + 2) : -1;
-		if (c === "*") re += seg[i - 1] === "*" ? "" : ".*";
-		else if (c === "?") re += ".";
-		else if (close > 0) {
-			re += `[${seg.slice(i + 1, close).replace(/^[!^]/, "^").replace(/\\/g, "\\\\")}]`;
-			i = close;
-		} else re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	}
-	return new RegExp(`^${re}$`, "is");
+/** One glob segment as bash matches a name (here also a leading dot). A `[[:class:]]` matches anything. */
+function segmentMatcher(seg: string): { test(name: string): boolean } {
+	return seg.includes("[:") ? { test: () => true } : globMatcher(seg, true);
 }
 
 /** Whether `child` is `parent` or inside it. */
@@ -621,7 +647,7 @@ function globTargets(dir: string, pattern: string, roots: string[]): string[] | 
 		else {
 			// With globstar `**` goes down any depth: a crew home below one of these folders could be reached.
 			if (seg.includes("**") && paths.some((p) => roots.some((r) => isUnder(r, p)))) return `${pattern} (** above the crew home cannot be checked)`;
-			const re = segmentRegex(seg);
+			const re = segmentMatcher(seg);
 			const next: string[] = [];
 			for (const p of paths) {
 				let names: string[];

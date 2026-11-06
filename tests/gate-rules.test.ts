@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, expandBraces, globToRegex, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -221,14 +221,30 @@ describe("expandBraces", () => {
 	});
 });
 
-describe("globToRegex: many ** cannot stall the gate", () => {
-	test("merged ** keeps the meaning and is fast", () => {
-		assert.ok(globToRegex("**/**/x").test("a/b/x"));
-		assert.ok(globToRegex("**/**/x").test("x"));
-		assert.ok(globToRegex("a/***/b").test("a/c/d/b"));
+describe("globMatcher: linear time, same meaning", () => {
+	test("Tier 2 glob meaning", () => {
+		const m = (g: string, p: string) => globMatcher(g).test(p);
+		assert.ok(m("src/*.ts", "src/a.ts") && !m("src/*.ts", "src/x/a.ts"));
+		assert.ok(m("a?c", "abc") && !m("a?c", "a/c"));
+		assert.ok(m("**/x", "a/b/x") && m("**/x", "x") && m("**/.env*", "a/.env.local"));
+		assert.ok(m("SRC/Payments/**", "src/payments/charge.ts"));
+		assert.ok(m("a[1].txt", "a[1].txt") && !m("a[1].txt", "a1.txt"));
+		assert.ok(globMatcher("a[!0-9]", true).test("ab") && !globMatcher("a[!0-9]", true).test("a1"));
+	});
+	test("M2: **a x10 + b runs under 50 ms", () => {
 		const start = Date.now();
-		assert.equal(globToRegex(`${"**/".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
-		assert.equal(globToRegex(`${"***".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
+		assert.equal(globMatcher(`${"**a".repeat(10)}b`).test("a".repeat(5000)), false);
+		assert.equal(globMatcher(`${"*a".repeat(30)}b`, true).test("a".repeat(255)), false);
+		assert.ok(Date.now() - start < 50, `took ${Date.now() - start} ms`);
+	});
+
+	test("merged ** keeps the meaning and is fast", () => {
+		assert.ok(globMatcher("**/**/x").test("a/b/x"));
+		assert.ok(globMatcher("**/**/x").test("x"));
+		assert.ok(globMatcher("a/***/b").test("a/c/d/b"));
+		const start = Date.now();
+		assert.equal(globMatcher(`${"**/".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
+		assert.equal(globMatcher(`${"***".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
 		assert.ok(Date.now() - start < 200, `took ${Date.now() - start} ms`);
 	});
 });
