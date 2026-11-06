@@ -539,7 +539,8 @@ describe("crew state: forms the shell expands (security review)", () => {
 		for (const cmd of ["cd crew-j1/.. && cat x", "cd src && cat a.ts", "pushd src"]) {
 			assert.match((await gateIn(withCdpath, bash(cmd), c))?.reason ?? "", /CDPATH is set/, cmd);
 		}
-		for (const cmd of ["cd ./src && cat a.ts", `cd ${wt} && ls`]) assert.doesNotMatch((await gateIn(withCdpath, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
+		// Forward slashes: bash removes unquoted backslashes (C:\\x is C:x). On Windows the gate reads C:/... as absolute.
+		for (const cmd of ["cd ./src && cat a.ts", `cd ${wt.replace(/\\/g, "/")} && ls`]) assert.doesNotMatch((await gateIn(withCdpath, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
 		assert.doesNotMatch((await gateIn(env, bash("cd src && cat a.ts"), c))?.reason ?? "", /crew's own state/);
 	});
 	for (const cmd of ["shopt -s expand_aliases\nalias up=cd\nup; cd .crew; cat panel/token", 'trap "cd;cd .crew" DEBUG; cat panel/token', "BASH_ENV=x.sh bash -c true", "PROMPT_COMMAND=cd bash -i", "bash --rcfile x.sh -i", "bash --init-file=x.sh -i", "export ENV=x.sh; sh -i", "enable -f ./x.so cd", "builtin alias up=cd", 'bash -c "alias x=cd"']) {
