@@ -805,7 +805,7 @@ function inputStrings(v: unknown, out: string[] = []): string[] {
 
 /**
  * A crew step's shell command longer than this is not checked word by word: it blocks. Measured at this size (Linux dev
- * container, whole gate): 0.16 to 0.39 s for the worst inputs found (distinct paths, `..` chains, globs, brace words, a quoted
+ * container, whole gate): 0.16 to 0.44 s over repeated runs for the worst inputs found (distinct paths, `..` chains, globs, brace words, a quoted
  * script, attached option values); 100 000 took up to 0.8 s.
  */
 export const MAX_CHECKED_COMMAND = 50_000;
