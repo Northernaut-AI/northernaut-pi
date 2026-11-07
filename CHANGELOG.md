@@ -22,6 +22,8 @@ All notable changes. Newest first. Versions follow SemVer.
 - Fixer and reviewer: a different model reviews "where one is available", since crew ADR 0019 allows the same model for worker and reviewer (#24).
 - `sandbox-bash` no longer passes `ctx` to `AgentTool.execute`, which takes 4 arguments in Pi 1.5; the gate reads `file_path` through an untyped view. No change in behaviour (#29).
 - README: the crew gate section is a table and lists, no longer one long paragraph; ADR 0003 is Accepted (#32).
+### Removed
+- Sphinx: `.sphinxconfig` and `.sphinxignore` are gone, as in crew (crew ADR 0007). Pushes use plain `git push`. The gate still blocks `git spush` for crew roles, since an alias left on a machine would push (#34).
 - `isTier2Path`, `tier2PathsInCommand` and `tier2Globs` take `{ add, exclude }` as well as an array of added globs; an array keeps its meaning.
 - `globMatcher` compiles with `tsc --strict` on TypeScript 5.7 and later (`skipStars` is generic). No change in behaviour.
 - Crew state is now all of the crew home (`CREW_HOME`, and `~/.crew`) except `worktrees/` and `trials/`, so also `lists/`, `git-pins/`, `push-urls.json`, `proposals.json` and job caps. Paths are resolved, not only matched as text: `../../panel/token` from a worktree, a symlink into the crew home, or `cd ../.. && cat panel/token` is blocked for every tool (ADR 0003).
