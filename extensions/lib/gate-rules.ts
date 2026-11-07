@@ -286,11 +286,6 @@ export class RealPaths {
 	}
 }
 
-/** Real target of a path: follows symlinks/junctions, also for a file that does not exist yet (deepest existing folder, then the rest). */
-export function realTarget(abs: string): string {
-	return new RealPaths().real(abs);
-}
-
 /**
  * The path Pi's edit/write tools really use. Mirrors Pi 1.4.0 and 1.5.0 `normalizePath` (dist/utils/paths.js, same in both) as
  * `resolveToCwd` calls it (normalizeUnicodeSpaces + stripAtPrefix, expandTilde default on), same order:
@@ -693,7 +688,7 @@ function stateTarget(dir: string, raw: string, roots: string[], fsr: RealPaths):
 	const p = piPath(raw);
 	const abs = resolve(dir, p);
 	const real = fsr.real(abs);
-	// Without a `..` the kernel's walk ends where realTarget does.
+	// Without a `..` the kernel's walk ends where real() does.
 	const walked = /(^|[\\/])\.\.([\\/]|$)/.test(p) ? physicalTarget(dir, p, fsr) : real;
 	for (const t of new Set([abs, real, walked])) if (roots.some((r) => inCrewState(t, r))) return t;
 	return undefined;

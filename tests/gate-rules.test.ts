@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -173,13 +173,14 @@ describe("crew state (pure parts)", () => {
 		assert.equal(touchesCrewState("C:\\\\srv\\\\ch\\\\settings.json", "C:\\srv\\ch"), true);
 		for (const t of ["cat /srv/ch/worktrees/crew-j1/a", "/srv/ch2/lists/x", "/srv/ch/trials/x"]) assert.equal(touchesCrewState(t, "/srv/ch"), false, t);
 	});
-	test("realTarget: a path that does not exist yet keeps its rest; a very long one is cheap", () => {
-		const dir = realTarget(mkdtempSync(join(tmpdir(), "gate-real-")));
+	test("RealPaths.real: a path that does not exist yet keeps its rest; a very long one is cheap", () => {
+		const rp = new RealPaths();
+		const dir = rp.real(mkdtempSync(join(tmpdir(), "gate-real-")));
 		try {
-			assert.equal(realTarget(join(dir, "a", "b.txt")), join(dir, "a", "b.txt"));
-			assert.equal(realTarget(join(dir, "zz")), join(dir, "zz"));
+			assert.equal(rp.real(join(dir, "a", "b.txt")), join(dir, "a", "b.txt"));
+			assert.equal(rp.real(join(dir, "zz")), join(dir, "zz"));
 			const long = join(dir, ...Array.from({ length: 20000 }, (_, i) => `s${i}`));
-			assert.equal(realTarget(long), long);
+			assert.equal(rp.real(long), long);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
