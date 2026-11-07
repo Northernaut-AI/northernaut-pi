@@ -3,9 +3,9 @@
  * without Pi. See tests/gate-rules.test.ts. Lives in lib/ so Pi does not load it as an extension.
  */
 
-import { existsSync, globSync, readFileSync, realpathSync } from "node:fs";
+import { type Dirent, existsSync, globSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DANGEROUS: RegExp[] = [
@@ -33,7 +33,14 @@ export const DANGEROUS: RegExp[] = [
 /** Any shell syntax that can chain, substitute, redirect or hide a second command. */
 const SHELL_SYNTAX = /[\r\n;&|<>`$(){}\\]/;
 /** Options that turn a read-only command into a writing or executing one. */
-const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-delete|-fprint|-fls|--ext-diff|--textconv|-c)(=|\s|$)/i;
+const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls|--ext-diff|--textconv|-c)(=|\s|$)/i;
+/** Long options that write or run a program. git takes any unambiguous start of one (`--ext` for `--ext-diff`), so a start counts. */
+const RUNS_PROGRAM = ["--output", "--ext-diff", "--textconv", "--exec", "--pre", "--pre-glob", "--hostname-bin"];
+const abbreviatesRunsProgram = (command: string) =>
+	command.split(/\s+/).some((w) => {
+		const name = w.split("=")[0].toLowerCase();
+		return name.length > 2 && name.startsWith("--") && RUNS_PROGRAM.some((o) => o.startsWith(name));
+	});
 const READ_ONLY =
 	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|view|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
 
@@ -48,7 +55,7 @@ const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|g
 
 export function isReadOnly(command: string): boolean {
 	if (SHELL_SYNTAX.test(command)) return false;
-	if (WRITING_OPTIONS.test(command)) return false;
+	if (WRITING_OPTIONS.test(command) || abbreviatesRunsProgram(command)) return false;
 	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/i.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
@@ -56,7 +63,8 @@ export function isReadOnly(command: string): boolean {
 
 /**
  * CI allowlist: crew sets CREW_ALLOWED_COMMANDS to a JSON array of the product's own commands
- * (product-pack.yml `commands.*`). Anything else (absent, bad JSON, a non-string item) = no allowlist.
+ * (product-pack.yml `commands.*`), and CREW_GRANTED_COMMANDS to the commands a person granted.
+ * Anything else (absent, bad JSON, a non-string item) = an empty list.
  */
 export function parseAllowedCommands(raw: string | undefined): string[] {
 	try {
@@ -107,26 +115,84 @@ export const DEFAULT_TIER2 = [
  */
 const ALWAYS_TIER2 = ["risk-map.yml", ".pi/**", "**/product-pack.yml"];
 
-export function globToRegex(glob: string): RegExp {
-	let re = "";
+/** A glob token: `**` any text, `*` any text but `/`, `?` one character but `/`, a `[...]` class, or one literal character. */
+type GlobToken = { any: true } | { star: true } | { one: true } | { cls: RegExp } | { ch: string };
+
+/**
+ * Matches a glob, case-insensitive, in time linear in glob x path: a set of positions moves along the path, so nothing
+ * backtracks and no glob can stall the gate. Tier 2 syntax: `**` (a `/` after it is part of it), `*`, `?`, and `[` as a
+ * literal. `classes`: `[...]` is a character class, as bash reads it.
+ */
+export function globMatcher(glob: string, classes = false): { test(path: string): boolean } {
+	const toks: GlobToken[] = [];
 	for (let i = 0; i < glob.length; i++) {
 		const c = glob[i];
+		const close = classes && c === "[" ? glob.indexOf("]", i + 2) : -1;
 		if (c === "*" && glob[i + 1] === "*") {
-			re += ".*";
-			i++;
+			toks.push({ any: true });
+			while (glob[i + 1] === "*") i++;
 			if (glob[i + 1] === "/") i++;
-		} else if (c === "*") re += "[^/]*";
-		else if (c === "?") re += "[^/]";
-		else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+		} else if (c === "*") toks.push({ star: true });
+		else if (c === "?") toks.push({ one: true });
+		else if (close > 0) {
+			toks.push({ cls: new RegExp(`[${glob.slice(i + 1, close).replace(/^[!^]/, "^").replace(/\\/g, "\\\\")}]`, "i") });
+			i = close;
+		} else toks.push({ ch: c.toLowerCase() });
 	}
-	return new RegExp(`^${re}$`, "i");
+	const n = toks.length;
+	// A position before `*` or `**` is also a position after it (either may match nothing).
+	const skipStars = (at: Uint8Array) => {
+		for (let i = 0; i < n; i++) if (at[i] && ("any" in toks[i] || "star" in toks[i])) at[i + 1] = 1;
+		return at;
+	};
+	return {
+		test(path: string): boolean {
+			let at = new Uint8Array(n + 1);
+			at[0] = 1;
+			skipStars(at);
+			for (const raw of path) {
+				const c = raw.toLowerCase();
+				const next = new Uint8Array(n + 1);
+				for (let i = 0; i < n; i++) {
+					if (!at[i]) continue;
+					const t = toks[i];
+					if ("any" in t) next[i] = 1;
+					else if ("star" in t) next[i] = c === "/" ? 0 : 1;
+					else if ("one" in t) next[i + 1] ||= c === "/" ? 0 : 1;
+					else if ("cls" in t) next[i + 1] ||= t.cls.test(raw) ? 1 : 0;
+					else if (t.ch === c) next[i + 1] = 1;
+				}
+				at = skipStars(next);
+				if (!at.includes(1)) return false;
+			}
+			return at[n] === 1;
+		},
+	};
 }
 
-/** Tier 2 globs from risk-map.yml (items under `tier2:`), or the defaults when there is no map. */
-export function tier2Globs(cwd: string): string[] {
+/**
+ * CREW_TIER2_GLOBS: crew's own Tier 2 globs (settings `tier2Paths`), a JSON array of strings. They only add to the list,
+ * so a bad entry (not a string, empty, over MAX_GLOB_LENGTH characters) is dropped and the rest still apply, up to
+ * MAX_TIER2_GLOBS (crew's own limits); bad JSON or not an array = none.
+ */
+export const MAX_GLOB_LENGTH = 200;
+export const MAX_TIER2_GLOBS = 100;
+export function parseTier2Globs(raw: string | undefined): string[] {
+	try {
+		const list: unknown = JSON.parse(raw ?? "");
+		if (!Array.isArray(list)) return [];
+		const globs = list.filter((g): g is string => typeof g === "string").map((g) => g.trim());
+		return globs.filter((g) => g && g.length <= MAX_GLOB_LENGTH).slice(0, MAX_TIER2_GLOBS);
+	} catch {
+		return [];
+	}
+}
+
+/** Tier 2 globs from risk-map.yml (items under `tier2:`), or the defaults when there is no map; `extra` (crew's) is added to either. */
+export function tier2Globs(cwd: string, extra: string[] = []): string[] {
 	const file = join(cwd, "risk-map.yml");
-	if (!existsSync(file)) return DEFAULT_TIER2;
-	const globs: string[] = [...ALWAYS_TIER2];
+	if (!existsSync(file)) return extra.length ? [...DEFAULT_TIER2, ...extra] : DEFAULT_TIER2;
+	const globs: string[] = [...ALWAYS_TIER2, ...extra];
 	let inTier2 = false;
 	for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
 		if (/^\S/.test(line)) inTier2 = /^tier2\s*:/.test(line);
@@ -136,14 +202,87 @@ export function tier2Globs(cwd: string): string[] {
 	return globs;
 }
 
-/** Real target of a path: follows symlinks/junctions, also for a file that does not exist yet. */
-export function realTarget(abs: string): string {
-	try {
-		return realpathSync.native(abs);
-	} catch {
-		const parent = dirname(abs);
-		if (parent === abs) return abs;
-		return join(realTarget(parent), abs.slice(parent.length + 1));
+/** More file-system calls than this for one crew tool call, and the gate stops and blocks: on Windows each costs 1-3 ms. */
+export const FS_BUDGET = 500;
+
+/**
+ * Real paths for one gate check. Each folder is listed once and each link resolved once, so a command with thousands of
+ * paths in a few folders costs a few calls, not a few per path. `budget`: the most file-system calls; one more throws
+ * ("too large to check"), and the caller blocks.
+ */
+export class RealPaths {
+	calls = 0;
+	private lists = new Map<string, { byName: Map<string, Dirent>; folded: Set<string> } | undefined>();
+	private steps = new Map<string, string | undefined>();
+	readonly budget: number;
+	/** The OS whose name rules apply (a test can ask for darwin or win32 rules on Linux). */
+	readonly platform: NodeJS.Platform;
+	constructor(budget = Infinity, platform: NodeJS.Platform = process.platform) {
+		this.budget = budget;
+		this.platform = platform;
+	}
+
+	/** Real target of absolute `abs`: follows symlinks/junctions, also for a path that does not exist yet (deepest existing folder, then the rest). */
+	real(abs: string): string {
+		const { root } = parse(abs);
+		const parts = abs.slice(root.length).split(sep).filter(Boolean);
+		let cur = root;
+		for (let i = 0; i < parts.length; i++) {
+			const key = join(cur, parts[i]);
+			if (!this.steps.has(key)) this.steps.set(key, this.step(cur, parts[i], key));
+			const next = this.steps.get(key);
+			if (next === undefined) return join(cur, ...parts.slice(i));
+			cur = next;
+		}
+		return cur;
+	}
+
+	/** The names in folder `dir`, or undefined when it cannot be listed (not a folder, gone, no permission). */
+	names(dir: string): string[] | undefined {
+		const list = this.list(dir);
+		return list && [...list.byName.keys()];
+	}
+
+	private count(): void {
+		if (++this.calls > this.budget) throw new Error(`too large to check: more than ${this.budget} file-system calls`);
+	}
+
+	private list(dir: string) {
+		if (!this.lists.has(dir)) {
+			this.count();
+			let entries: Dirent[] | undefined;
+			try {
+				entries = readdirSync(dir, { withFileTypes: true });
+			} catch {
+				entries = undefined; // cannot be listed: step() then asks realpath for each name instead
+			}
+			this.lists.set(dir, entries && { byName: new Map(entries.map((d) => [d.name, d])), folded: new Set(entries.map((d) => d.name.toLowerCase())) });
+		}
+		return this.lists.get(dir);
+	}
+
+	private realpath(p: string): string | undefined {
+		this.count();
+		try {
+			return realpathSync.native(p);
+		} catch {
+			return undefined; // does not exist, or a dangling link: the path ends here
+		}
+	}
+
+	/** Real path of `name` in real folder `dir` (`key` = both joined), or undefined when it does not exist. */
+	private step(dir: string, name: string, key: string): string | undefined {
+		const list = this.list(dir);
+		if (!list) return this.realpath(key);
+		const entry = list.byName.get(name);
+		// A link, a junction (listed as a link on Windows) or anything unusual: ask where it really points.
+		if (entry) return entry.isDirectory() || entry.isFile() ? key : this.realpath(key);
+		if (this.platform === "linux") return undefined;
+		// Elsewhere the OS may open a name the folder lists differently: another case, another Unicode normalization (APFS),
+		// another case folding (NTFS), or a Windows alias (8.3 `FURKAN~1`, trailing dots and spaces, `:streams`). Only for printable
+		// ASCII does toLowerCase fold exactly as NTFS and APFS do, so only then may an unlisted name count as not existing.
+		const plainAscii = /^[\x20-\x7e]*$/.test(name) && !/~|[. ]$|:/.test(name);
+		return plainAscii && !list.folded.has(name.toLowerCase()) ? undefined : this.realpath(key);
 	}
 }
 
@@ -173,11 +312,11 @@ function piPath(raw: string): string {
 }
 
 /** Paths to check for a tool's target: as given, and where it really points. Outside cwd counts as Tier 2. */
-export function candidatePaths(cwd: string, raw: string): { rel: string; outside: boolean }[] {
+export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths()): { rel: string; outside: boolean }[] {
 	const target = piPath(raw);
 	const abs = resolve(isAbsolute(target) ? target : join(cwd, target));
-	const root = realTarget(resolve(cwd));
-	return [abs, realTarget(abs)].map((p) => {
+	const root = fsr.real(resolve(cwd));
+	return [abs, fsr.real(abs)].map((p) => {
 		const base = p === abs ? resolve(cwd) : root;
 		const rel = relative(base, p).replace(/\\/g, "/");
 		return { rel, outside: rel.startsWith("../") || rel === ".." || isAbsolute(rel) };
@@ -192,13 +331,20 @@ export function candidatePaths(cwd: string, raw: string): { rel: string; outside
  */
 const GIT_DIR = /(^|\/)(\.git[. ]*|git~\d+)(\/|:|$)/i;
 
-export function isTier2Path(cwd: string, raw: string): string | undefined {
-	const globs = tier2Globs(cwd).map(globToRegex);
-	for (const { rel, outside } of candidatePaths(cwd, raw)) {
-		if (outside) return `${rel} (outside the project)`;
-		if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel))) return rel;
-	}
-	return undefined;
+export function isTier2Path(cwd: string, raw: string, extraGlobs: string[] = [], fsr = new RealPaths()): string | undefined {
+	return tier2Matcher(cwd, extraGlobs, fsr)(raw);
+}
+
+/** isTier2Path with the map read and the globs compiled once, for checking many paths. */
+function tier2Matcher(cwd: string, extraGlobs: string[], fsr: RealPaths): (raw: string) => string | undefined {
+	const globs = tier2Globs(cwd, extraGlobs).map((g) => globMatcher(g));
+	return (raw) => {
+		for (const { rel, outside } of candidatePaths(cwd, raw, fsr)) {
+			if (outside) return `${rel} (outside the project)`;
+			if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel))) return rel;
+		}
+		return undefined;
+	};
 }
 
 /** Splits a shell command into words, honouring quotes. Operators (; | & < > ( )) end a word. */
@@ -234,10 +380,46 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
  * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
- * so it is reported too: the gate asks rather than guesses.
+ * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 globs.
  */
-export function tier2PathsInCommand(cwd: string, command: string): string[] {
-	const words = shellWords(command);
+export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: string[] = [], crew = false, fsr = new RealPaths()): string[] {
+	return pathsInCommand(cwd, command, tier2Matcher(cwd, extraGlobs, fsr), false, crew, fsr);
+}
+
+/**
+ * Paths a command names outside the project (`..`, `/etc/x`, `~`, a symlink that points out, also as an attached option
+ * value: `-f/etc/x`), and what cannot be checked (`~user`, `~+`). A `cd` with no target goes to `~`. For crew roles even a
+ * read-only command that names one is not allowed outright: it asks.
+ */
+export function outsidePathsInCommand(cwd: string, command: string, fsr = new RealPaths()): string[] {
+	const outside = (p: string) => {
+		const out = candidatePaths(cwd, p, fsr).find((c) => c.outside);
+		return out && `${out.rel} (outside the project)`;
+	};
+	const hits: string[] = [];
+	for (const words of shellSegments(command)) {
+		const ci = commandIndex(words);
+		if (CD_COMMANDS.has(commandName(words[ci] ?? "")) && cdTarget(words, ci) === undefined) hits.push("~ (outside the project)");
+		for (const v of words.flatMap(wordValues)) {
+			if (UNCHECKABLE_TILDE.test(v)) hits.push(`${v} (a ~ form that cannot be checked)`);
+			else if (v === "~") hits.push(outside(v) ?? "");
+		}
+	}
+	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true, fsr)])];
+}
+
+/**
+ * The path-like words of a command (braces and globs expanded against `cwd`), each passed to `check`; what it returns,
+ * deduplicated. `attached`: also the value of a short option written together with it (`-f/x`). `crew`: a crew role, so a brace
+ * word with more than 64 expansions is reported instead of left as it is, and globs are matched through `fsr` (folders listed
+ * once, within its budget) as bash matches them; for a person they go to node's globSync, as before.
+ */
+function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths()): string[] {
+	// Over the brace limit a crew role is refused; a person's word stays as it is, as before brace expansion was added.
+	const words = shellWords(command).flatMap((w) => expandBraces(w) ?? [crew ? `${w} (brace expansion too large to check)` : w]);
+	// Each distinct path checked once: a long command often repeats them.
+	const seen = new Map<string, string | undefined>();
+	const check = (p: string) => (seen.has(p) ? seen.get(p) : seen.set(p, checkPath(p)).get(p));
 	const hits = new Set<string>();
 	for (let i = 0; i < words.length; i++) {
 		let w = words[i];
@@ -245,9 +427,15 @@ export function tier2PathsInCommand(cwd: string, command: string): string[] {
 			i++;
 			continue;
 		}
+		if (w.endsWith(" (brace expansion too large to check)")) {
+			hits.add(w);
+			continue;
+		}
 		const eq = w.match(/^(--?[\w-]+)=(.*)$/);
-		if (eq && TEXT_OPTIONS.has(eq[1])) continue;
+		const short = attached ? w.match(/^(-[A-Za-z])(.+)$/) : null;
+		if ((eq && TEXT_OPTIONS.has(eq[1])) || (short && TEXT_OPTIONS.has(short[1]))) continue;
 		if (eq) w = eq[2];
+		else if (short) w = short[2];
 		else if (w.startsWith("-")) continue;
 		if (!w || /^[a-z][\w+.-]*:\/\//i.test(w) || /^[\w.+-]+@[\w.-]+$/.test(w)) continue;
 		if (w.includes("$")) {
@@ -258,17 +446,19 @@ export function tier2PathsInCommand(cwd: string, command: string): string[] {
 		if (/[*?[]/.test(w)) {
 			let matches: string[] = [];
 			try {
-				matches = globSync(w, { cwd });
-			} catch {
+				matches = crew ? globPaths(cwd, w, fsr) : globSync(w, { cwd });
+			} catch (e) {
+				// A crew glob with too many matches, or over the budget, cannot be checked: the gate turns this into an ask.
+				if (crew) throw e;
 				matches = [];
 			}
 			for (const m of matches.length ? matches : [w.replace(/[*?]/g, "x")]) {
-				const hit = isTier2Path(cwd, m);
+				const hit = check(m);
 				if (hit) hits.add(hit);
 			}
 			continue;
 		}
-		const hit = isTier2Path(cwd, w);
+		const hit = check(w);
 		if (hit) hits.add(hit);
 	}
 	return [...hits];
@@ -333,6 +523,8 @@ const GH_WRITE_VERBS = new Set([
 	"cancel", "rerun", "enable", "disable", "ready", "revert", "update-branch",
 ]);
 const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice"]);
+/** Shell keywords and builtins that come before the real command word (`{ cd; }`, `if :; then cd; fi`, `builtin cd`). */
+const KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "case", "esac", "in", "builtin", "coproc", "time", "exec", "nohup", "env", "command", "function", "select", "[[", "]]"]);
 /** crew commands that act for a person (approve, merge, push, start or spend): a crew step must never run them. */
 const CREW_PERSON_ONLY = new Set(["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel"]);
 /** Programs that run the crew CLI as an argument: `node .../crew/src/cli.ts merge`, `npx crew merge`. */
@@ -344,10 +536,10 @@ function commandName(word: string): string {
 	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.exe$/i, "").toLowerCase();
 }
 
-/** Index of the real command word, skipping VAR=x assignments and wrappers like env/command. */
+/** Index of the real command word, skipping VAR=x assignments, wrappers like env/command and shell keywords. */
 function commandIndex(words: string[]): number {
 	let i = 0;
-	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || (i > 0 && words[i].startsWith("-")))) i++;
+	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")))) i++;
 	return i;
 }
 
@@ -434,15 +626,287 @@ export function isOutbound(command: string, depth = 0): boolean {
 }
 
 /**
- * crew's own state: the panel token, the settings that can skip approvals, the job files. A crew step that reads the token can
- * drive the panel (approve its own job, merge); one that writes the others can skip its own approvals. `crewHome`: CREW_HOME.
+ * crew's own state is all of its home folder (CREW_HOME, and ~/.crew) except these, where steps work: job worktrees, and
+ * `crew improve` trials (worktrees too, and the skill copies a trial reads). The rest holds the panel token, the settings that
+ * can skip approvals, job, list run and grant files, git pins, push URLs and proposals: a step that reads the token can drive
+ * the panel (approve its own job, merge); one that writes the rest can skip its own approvals.
  */
+const CREW_WORK_DIRS = ["worktrees", "trials"];
+const WORK_DIR = "(worktrees|trials)([^\\w.-]|$)";
+
+/** Text check (cheap, and it sees paths no resolver can: `$HOME/.crew/x`, a Windows path on Linux). `crewHome`: CREW_HOME. */
 export function touchesCrewState(text: string, crewHome?: string): boolean {
 	// JSON doubles each backslash, and a Windows path may use either separator.
 	const flat = text.replace(/[\\/]+/g, "/");
-	if (/(^|[^A-Za-z0-9_.-])\.crew\/(panel|settings\.json|jobs)(\b|\/|$)/.test(flat)) return true;
+	if (new RegExp(`(^|[^\\w.-])\\.crew/(?!${WORK_DIR})`, "i").test(flat)) return true;
 	if (!crewHome) return false;
 	const home = crewHome.replace(/[\\/]+/g, "/").replace(/\/$/, "");
-	// Not the whole folder: worktree jobs run inside <CREW_HOME>/worktrees.
-	return home.length > 1 && ["/panel", "/settings.json", "/jobs"].some((p) => flat.includes(home + p));
+	if (home.length <= 1) return false;
+	return new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!/${WORK_DIR})(?![\\w.-])`, "i").test(flat);
+}
+
+/** crew's home folders: CREW_HOME when set, and ~/.crew always. */
+export function crewHomes(crewHome?: string): string[] {
+	return [...new Set([crewHome, join(homedir(), ".crew")].filter((h): h is string => !!h))];
+}
+
+/** Whether absolute path `abs` lies in crew's state under `home`. `windows`: compare as Windows does (either separator, any case). */
+export function inCrewState(abs: string, home: string, windows = process.platform === "win32"): boolean {
+	const p = windows ? win32 : posix;
+	const rel = p.relative(home, abs).replace(/\\/g, "/");
+	if (rel === ".." || rel.startsWith("../") || p.isAbsolute(rel)) return false;
+	const first = rel.split("/")[0];
+	return !CREW_WORK_DIRS.includes(windows ? first.toLowerCase() : first);
+}
+
+/** The crew homes as given and where they really point. A relative CREW_HOME cannot be checked: it throws, and the caller blocks. */
+function crewRoots(homes: string[], fsr: RealPaths): string[] {
+	return [...new Set(homes.flatMap((h) => {
+		if (!isAbsolute(h)) throw new Error(`CREW_HOME ${h} is not an absolute path, so nothing can be checked`);
+		return [resolve(h), fsr.real(resolve(h))];
+	}))];
+}
+
+const SEP = sep === "\\" ? /[\\/]+/ : /\/+/;
+
+/** Where `raw` leads as the kernel walks it from `dir`: a `..` after a symlink goes to the parent of the link's target. */
+function physicalTarget(dir: string, raw: string, fsr: RealPaths): string {
+	const { root } = parse(raw);
+	let cur = root ? resolve(dir, root) : dir;
+	let pending: string[] = [];
+	for (const seg of raw.slice(root.length).split(SEP)) {
+		if (seg === "..") {
+			cur = dirname(fsr.real(join(cur, ...pending)));
+			pending = [];
+		} else if (seg && seg !== ".") pending.push(seg);
+	}
+	return fsr.real(join(cur, ...pending));
+}
+
+/** The crew-state path `raw` names from `dir`: as Pi resolves it, through symlinks/junctions, and as the kernel walks `..`. */
+function stateTarget(dir: string, raw: string, roots: string[], fsr: RealPaths): string | undefined {
+	const p = piPath(raw);
+	const abs = resolve(dir, p);
+	const real = fsr.real(abs);
+	// Without a `..` the kernel's walk ends where real() does.
+	const walked = /(^|[\\/])\.\.([\\/]|$)/.test(p) ? physicalTarget(dir, p, fsr) : real;
+	for (const t of new Set([abs, real, walked])) if (roots.some((r) => inCrewState(t, r))) return t;
+	return undefined;
+}
+
+/** The crew-state path `raw` names, resolved against `cwd`, or undefined. Throws for a relative CREW_HOME. */
+export function crewStatePath(cwd: string, raw: string, homes: string[], fsr = new RealPaths()): string | undefined {
+	return stateTarget(cwd, raw, crewRoots(homes, fsr), fsr);
+}
+
+const GLOB_CHARS = /[*?[]/;
+/** More matches than this for one glob segment, or one glob, and the gate does not try: it blocks. */
+const GLOB_LIMIT = 5000;
+/** Folders read plus names compared, for all globs of one command together: over it the gate stops and blocks. */
+const GLOB_BUDGET = 50_000;
+
+/** One glob segment as bash matches a name (here also a leading dot). A `[[:class:]]` matches anything. */
+function segmentMatcher(seg: string): { test(name: string): boolean } {
+	return seg.includes("[:") ? { test: () => true } : globMatcher(seg, true);
+}
+
+/** Whether `child` is `parent` or inside it. */
+function isUnder(child: string, parent: string): boolean {
+	const rel = relative(parent, child);
+	return rel === "" || !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
+
+/** The paths a glob matches from `dir`, walked as the kernel does; a string when it cannot be checked. */
+function globTargets(dir: string, pattern: string, roots: string[], budget: { left: number }, fsr: RealPaths): string[] | string {
+	const { root } = parse(pattern);
+	let paths = [root ? resolve(dir, root) : dir];
+	for (const seg of pattern.slice(root.length).split(SEP)) {
+		if (!seg || seg === ".") continue;
+		if (seg === "..") paths = paths.map((p) => dirname(fsr.real(p)));
+		else if (!GLOB_CHARS.test(seg)) paths = paths.map((p) => join(p, seg));
+		else {
+			// With globstar `**` goes down any depth: a crew home below one of these folders could be reached.
+			if (seg.includes("**") && paths.some((p) => roots.some((r) => isUnder(r, p)))) return `${pattern} (** above the crew home cannot be checked)`;
+			const re = segmentMatcher(seg);
+			const next: string[] = [];
+			for (const p of paths) {
+				const names = fsr.names(p) ?? []; // not a folder, or gone: bash matches nothing there either
+				budget.left -= names.length + 1;
+				for (const n of names) if (re.test(n)) next.push(join(p, n));
+			}
+			if (next.length > GLOB_LIMIT || budget.left < 0) return `${pattern} (matches too many paths to check)`;
+			paths = next;
+		}
+	}
+	return paths;
+}
+
+/** A crew command's glob word as bash expands it (paths through `fsr`); too many matches cannot be checked: it throws. */
+function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
+	const found = globTargets(cwd, piPath(word), [], { left: GLOB_BUDGET }, fsr);
+	if (typeof found === "string") throw new Error(found);
+	return found;
+}
+
+/**
+ * Bash brace expansion of a word: `{a,b}` gives both, `{1..9}` becomes the wildcard `*`. Undefined when it gives more than
+ * `limit` words. Braces bash would leave alone (`{x}`) stay.
+ */
+export function expandBraces(word: string, limit = 64): string[] | undefined {
+	const out: string[] = [];
+	const todo = [word];
+	while (todo.length) {
+		const w = todo.pop()!;
+		const b = firstBrace(w);
+		if (!b) out.push(w);
+		else for (const alt of b.alts) todo.push(w.slice(0, b.start) + alt + w.slice(b.end + 1));
+		if (out.length + todo.length > limit) return undefined;
+	}
+	return out;
+}
+
+function firstBrace(w: string): { start: number; end: number; alts: string[] } | undefined {
+	for (let i = w.indexOf("{"); i >= 0; i = w.indexOf("{", i + 1)) {
+		const cuts: number[] = [];
+		for (let j = i, depth = 0; j < w.length; j++) {
+			if (w[j] === "{") depth++;
+			else if (w[j] === "," && depth === 1) cuts.push(j);
+			else if (w[j] === "}" && --depth === 0) {
+				const bounds = [i, ...cuts, j];
+				if (cuts.length) return { start: i, end: j, alts: bounds.slice(1).map((c, k) => w.slice(bounds[k] + 1, c)) };
+				if (/^[^{}]*\.\.[^{}]*$/.test(w.slice(i + 1, j))) return { start: i, end: j, alts: ["*"] };
+				break;
+			}
+		}
+	}
+	return undefined;
+}
+
+/** What a shell word can carry as a path: itself, an `x=` value (and its `:` parts, as in PATH=a:b), a `-x` attached value. */
+function wordValues(w: string): string[] {
+	const eq = w.includes("=") ? w.slice(w.indexOf("=") + 1) : undefined;
+	const attached = /^-[A-Za-z]./.test(w) ? w.slice(2) : undefined;
+	return [...new Set([w, ...(eq === undefined ? [] : [eq, ...eq.split(":")]), ...(attached === undefined ? [] : [attached])])].filter(Boolean);
+}
+
+/** `~user`, `~+`, `~-`, `~N`: bash expands them to folders the gate cannot know. Only `~` and `~/...` can be checked. */
+const UNCHECKABLE_TILDE = /^~(?![/\\]|$)/;
+
+/** Commands that change the shell's folder for the rest of the line (bash and PowerShell names). */
+const CD_COMMANDS = new Set(["cd", "pushd", "popd", "chdir", "set-location", "push-location", "pop-location", "sl"]);
+/** Commands that run text the gate cannot follow as shell: the folder they leave the shell in is unknown. */
+const RUNS_SCRIPT = new Set(["eval", "source", "."]);
+/**
+ * Variables and shell options that change where `cd` goes or run code the command does not show: BASH_ENV/ENV and
+ * `--rcfile`/`--init-file` run a file at shell start, PROMPT_COMMAND runs before each prompt.
+ */
+const HIDDEN_CODE_VARS = /\b(CDPATH|BASH_ENV|ENV|PROMPT_COMMAND)\b|--(rcfile|init-file)\b/;
+/** Builtins that make later words run other code: aliases (with `shopt -s expand_aliases`), traps, builtins loaded from a file. */
+const HIDDEN_CODE_COMMANDS = new Set(["alias", "shopt", "trap", "enable"]);
+/** A loop or a function runs its `cd` any number of times, which a single pass cannot follow. */
+const REPEATS = /(^|[\s;&|(){}])(for|while|until|select|function)(?=\s|$)|[\w.:-]\s*\(\s*\)/;
+
+/** Where a `cd` segment's target is, or undefined when there is none (bash then goes to `~`). `--` ends the options. */
+function cdTarget(words: string[], ci: number): string | undefined {
+	const args = words.slice(ci + 1);
+	const end = args.indexOf("--");
+	return end >= 0 ? args[end + 1] : args.find((w) => w === "-" || !w.startsWith("-"));
+}
+
+/**
+ * The crew-state path a shell command names: every word and value (`x=`, `-x`), after brace and glob expansion, resolved
+ * against the folder the command is in by then, following `cd`. What cannot be followed blocks: a `cd` that is not the
+ * segment's command or has a target the gate cannot know (`cd -`, `popd`, a variable, a glob, `~user`), `eval`, `source`,
+ * `.`, a tilde form other than `~` and `~/`, or a glob or brace word with too many matches. A quoted script
+ * (`bash -c "..."`, `node -e "..."`) is checked the same way. Also run with `\` as `/`, for Windows paths.
+ */
+export function crewStateInCommand(cwd: string, command: string, homes: string[], depth = 0, budget = { left: GLOB_BUDGET }, fsr = new RealPaths(FS_BUDGET)): string | undefined {
+	const roots = crewRoots(homes, fsr);
+	const hiddenVar = HIDDEN_CODE_VARS.exec(command);
+	if (hiddenVar) return `${hiddenVar[0]} (changes where cd goes or runs hidden code, so it cannot be followed)`;
+	const segments = shellSegments(command);
+	const hidden = segments.find((w) => HIDDEN_CODE_COMMANDS.has(commandName(w[commandIndex(w)] ?? "")));
+	if (hidden) return `${hidden.join(" ")} (runs hidden code, so it cannot be followed)`;
+	if (REPEATS.test(command) && segments.some((w) => CD_COMMANDS.has(commandName(w[commandIndex(w)] ?? "")))) {
+		return `${command.slice(0, 120)} (a cd in a loop or a function cannot be followed)`;
+	}
+	for (const cmd of new Set([command, command.replace(/\\/g, "/")])) {
+		let dir = cwd;
+		const seen = new Set<string>();
+		for (const words of shellSegments(cmd)) {
+			const ci = commandIndex(words);
+			const name = commandName(words[ci] ?? "");
+			if (RUNS_SCRIPT.has(name)) return `${words.join(" ")} (${name} cannot be followed)`;
+			const strayCd = words.find((w, k) => k !== ci && CD_COMMANDS.has(w.toLowerCase()));
+			if (strayCd) return `${words.join(" ")} (${strayCd} cannot be placed and followed)`;
+			for (const w of words) {
+				// A word already found clean from this folder stays clean.
+				if (seen.has(`${dir}\0${w}`)) continue;
+				seen.add(`${dir}\0${w}`);
+				for (const v of wordValues(w)) {
+					const pieces = expandBraces(v);
+					if (!pieces) return `${v} (brace expansion too large to check)`;
+					for (const piece of pieces) {
+						if (UNCHECKABLE_TILDE.test(piece)) return `${piece} (a ~ form that cannot be checked)`;
+						const found = GLOB_CHARS.test(piece) ? globTargets(dir, piPath(piece), roots, budget, fsr) : [piece];
+						if (typeof found === "string") return found;
+						for (const f of found) {
+							const hit = stateTarget(dir, f, roots, fsr);
+							if (hit) return hit;
+						}
+					}
+				}
+				const inner = depth < 2 && /[\s;|&()<>'"`]/.test(w) ? crewStateInCommand(dir, w, homes, depth + 1, budget, fsr) : undefined;
+				if (inner) return inner;
+			}
+			if (CD_COMMANDS.has(name)) {
+				const to = cdTarget(words, ci);
+				if (name.startsWith("pop") || (name === "pushd" && to === undefined) || to === "-" || /^[+-]\d+$/.test(to ?? "") || /[$`*?[{]/.test(to ?? "") || UNCHECKABLE_TILDE.test(to ?? "")) {
+					return `${words.join(" ")} (cd target cannot be followed)`;
+				}
+				// With CDPATH set, `cd x` may go to <CDPATH entry>/x: only a target bash never looks up in CDPATH can be followed.
+				if (process.env.CDPATH && to !== undefined && !/^[./~]/.test(to) && !isAbsolute(to)) return `${words.join(" ")} (CDPATH is set, so the cd target cannot be followed)`;
+				dir = resolve(dir, piPath(to ?? "~"));
+			}
+		}
+	}
+	return undefined;
+}
+
+/** Every string in a tool call's input, at any depth. */
+function inputStrings(v: unknown, out: string[] = []): string[] {
+	if (typeof v === "string") out.push(v);
+	else if (Array.isArray(v)) for (const x of v) inputStrings(x, out);
+	else if (v && typeof v === "object") for (const x of Object.values(v)) inputStrings(x, out);
+	return out;
+}
+
+/**
+ * A crew step's shell command longer than this is not checked word by word: it blocks. The target is about half a second for
+ * the whole gate, not a hard limit. Measured near this size: 0.16 to 0.44 s over repeated runs on a Linux dev container (distinct
+ * paths, `..` chains, globs, brace words, a quoted script, attached option values), and 0.13 to 0.65 s on the reviewer's machine
+ * (a 49.5 KB heredoc of distinct paths); 100 000 took up to 0.8 s.
+ */
+export const MAX_CHECKED_COMMAND = 50_000;
+
+/**
+ * Why a crew step's tool call touches crew's state, or undefined. For any tool: the text check, then every string in the input
+ * resolved as a path against `cwd`; for bash and powershell also each word of the command. An error while checking is a hit.
+ */
+export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome?: string, fsr = new RealPaths(FS_BUDGET)): string | undefined {
+	try {
+		if (touchesCrewState(JSON.stringify(input ?? {}), crewHome)) return "named in the input";
+		const homes = crewHomes(crewHome);
+		const roots = crewRoots(homes, fsr);
+		for (const s of inputStrings(input)) {
+			const hit = stateTarget(cwd, s, roots, fsr);
+			if (hit) return hit;
+		}
+		const command = (input as { command?: unknown } | undefined)?.command;
+		if ((tool !== "bash" && tool !== "powershell") || typeof command !== "string") return undefined;
+		if (command.length > MAX_CHECKED_COMMAND) return `command too large to check (${command.length} characters, at most ${MAX_CHECKED_COMMAND})`;
+		return crewStateInCommand(cwd, command, homes, 0, { left: GLOB_BUDGET }, fsr);
+	} catch (e) {
+		return `could not be checked (${e instanceof Error ? e.message : String(e)})`;
+	}
 }

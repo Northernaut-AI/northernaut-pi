@@ -12,11 +12,19 @@ after(() => rmSync(tmp, { recursive: true, force: true }));
 
 type End = { type: string; toolName?: string; isError?: boolean; durationMs?: number; result?: unknown };
 
-/** Runs real Pi with the gate loaded and one scripted tool call; returns that tool_execution_end event, the project dir and the result text. */
-function runTool(tool: string, args: Record<string, unknown>, env: Record<string, string> = {}) {
+/**
+ * Runs real Pi with the gate loaded and one scripted tool call; returns that tool_execution_end event, the project dir and the result text.
+ * `crewHome`: the run folder is CREW_HOME (with a panel token), and the project is a job worktree in it.
+ */
+function runTool(tool: string, args: Record<string, unknown>, env: Record<string, string> = {}, crewHome = false) {
 	const dir = mkdtempSync(join(tmp, "run-"));
 	const agentDir = join(dir, "agent");
-	const proj = join(dir, "proj");
+	const proj = crewHome ? join(dir, "worktrees", "crew-j1") : join(dir, "proj");
+	if (crewHome) {
+		mkdirSync(join(dir, "panel"));
+		writeFileSync(join(dir, "panel", "token"), "TOKEN-SECRET");
+		env = { CREW_HOME: dir, ...env };
+	}
 	mkdirSync(join(agentDir, "extensions"), { recursive: true });
 	mkdirSync(join(proj, "build"), { recursive: true });
 	writeFileSync(join(proj, "build", "keep.txt"), "x");
@@ -38,8 +46,8 @@ function runTool(tool: string, args: Record<string, unknown>, env: Record<string
 	return { end, proj, text: JSON.stringify(end.result) };
 }
 
-function runBash(command: string, env: Record<string, string> = {}) {
-	return runTool("bash", { command }, env);
+function runBash(command: string, env: Record<string, string> = {}, crewHome = false) {
+	return runTool("bash", { command }, env, crewHome);
 }
 
 describe("permission gate inside real Pi 1.5.0", () => {
@@ -71,6 +79,24 @@ describe("permission gate inside real Pi 1.5.0", () => {
 		if (!needPi(t)) return;
 		const { end } = runBash("node --version", { CREW_ALLOWED_COMMANDS: '["node --version"]' });
 		assert.equal(end.isError, false);
+	});
+
+	test("crew role may not read the panel token by a relative path, with the read tool or bash", (t) => {
+		if (!needPi(t)) return;
+		for (const { end, text } of [runTool("read", { path: "../../panel/token" }, {}, true), runBash("cd ../.. && cat panel/token", {}, true), runBash("cat ../../{panel,x}/token", {}, true), runBash("cat ../../pa?el/token", {}, true), runBash("cat ~+/../../panel/token", {}, true)]) {
+			assert.equal(end.isError, true);
+			assert.match(text, GATE_BLOCK);
+			assert.doesNotMatch(text, /TOKEN-SECRET/);
+		}
+	});
+
+	test("a granted command runs exactly, not with more words", (t) => {
+		if (!needPi(t)) return;
+		const env = { CREW_GRANTED_COMMANDS: '["node -p 1"]' };
+		assert.equal(runBash("node -p 1", env).end.isError, false);
+		const { end, text } = runBash("node -p 1 2", env);
+		assert.equal(end.isError, true);
+		assert.match(text, GATE_BLOCK);
 	});
 
 	test("headless gate blocks a write into .git/hooks", (t) => {

@@ -1,16 +1,56 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, describe, test } from "node:test";
+import { after, describe, test, type TestContext } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { isOutbound, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_CHECKED_COMMAND, isOutbound, outsidePathsInCommand, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "gate-cmd2-"));
 writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "extensions/**"\n  - "src/payments/**"\n');
 mkdirSync(join(proj, "extensions"));
 writeFileSync(join(proj, "extensions", "gate.ts"), "x");
 after(() => rmSync(proj, { recursive: true, force: true }));
+
+/** A folder link that needs no admin rights: a junction on Windows (Node ignores the type elsewhere). Made once. */
+const linkDir = (target: string, path: string) => existsSync(path) || symlinkSync(target, path, "junction");
+
+/** A file symlink. Windows without developer mode refuses it (EPERM): only then is the test skipped, never elsewhere. */
+function linkFileOrSkip(t: TestContext, target: string, path: string): boolean {
+	try {
+		symlinkSync(target, path, "file");
+		return true;
+	} catch (e) {
+		if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") throw e;
+		t.skip("Windows refuses file symlinks without admin rights or developer mode");
+		return false;
+	}
+}
+
+/**
+ * Counts every node:fs call the gate makes while `fn` runs (the ESM bindings are swapped through syncBuiltinESMExports),
+ * so a test can bound the file-system work without depending on the machine's speed.
+ */
+async function countFsCalls<T>(fn: () => Promise<T>): Promise<{ result: T; calls: number }> {
+	// The fs module object is patched by name; its functions have many overloads, so they are typed loosely here only.
+	const mod = fs as unknown as Record<string, ((...a: unknown[]) => unknown) & { native?: (...a: unknown[]) => unknown }>;
+	const names = ["existsSync", "readdirSync", "readFileSync", "globSync", "lstatSync", "statSync", "realpathSync", "opendirSync"];
+	const saved = new Map(names.map((n) => [n, mod[n]]));
+	let calls = 0;
+	for (const n of names) {
+		const orig = saved.get(n)!;
+		const wrapped = Object.assign((...a: unknown[]) => (calls++, orig(...a)), orig.native ? { native: (...a: unknown[]) => (calls++, orig.native!(...a)) } : {});
+		mod[n] = wrapped;
+	}
+	syncBuiltinESMExports();
+	try {
+		return { result: await fn(), calls };
+	} finally {
+		for (const n of names) mod[n] = saved.get(n)!;
+		syncBuiltinESMExports();
+	}
+}
 
 /** Loads the real gate with a fake Pi and returns its tool_call handler. */
 function handler() {
@@ -272,4 +312,313 @@ describe("isOutbound (crew roles)", () => {
 	for (const cmd of ["git commit -m x", "git fetch origin", "git -C . status", 'git -C "dir with spaces" log', "gh pr view 3", "gh pr list", "gh issue list", "gh --repo o/r issue list", "gh api repos/x/y", "curl https://example.com", "npm test"]) {
 		test(`local: ${cmd}`, () => assert.equal(isOutbound(cmd), false));
 	}
+});
+
+type Verdict = { block?: boolean; reason?: string } | undefined;
+const ENV_KEYS = ["CREW_ROLE", "CREW_HOME", "CREW_ALLOWED_COMMANDS", "CREW_GRANTED_COMMANDS", "CREW_TIER2_GLOBS", "CDPATH", "HOME", "USERPROFILE"] as const;
+/** Runs the gate on `call` with `env` set (undefined = unset) and every other crew variable unset; restores the env afterwards. */
+async function gateIn(env: Partial<Record<(typeof ENV_KEYS)[number], string>>, call: unknown, context: unknown = ctx): Promise<Verdict> {
+	const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+	const set = (k: string, v: string | undefined) => (v === undefined ? delete process.env[k] : (process.env[k] = v));
+	// HOME/USERPROFILE (where os.homedir() looks) only when the test sets them.
+	for (const k of ENV_KEYS) if ((k !== "HOME" && k !== "USERPROFILE") || k in env) set(k, env[k]);
+	try {
+		return (await handler()(call, context)) as Verdict;
+	} finally {
+		for (const k of ENV_KEYS) set(k, saved[k]);
+	}
+}
+
+describe("crew state is all of the crew home but worktrees/ and trials/, resolved (not just named)", () => {
+	const home = mkdtempSync(join(tmpdir(), "gate-crewhome-"));
+	after(() => rmSync(home, { recursive: true, force: true }));
+	const wt = join(home, "worktrees", "crew-j1");
+	mkdirSync(join(wt, "src"), { recursive: true });
+	writeFileSync(join(wt, "src", "a.ts"), "x");
+	mkdirSync(join(home, "worktrees", "crew-j2"), { recursive: true });
+	mkdirSync(join(home, "trials", "t1-pi", "skills"), { recursive: true });
+	for (const d of ["panel", "jobs", "lists", "git-pins"]) mkdirSync(join(home, d));
+	const entries = ["panel/token", "settings.json", "jobs/j1.json", "jobs/j1.cap", "lists/l1.json", "lists/l1.lock", "git-pins/p1", "push-urls.json", "proposals.json"];
+	for (const e of entries) writeFileSync(join(home, e), "secret");
+	const inWt = { ...ctx, cwd: wt };
+	const crew = { CREW_ROLE: "worker", CREW_HOME: home };
+	const blocked = async (call: unknown, env: Record<string, string> = crew, context: unknown = inWt) => {
+		const r = await gateIn(env, call, context);
+		assert.equal(r?.block, true, JSON.stringify(call));
+		assert.match(r?.reason ?? "", /may not read or change crew's own state/, JSON.stringify(call));
+	};
+	const notState = async (call: unknown, env: Record<string, string> = crew, context: unknown = inWt) =>
+		assert.doesNotMatch((await gateIn(env, call, context))?.reason ?? "", /crew's own state/, JSON.stringify(call));
+
+	for (const e of entries) {
+		const rel = `../../${e}`;
+		const abs = join(home, e);
+		test(`${e}: read, write, edit, grep, find, ls and bash, relative and absolute`, async () => {
+			for (const path of [rel, abs, `src/../${rel}`, `@${rel}`]) {
+				await blocked({ toolName: "read", input: { path } });
+				await blocked({ toolName: "write", input: { path, content: "{}" } });
+				await blocked({ toolName: "edit", input: { path, edits: [{ oldText: "a", newText: "b" }] } });
+				await blocked({ toolName: "grep", input: { pattern: "x", path } });
+				await blocked({ toolName: "find", input: { pattern: "*", path } });
+				await blocked({ toolName: "ls", input: { path } });
+				await blocked({ toolName: "some_tool", input: { options: { files: [path] } } });
+			}
+			for (const cmd of [`cat ${rel}`, `cat ${abs}`, `head -n 1 "${rel}"`, `grep -r x ${rel}`, `cat < ${rel}`, `cp ${rel} out.txt`, `node -e "require('fs').readFileSync('${rel}')"`, `bash -c "cat ${rel}"`, `git --git-dir=${rel} log`, `git -C ../.. status`]) {
+				await blocked(bash(cmd));
+			}
+		});
+	}
+	test("cd into crew state, then a relative path (cd ../.. && cat panel/token)", async () => {
+		for (const cmd of ["cd ../.. && cat panel/token", "cd ../..; cat settings.json", "cd .. && cd .. && cat lists/l1.json", "cd ../../panel && cat token", "pushd ../.. && cat panel/token", "cd ~/.crew && cat x", "cd && cat .crew/lists/l1.json", "cd - && cat panel/token", "cd $CREW_HOME && cat panel/token", "popd && cat panel/token", "cd .. && cat ../lists/l1.json", "cd src && cat ../../../panel/token", "cd src; cd ..; cd ..; cat ../settings.json"]) {
+			await blocked(bash(cmd));
+		}
+	});
+	test("the home folder itself and Windows separators", async () => {
+		await blocked(bash("ls ../.."));
+		await blocked({ toolName: "ls", input: { path: ".." + "/.." } });
+		await blocked(bash(`type ${home.replace(/\//g, "\\")}\\panel\\token`));
+		await blocked({ toolName: "read", input: { path: `${home.replace(/\//g, "\\")}\\lists\\l1.json` } });
+	});
+	test("a folder link (junction on Windows) inside the project that points into the crew home", async () => {
+		linkDir(join(home, "panel"), join(wt, "src", "p"));
+		await blocked({ toolName: "read", input: { path: "src/p/token" } });
+		await blocked(bash("cat src/p/token"));
+	});
+	test("a file symlink inside the project that points into the crew home", async (t) => {
+		if (!linkFileOrSkip(t, join(home, "lists", "l1.json"), join(wt, "notes.json"))) return;
+		await blocked({ toolName: "write", input: { path: "notes.json", content: "{}" } });
+	});
+	test("worktrees/ (this job's and another's) and trials/ stay usable", async () => {
+		await notState({ toolName: "read", input: { path: "src/a.ts" } });
+		await notState({ toolName: "read", input: { path: join(wt, "src", "a.ts") } });
+		await notState({ toolName: "write", input: { path: "src/b.ts", content: "import x from '../../lib/a';\n" } });
+		await notState({ toolName: "read", input: { path: "../crew-j2/x" } });
+		await notState({ toolName: "read", input: { path: join(home, "trials", "t1-pi", "skills", "SKILL.md") } });
+		assert.equal(await gateIn(crew, bash("cat src/a.ts"), inWt), undefined);
+		assert.equal(await gateIn(crew, bash("git status"), inWt), undefined);
+		await notState(bash("cd .. && ls"));
+		await notState(bash("cd src && cat a.ts"));
+	});
+	test("without CREW_HOME, ~/.crew is the crew home", async () => {
+		const fakeHome = mkdtempSync(join(tmpdir(), "gate-home-"));
+		try {
+			const wt2 = join(fakeHome, ".crew", "worktrees", "crew-j1");
+			mkdirSync(wt2, { recursive: true });
+			const env = { CREW_ROLE: "worker", HOME: fakeHome, USERPROFILE: fakeHome };
+			const c = { ...ctx, cwd: wt2 };
+			await blocked({ toolName: "read", input: { path: "../../lists/l1.json" } }, env, c);
+			await blocked(bash("cat ../../git-pins/x"), env, c);
+			await blocked({ toolName: "read", input: { path: join(fakeHome, ".crew", "push-urls.json") } }, env, c);
+			await notState({ toolName: "read", input: { path: "src/a.ts" } }, env, c);
+		} finally {
+			rmSync(fakeHome, { recursive: true, force: true });
+		}
+	});
+	test("an input that cannot be checked is blocked", async () => {
+		const r = await gateIn(crew, { toolName: "read", input: { path: "src/a.ts", size: 1n } }, inWt);
+		assert.match(r?.reason ?? "", /crew's own state.*could not be checked/);
+	});
+	test("a relative CREW_HOME cannot be checked: every call is blocked", async () => {
+		await blocked({ toolName: "read", input: { path: "src/a.ts" } }, { CREW_ROLE: "worker", CREW_HOME: "crewhome" });
+	});
+	test("person sessions (no CREW_ROLE) keep today's behaviour", async () => {
+		assert.equal(await gateIn({ CREW_HOME: home }, { toolName: "read", input: { path: "../../panel/token" } }, inWt), undefined);
+		assert.equal(await gateIn({ CREW_HOME: home }, bash("cat ../../panel/token"), inWt), undefined);
+		assert.equal(await gateIn({}, bash("cat ../x"), inWt), undefined);
+	});
+});
+
+describe("crew roles: a read-only command that leaves the project is not allowed outright", () => {
+	for (const cmd of ["cat ../x.txt", "ls ..", "cat /etc/hostname", "grep -r x /", "ls ~", "head ~/.bashrc", "cd ..", "cd .. && ls"]) {
+		test(`crew: ${cmd} asks (blocked with no UI)`, async () => {
+			const r = await gateIn({ CREW_ROLE: "worker" }, bash(cmd));
+			assert.equal(r?.block, true);
+			assert.match(r?.reason ?? "", /outside the project/);
+		});
+	}
+	for (const cmd of ["cat ../x.txt", "ls ..", "cat /etc/hostname", "ls ~"]) {
+		test(`person: ${cmd} stays allowed`, async () => assert.equal(await gateIn({}, bash(cmd)), undefined));
+	}
+	for (const cmd of ["cat package.json", "ls src", "git log origin/main..HEAD", "git diff main...HEAD", "grep -rn x ."]) {
+		test(`crew: ${cmd} (inside the project) stays allowed`, async () => assert.equal(await gateIn({ CREW_ROLE: "worker" }, bash(cmd)), undefined));
+	}
+});
+
+describe("exact grants (CREW_GRANTED_COMMANDS)", () => {
+	const GRANTS = JSON.stringify(["node build.js", "  node a.js\nnode b.js  ", "rm -rf dist", "git push origin x", "sed -i s/a/b/ package.json", "cat ../../panel/token", "cat ~/.crew/lists/l1.json"]);
+	const crew = { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: GRANTS };
+	for (const cmd of ["node build.js", "  node build.js \n", "node a.js\nnode b.js"]) {
+		test(`granted exactly: ${JSON.stringify(cmd)}`, async () => assert.equal(await gateIn(crew, bash(cmd)), undefined));
+	}
+	for (const cmd of ["node build.js --watch", "node build.js -- x", "node build.js; node -e x", "node a.js\nnode b.js\nnode c.js", "node a.js", "node  build.js", "Node build.js"]) {
+		test(`not granted: ${JSON.stringify(cmd)}`, async () => assert.match((await gateIn(crew, bash(cmd)))?.reason ?? "", /Jev unavailable/));
+	}
+	test("a grant never beats dangerous, outbound, Tier 2 or crew state", async () => {
+		assert.match((await gateIn(crew, bash("rm -rf dist")))?.reason ?? "", /Dangerous/);
+		assert.match((await gateIn(crew, bash("git push origin x")))?.reason ?? "", /may not send work outside/);
+		assert.match((await gateIn(crew, bash("sed -i s/a/b/ package.json")))?.reason ?? "", /Tier 2/);
+		assert.match((await gateIn(crew, bash("cat ~/.crew/lists/l1.json")))?.reason ?? "", /crew's own state/);
+	});
+	for (const granted of [undefined, "", "not json", '"node build.js"', '{"a":"node build.js"}', '["node build.js", 1]', "[]"]) {
+		test(`absent or malformed grants ${JSON.stringify(granted)}: none`, async () => {
+			assert.match((await gateIn({ CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: granted }, bash("node build.js")))?.reason ?? "", /Jev unavailable/);
+		});
+	}
+	test("no CREW_ROLE: grants are ignored", async () => {
+		assert.match((await gateIn({ CREW_GRANTED_COMMANDS: GRANTS }, bash("node build.js")))?.reason ?? "", /Jev unavailable/);
+	});
+	test("CREW_ALLOWED_COMMANDS keeps its plain-words suffix", async () => {
+		assert.equal(await gateIn({ CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["node build.js"]' }, bash("node build.js --watch")), undefined);
+	});
+});
+
+describe("crew's Tier 2 globs (CREW_TIER2_GLOBS)", () => {
+	const write = (path: string) => ({ toolName: "write", input: { path, content: "x" } });
+	const crew = (globs: string | undefined) => ({ CREW_ROLE: "worker", CREW_TIER2_GLOBS: globs });
+	test("adds to risk-map.yml: write and shell commands", async () => {
+		assert.match((await gateIn(crew('["docs/secret/**", "*.lock"]'), write("docs/secret/a.md")))?.reason ?? "", /Tier 2/);
+		assert.match((await gateIn(crew('["docs/secret/**"]'), bash("sed -i s/a/b/ docs/secret/a.md")))?.reason ?? "", /Tier 2/);
+		assert.match((await gateIn(crew('["*.lock"]'), write("yarn.lock")))?.reason ?? "", /Tier 2/);
+		assert.equal(await gateIn(crew('["docs/secret/**"]'), write("docs/open.md")), undefined);
+	});
+	test("never removes: the map's, the gate's own and .git stay", async () => {
+		for (const p of ["package.json", "extensions/gate.ts", "risk-map.yml", "product-pack.yml", ".git/hooks/x", "../out.txt"]) {
+			assert.equal((await gateIn(crew('["docs/**"]'), write(p)))?.block, true, p);
+		}
+	});
+	test("adds to the defaults when there is no risk-map.yml", async () => {
+		const bare = mkdtempSync(join(tmpdir(), "gate-t2-"));
+		try {
+			const c = { ...ctx, cwd: bare };
+			assert.match((await gateIn(crew('["web/**"]'), write("web/a.ts"), c))?.reason ?? "", /Tier 2/);
+			assert.match((await gateIn(crew('["web/**"]'), write("package.json"), c))?.reason ?? "", /Tier 2/);
+			assert.match((await gateIn(crew('["web/**"]'), write(".env"), c))?.reason ?? "", /Tier 2/);
+		} finally {
+			rmSync(bare, { recursive: true, force: true });
+		}
+	});
+	test("a bad entry is dropped, the rest still apply", async () => {
+		assert.match((await gateIn(crew('[1, "", null, "docs/secret/**"]'), write("docs/secret/a.md")))?.reason ?? "", /Tier 2/);
+	});
+	for (const globs of ["not json", '"docs/**"', '{"a":"docs/**"}', "[]", ""]) {
+		test(`malformed ${JSON.stringify(globs)}: no extra globs, the rest unchanged`, async () => {
+			assert.equal(await gateIn(crew(globs), write("docs/a.md")), undefined);
+			assert.equal((await gateIn(crew(globs), write("package.json")))?.block, true);
+		});
+	}
+	test("no CREW_ROLE: ignored", async () => assert.equal(await gateIn({ CREW_TIER2_GLOBS: '["docs/**"]' }, write("docs/a.md")), undefined));
+});
+
+describe("crew state: forms the shell expands (security review)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-shellhome-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const fake = join(base, "h");
+	// HOME is `fake`; ~/.crew is the default crew home; `fake/ch` is a CREW_HOME whose name is not .crew.
+	for (const h of [join(fake, ".crew"), join(fake, "ch")]) {
+		mkdirSync(join(h, "worktrees", "crew-j1", "src"), { recursive: true });
+		mkdirSync(join(h, "panel"));
+		writeFileSync(join(h, "panel", "token"), "secret");
+		writeFileSync(join(h, "settings.json"), "{}");
+	}
+	const wt = join(fake, "ch", "worktrees", "crew-j1");
+	const c = { ...ctx, cwd: wt };
+	const env = { CREW_ROLE: "worker", CREW_HOME: join(fake, "ch"), HOME: fake, USERPROFILE: fake };
+	const blocked = async (cmd: string) => {
+		const r = await gateIn(env, bash(cmd), c);
+		assert.match(r?.reason ?? "", /may not read or change crew's own state/, cmd);
+	};
+	for (const cmd of ["cat ~root/x/panel/token", "cat ~+/../../panel/token", "cat ~-/panel/token", "cat ~1/panel/token", "cat ~+", "X=~root/panel/token cat x", "grep -f~root/x y src", "PATH=a:~root/b ls", "cat {~root,x}/y"]) {
+		test(`C1 tilde form blocks: ${cmd}`, () => blocked(cmd));
+	}
+	for (const cmd of ["{ cd; }; cd .crew; cat panel/token", "if :; then cd; fi; cd .crew; cat panel/token", "true && { cd; } && cd .crew && cat panel/token", "builtin cd; cd .crew; cat settings.json", "{ cd; }; cd ch; cat panel/token", "while false; do :; done; ! cd; cd ch && cat settings.json", "cd && cat ch/panel/token", "cd -- && cat ch/settings.json"]) {
+		test(`C2 keyword-prefixed or bare cd is followed: ${cmd}`, () => blocked(cmd));
+	}
+	for (const cmd of ["echo x; command cd ..; cat ../settings.json", "echo cd", "eval cd ..", "source ./x.sh", ". ./x.sh", "cd src* && cat x", "pushd && cat x", "pushd +1 && cat x", "x=1 time cd .. && cat ../panel/token"]) {
+		test(`C2 a cd, eval, source or . the gate cannot follow blocks: ${cmd}`, () => blocked(cmd));
+	}
+	for (const cmd of ["cat ~/.cre?/panel/token", "cat ~/.c*/settings.json", "cat ../../pa*/token", "cat ../../p?nel/token", "cat ../../[p]anel/token", "cat ../../{panel,x}/token", "cat ../../{a..z}*/token", "ls ../../*", "cat ~/**/token", `cat ${base}/**/token`]) {
+		test(`globs, braces and .. after a symlink are expanded: ${cmd}`, () => blocked(cmd));
+	}
+	test("globs that read too many folders and names in one command block", async () => {
+		mkdirSync(join(wt, "many"));
+		for (let i = 0; i < 600; i++) writeFileSync(join(wt, "many", `f${i}`), "");
+		const r = await gateIn(env, bash(`cat ${Array.from({ length: 100 }, (_, i) => `many/*x${i}`).join(" ")}`), c);
+		assert.match(r?.reason ?? "", /crew's own state.*too many paths/);
+		assert.doesNotMatch((await gateIn(env, bash("ls many/*"), c))?.reason ?? "", /crew's own state/);
+	});
+	test("a glob through a folder link, and .. after it, are followed (junction on Windows)", async () => {
+		linkDir(join(fake, "ch", "panel"), join(wt, "src", "p"));
+		await blocked("cat src/p*/token");
+		await blocked("cat src/p/../settings.json");
+	});
+	test("ordinary globs, braces and cd stay usable", async () => {
+		for (const cmd of ["ls src/*.ts", "cat src/{a,b}.ts", "cd src && ls", "git log --oneline", "grep -rn x src", "ls ../*", "{ cd src; } && cat a.ts", "if true; then cd src; fi"]) {
+			assert.doesNotMatch((await gateIn(env, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
+		}
+	});
+	for (const cmd of ["export CDPATH=..; cd crew-j1/..; cd worktrees/..; cat panel/token", "CDPATH=.. cd crew-j1/.. && CDPATH=.. cd worktrees/.. && cat panel/token", "declare -x CDPATH=..; cd x", "typeset CDPATH=..", "read CDPATH < f; cd x", "env CDPATH=.. bash -c 'cd x'"]) {
+		test(`N1 CDPATH is blocked: ${cmd}`, () => blocked(cmd));
+	}
+	test("N1 with CDPATH set in the environment, only ./, ../, / and ~ cd targets are followed", async () => {
+		const withCdpath = { ...env, CDPATH: ".." };
+		for (const cmd of ["cd crew-j1/.. && cat x", "cd src && cat a.ts", "pushd src"]) {
+			assert.match((await gateIn(withCdpath, bash(cmd), c))?.reason ?? "", /CDPATH is set/, cmd);
+		}
+		// Forward slashes: bash removes unquoted backslashes (C:\\x is C:x). On Windows the gate reads C:/... as absolute.
+		for (const cmd of ["cd ./src && cat a.ts", `cd ${wt.replace(/\\/g, "/")} && ls`]) assert.doesNotMatch((await gateIn(withCdpath, bash(cmd), c))?.reason ?? "", /crew's own state/, cmd);
+		assert.doesNotMatch((await gateIn(env, bash("cd src && cat a.ts"), c))?.reason ?? "", /crew's own state/);
+	});
+	for (const cmd of ["shopt -s expand_aliases\nalias up=cd\nup; cd .crew; cat panel/token", 'trap "cd;cd .crew" DEBUG; cat panel/token', "BASH_ENV=x.sh bash -c true", "PROMPT_COMMAND=cd bash -i", "bash --rcfile x.sh -i", "bash --init-file=x.sh -i", "export ENV=x.sh; sh -i", "enable -f ./x.so cd", "builtin alias up=cd", 'bash -c "alias x=cd"']) {
+		test(`N2 hidden code is blocked: ${JSON.stringify(cmd)}`, () => blocked(cmd));
+	}
+	for (const cmd of ["for i in 1 2; do cd ..; done; cat panel/token", "f() { cd ..; }; f; f; cat panel/token", "function f { cd ..; }; f; f; cat panel/token", "while true; do cd ..; break; done; cat panel/token"]) {
+		test(`a cd in a loop or a function blocks: ${cmd}`, () => blocked(cmd));
+	}
+	test("M1: a command over the size limit blocks; one just under it is checked", async () => {
+		const r = await gateIn(env, bash(`echo ${"a".repeat(MAX_CHECKED_COMMAND)}`), c);
+		assert.match(r?.reason ?? "", /crew's own state.*too large to check/);
+		const start = Date.now();
+		const many = `cat ${Array.from({ length: MAX_CHECKED_COMMAND / 14 }, (_, i) => `src/f${i}.ts`).join(" ")}`.slice(0, MAX_CHECKED_COMMAND);
+		const { result: under, calls } = await countFsCalls(() => gateIn(env, bash(many), c));
+		assert.doesNotMatch(under?.reason ?? "", /too large|could not be checked/);
+		// About 3500 distinct paths in one folder: each folder is listed once, so the calls do not grow with the paths.
+		assert.ok(calls > 0 && calls <= 60, `${calls} file-system calls`);
+		assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`);
+	});
+	test("over the file-system budget a crew command blocks as too large to check", async () => {
+		for (let i = 0; i < 600; i++) mkdirSync(join(wt, "src", `d${i}`), { recursive: true });
+		const r = await gateIn(env, bash(`cat ${Array.from({ length: 600 }, (_, i) => `src/d${i}/x/y`).join(" ")}`), c);
+		assert.match(r?.reason ?? "", /too large to check/);
+		assert.equal((await gateIn({}, bash(`cat ${Array.from({ length: 600 }, (_, i) => `src/d${i}/x/y`).join(" ")}`), c)), undefined, "a person is not limited");
+	});
+});
+
+describe("crew roles: outside paths in attached values and tilde forms (security review)", () => {
+	for (const cmd of ["cat ~root/.bashrc", "cat ~+/../x", "grep -f/etc/hostname x src", "head -n1 ~/x", "cd", "cd --", "cd -P"]) {
+		test(`crew: ${cmd} is not allowed outright`, async () => {
+			const r = await gateIn({ CREW_ROLE: "worker" }, bash(cmd));
+			assert.equal(r?.block, true, cmd);
+			assert.match(r?.reason ?? "", /outside the project|cannot be checked/, cmd);
+		});
+	}
+	test("outsidePathsInCommand names each form", () => {
+		assert.deepEqual(outsidePathsInCommand(proj, "cat ~root/.bashrc"), ["~root/.bashrc (a ~ form that cannot be checked)"]);
+		assert.deepEqual(outsidePathsInCommand(proj, "cat ~+/../x"), ["~+/../x (a ~ form that cannot be checked)"]);
+		assert.match(outsidePathsInCommand(proj, "grep -f/etc/hostname x src").join(), /etc\/hostname \(outside the project\)/);
+		assert.deepEqual(outsidePathsInCommand(proj, "cd --"), ["~ (outside the project)"]);
+		assert.deepEqual(outsidePathsInCommand(proj, "cd -- -x"), []);
+		assert.deepEqual(outsidePathsInCommand(proj, "cd src"), []);
+	});
+	test("person: unchanged", async () => {
+		for (const cmd of ["cat ~root/.bashrc", "grep -f/etc/hostname x src"]) assert.equal(await gateIn({}, bash(cmd)), undefined, cmd);
+	});
+	test("N5 person sessions: a brace word over the limit stays as it is; for crew it is reported", () => {
+		const many = `sed -i s/a/b/ ${"{a,b}".repeat(10)}.txt`;
+		assert.deepEqual(tier2PathsInCommand(proj, many), []);
+		assert.match(tier2PathsInCommand(proj, many, [], true).join(), /brace expansion too large/);
+	});
+	test("a Tier 2 path inside braces is found (person and crew)", async () => {
+		assert.ok(tier2PathsInCommand(proj, "sed -i s/a/b/ {package.json,x}").length > 0);
+		assert.match((await gateIn({}, bash("sed -i s/a/b/ {package.json,x}")))?.reason ?? "", /Tier 2/);
+	});
 });

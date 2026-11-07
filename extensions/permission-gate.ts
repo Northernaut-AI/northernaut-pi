@@ -2,23 +2,26 @@
  * Northernaut permission gate.
  *
  * Asks before a tool call that could do damage:
+ * - any tool, crew roles (CREW_ROLE set): a call whose input names crew's own state is blocked. That is all of the crew
+ *   home (CREW_HOME, and ~/.crew) except `worktrees/` and `trials/`: a path is resolved against the working folder and
+ *   through symlinks, and each word of a shell command against the folder it runs in (following `cd`).
  * - bash/powershell, in this order:
- *   1. crew roles (CREW_ROLE set) may never send work outside (git push, gh pr create, curl POST, crew merge...)
- *      or touch crew's own state (~/.crew/panel, settings.json, jobs): blocked.
+ *   1. crew roles may never send work outside (git push, gh pr create, curl POST, crew merge...): blocked.
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
- *   3. a plainly read-only command (no shell syntax, no writing options): allowed.
+ *   3. a plainly read-only command (no shell syntax, no writing options): allowed. For crew roles only when it names
+ *      no path outside the project.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
- *   5. crew CI (CREW_ROLE set and CREW_ALLOWED_COMMANDS a JSON array of strings): a command that is exactly
- *      one of the product's own commands, or one followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
+ *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
+ *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
  *   6. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
- *   risk-map.yml (defaults when there is no map) or lies outside the project: ask.
+ *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
  *
  * Fails closed: no UI (print/JSON mode, crew steps) -> anything that would ask is blocked.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, parseAllowedCommands, tier2PathsInCommand, touchesCrewState } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -54,20 +57,31 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		const role = process.env.CREW_ROLE;
 		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.
-		if (role && touchesCrewState(JSON.stringify(event.input ?? {}), process.env.CREW_HOME)) {
-			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job files): ${event.toolName}` };
+		// One resolver per tool call: each folder is read once for all checks, and a crew role has a file-system budget.
+		const fsr = new RealPaths(role ? FS_BUDGET : Infinity);
+		const state = role ? crewStateHit(ctx.cwd, event.toolName, event.input, process.env.CREW_HOME, fsr) : undefined;
+		if (state) {
+			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job and run files): ${event.toolName}: ${state}` };
 		}
+		const extraTier2 = role ? parseTier2Globs(process.env.CREW_TIER2_GLOBS) : [];
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
-			const crewRole = process.env.CREW_ROLE;
-			if (crewRole && isOutbound(command)) {
-				return { block: true, reason: `crew ${crewRole} may not send work outside (the crew pushes after a human approves): ${command}` };
+			if (role && isOutbound(command)) {
+				return { block: true, reason: `crew ${role} may not send work outside (the crew pushes after a human approves): ${command}` };
 			}
 			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
-			if (isReadOnly(command)) return undefined;
-			const tier2 = tier2PathsInCommand(ctx.cwd, command);
+			let outside: string[];
+			let tier2: string[];
+			try {
+				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
+				tier2 = isReadOnly(command) && !outside.length ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
+			} catch (e) {
+				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
+			}
+			if (isReadOnly(command) && !outside.length) return undefined;
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
-			if (crewRole && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
+			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
+			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);
@@ -82,7 +96,12 @@ export default function (pi: ExtensionAPI) {
 		if (event.toolName === "edit" || event.toolName === "write") {
 			const raw = String(event.input.path ?? event.input.file_path ?? "");
 			if (!raw) return ask(ctx, "File change with no path", event.toolName);
-			const hit = isTier2Path(ctx.cwd, raw);
+			let hit: string | undefined;
+			try {
+				hit = isTier2Path(ctx.cwd, raw, extraTier2, fsr);
+			} catch (e) {
+				return ask(ctx, `File change could not be checked (${e instanceof Error ? e.message : String(e)})`, raw);
+			}
 			if (hit) return ask(ctx, "Tier 2 file", hit);
 		}
 		return undefined;

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, isDangerous, isReadOnly, isTier2Path, tier2Globs, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -34,6 +34,10 @@ describe("isReadOnly (skips Jev)", () => {
 		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
 	}
 	// Review findings: shell syntax and writing options must go to Jev.
+	// Options that run a program (rg --pre, --hostname-bin), git's shortened long options, and commands that are never read-only.
+	for (const cmd of ["rg --pre=./x foo", "rg --pre ./x foo", "rg --pre-glob *.gz foo", "rg --hostname-bin=./x foo", "git diff --ext", "git log --textc", "git log --outp=x", "git diff --exec=x", "find . -exec cat {} +", "find . -ok rm {} ;", "find . -okdir x", "sort --compress-program=x a", "less a", "man -P x ls", "tar --to-command=x -xf a.tar", "tar --use-compress-program=x -xf a", "xargs cat", "git -c alias.st=!x st", "git -p status"]) {
+		test(`runs a program, not read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), false));
+	}
 	for (const cmd of [
 		'echo $(node -e "require(\'fs\').rmSync(\'x\')")',
 		"echo ok\nnode -e x",
@@ -83,15 +87,11 @@ describe("Tier 2 paths", () => {
 		assert.match(isTier2Path(join(dir, "proj"), "../other/file.txt") ?? "", /outside/);
 	});
 
-	test("symlink/junction to a Tier 2 folder is caught", (t) => {
+	test("symlink/junction to a Tier 2 folder is caught", () => {
 		const proj = join(dir, "proj");
 		mkdirSync(join(proj, "src", "payments"), { recursive: true });
-		try {
-			symlinkSync(join(proj, "src", "payments"), join(proj, "src", "harmless"), "junction");
-		} catch {
-			t.skip("cannot create junctions here");
-			return;
-		}
+		// A junction needs no admin rights on Windows, and Node makes a plain symlink elsewhere: no skip.
+		symlinkSync(join(proj, "src", "payments"), join(proj, "src", "harmless"), "junction");
 		assert.ok(isTier2Path(proj, "src/harmless/charge.ts"));
 	});
 });
@@ -147,4 +147,154 @@ describe("Tier 2 paths in shell commands (crew live test 3)", () => {
 	for (const cmd of ["sed -i s/a/b/ src/math.js", "node --test tests/", "git commit -m 'update README.md'", "curl https://example.com/package.json"]) {
 		test(`ignores: ${cmd}`, () => assert.deepEqual(tier2PathsInCommand(proj, cmd), []));
 	}
+});
+describe("crew state (pure parts)", () => {
+	test("inCrewState: all of the home but worktrees/ and trials/ (POSIX: exact case)", () => {
+		for (const p of ["/h/.crew", "/h/.crew/panel/token", "/h/.crew/lists/l.json", "/h/.crew/push-urls.json", "/h/.crew/Worktrees/x", "/h/.crew/worktrees.x/y"]) {
+			assert.equal(inCrewState(p, "/h/.crew", false), true, p);
+		}
+		for (const p of ["/h/.crew/worktrees", "/h/.crew/worktrees/crew-j1/a.ts", "/h/.crew/trials/t1/x", "/h/.crewx/panel", "/h", "/other"]) {
+			assert.equal(inCrewState(p, "/h/.crew", false), false, p);
+		}
+	});
+	test("inCrewState on Windows: either separator, any case, drive letters", () => {
+		assert.equal(inCrewState("c:\\users\\me\\.crew\\lists\\l.json", "C:\\Users\\me\\.crew", true), true);
+		assert.equal(inCrewState("C:/Users/me/.CREW/panel/token", "c:\\users\\me\\.crew", true), true);
+		assert.equal(inCrewState("C:\\Users\\me\\.crew\\WORKTREES\\crew-j1\\a.ts", "C:\\Users\\me\\.crew", true), false);
+		assert.equal(inCrewState("D:\\Users\\me\\.crew\\panel", "C:\\Users\\me\\.crew", true), false);
+	});
+	test("touchesCrewState text check: every entry but the work folders, under ~/.crew or CREW_HOME", () => {
+		for (const t of ["cat $HOME/.crew/lists/l.json", "type C:\\Users\\me\\.crew\\git-pins\\x", "~/.crew/push-urls.json", '{"path":"~/.CREW/proposals.json"}', "~/.crew/jobs/j1.cap", "~/.crew/worktrees.x/y"]) {
+			assert.equal(touchesCrewState(t), true, t);
+		}
+		for (const t of ["~/.crew/worktrees/crew-j1/a.ts", "~/.crew/trials/t1/x", ".crew.json", "src/.crewrc", "a crew"]) assert.equal(touchesCrewState(t), false, t);
+		assert.equal(touchesCrewState("cat /srv/ch/lists/x", "/srv/ch"), true);
+		assert.equal(touchesCrewState("ls /srv/ch", "/srv/ch"), true);
+		assert.equal(touchesCrewState("C:\\\\srv\\\\ch\\\\settings.json", "C:\\srv\\ch"), true);
+		for (const t of ["cat /srv/ch/worktrees/crew-j1/a", "/srv/ch2/lists/x", "/srv/ch/trials/x"]) assert.equal(touchesCrewState(t, "/srv/ch"), false, t);
+	});
+	test("RealPaths.real: a path that does not exist yet keeps its rest; a very long one is cheap", () => {
+		const rp = new RealPaths();
+		const dir = rp.real(mkdtempSync(join(tmpdir(), "gate-real-")));
+		try {
+			assert.equal(rp.real(join(dir, "a", "b.txt")), join(dir, "a", "b.txt"));
+			assert.equal(rp.real(join(dir, "zz")), join(dir, "zz"));
+			const long = join(dir, ...Array.from({ length: 20000 }, (_, i) => `s${i}`));
+			assert.equal(rp.real(long), long);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("crew's Tier 2 globs (pure parts)", () => {
+	test("parseTier2Globs: strings only, trimmed; a bad entry is dropped, bad JSON gives none", () => {
+		assert.deepEqual(parseTier2Globs('[" web/** ", 1, "", null, "*.lock"]'), ["web/**", "*.lock"]);
+		for (const raw of [undefined, "", "x", '"web/**"', '{"a":1}']) assert.deepEqual(parseTier2Globs(raw), [], String(raw));
+		assert.deepEqual(parseTier2Globs(JSON.stringify(["a".repeat(201), "b".repeat(200)])), ["b".repeat(200)]);
+		assert.equal(parseTier2Globs(JSON.stringify(Array.from({ length: 150 }, (_, i) => `g${i}/**`))).length, 100);
+	});
+	test("tier2Globs adds crew's globs to the map or to the defaults", () => {
+		const dir = mkdtempSync(join(tmpdir(), "gate-extra-"));
+		try {
+			assert.deepEqual(tier2Globs(dir, ["web/**"]), [...DEFAULT_TIER2, "web/**"]);
+			writeFileSync(join(dir, "risk-map.yml"), 'tier2:\n  - "src/payments/**"\n');
+			assert.deepEqual(tier2Globs(dir, ["web/**"]), ["risk-map.yml", ".pi/**", "**/product-pack.yml", "web/**", "src/payments/**"]);
+			assert.ok(isTier2Path(dir, "web/a.ts", ["web/**"]));
+			assert.equal(isTier2Path(dir, "web/a.ts"), undefined);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("expandBraces", () => {
+	test("lists, sequences as a wildcard, literal braces, and a limit", () => {
+		assert.deepEqual(expandBraces("a{b,c}d").sort(), ["abd", "acd"]);
+		assert.deepEqual(expandBraces("{a,{b,c}}x").sort(), ["ax", "bx", "cx"]);
+		assert.deepEqual(expandBraces("x{1..9}"), ["x*"]);
+		assert.deepEqual(expandBraces("{x}"), ["{x}"]);
+		assert.equal(expandBraces("{a,b}".repeat(10)), undefined);
+	});
+});
+
+describe("globMatcher: linear time, same meaning", () => {
+	test("Tier 2 glob meaning", () => {
+		const m = (g: string, p: string) => globMatcher(g).test(p);
+		assert.ok(m("src/*.ts", "src/a.ts") && !m("src/*.ts", "src/x/a.ts"));
+		assert.ok(m("a?c", "abc") && !m("a?c", "a/c"));
+		assert.ok(m("**/x", "a/b/x") && m("**/x", "x") && m("**/.env*", "a/.env.local"));
+		assert.ok(m("SRC/Payments/**", "src/payments/charge.ts"));
+		assert.ok(m("a[1].txt", "a[1].txt") && !m("a[1].txt", "a1.txt"));
+		assert.ok(globMatcher("a[!0-9]", true).test("ab") && !globMatcher("a[!0-9]", true).test("a1"));
+	});
+	test("M2: **a x10 + b runs under 50 ms", () => {
+		const start = Date.now();
+		assert.equal(globMatcher(`${"**a".repeat(10)}b`).test("a".repeat(5000)), false);
+		assert.equal(globMatcher(`${"*a".repeat(30)}b`, true).test("a".repeat(255)), false);
+		assert.ok(Date.now() - start < 50, `took ${Date.now() - start} ms`);
+	});
+
+	test("merged ** keeps the meaning and is fast", () => {
+		assert.ok(globMatcher("**/**/x").test("a/b/x"));
+		assert.ok(globMatcher("**/**/x").test("x"));
+		assert.ok(globMatcher("a/***/b").test("a/c/d/b"));
+		const start = Date.now();
+		assert.equal(globMatcher(`${"**/".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
+		assert.equal(globMatcher(`${"***".repeat(60)}x`).test(`${"a/".repeat(90)}y`), false);
+		assert.ok(Date.now() - start < 200, `took ${Date.now() - start} ms`);
+	});
+});
+
+describe("RealPaths: a name the folder does not list (darwin and win32 rules)", () => {
+	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "gate-names-")));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const nfc = "café";
+	const nfd = "café";
+	mkdirSync(join(dir, nfc));
+	mkdirSync(join(dir, "Istanbul"));
+	/** File-system calls `rp` makes to resolve `name` in `dir`, after `dir` itself is listed. */
+	const callsFor = (rp: RealPaths, name: string) => {
+		rp.real(join(dir, "warm-up"));
+		const before = rp.calls;
+		rp.real(join(dir, name));
+		return rp.calls - before;
+	};
+	for (const platform of ["darwin", "win32"] as const) {
+		test(`${platform}: plain ASCII not listed counts as not existing, with no call`, () => {
+			assert.equal(callsFor(new RealPaths(Infinity, platform), "missing.ts"), 0);
+		});
+		test(`${platform}: an ASCII case variant of a listed name is asked`, () => {
+			assert.equal(callsFor(new RealPaths(Infinity, platform), "ISTANBUL"), 1);
+		});
+		test(`${platform}: the NFD form of a listed NFC name is asked (APFS ignores normalization)`, () => {
+			assert.equal(callsFor(new RealPaths(Infinity, platform), nfd), 1);
+		});
+		test(`${platform}: a non-ASCII case variant is asked (NTFS folding is not toLowerCase)`, () => {
+			assert.equal(callsFor(new RealPaths(Infinity, platform), "İSTANBUL"), 1);
+			assert.equal(callsFor(new RealPaths(Infinity, platform), "ıstanbul"), 1);
+		});
+	}
+	test("linux: a name not listed does not exist, with no call", () => {
+		assert.equal(callsFor(new RealPaths(Infinity, "linux"), nfd), 0);
+	});
+	test("darwin only: the NFD name resolves to the real NFC folder", (t) => {
+		if (process.platform !== "darwin") return t.skip("APFS normalization only exists on macOS");
+		assert.equal(new RealPaths().real(join(dir, nfd, "x")).normalize("NFC"), join(dir, nfc, "x"));
+	});
+});
+
+describe("a crew glob that cannot be checked stops the Tier 2 and outside checks", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-manyglob-"));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	mkdirSync(join(dir, "many"));
+	for (let i = 0; i < 5001; i++) writeFileSync(join(dir, "many", `f${i}`), "");
+	const cmd = "sed -i s/a/b/ many/*";
+	test("crew: the error goes up, so the gate asks (blocks) and never reaches the allowlist or Jev", () => {
+		assert.throws(() => tier2PathsInCommand(dir, cmd, [], true), /too many paths/);
+		assert.throws(() => outsidePathsInCommand(dir, cmd), /too many paths/);
+	});
+	test("person: unchanged, the glob is checked as before", () => {
+		assert.deepEqual(tier2PathsInCommand(dir, cmd), []);
+	});
 });
