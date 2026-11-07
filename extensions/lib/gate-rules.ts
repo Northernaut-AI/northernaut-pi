@@ -141,7 +141,8 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 	}
 	const n = toks.length;
 	// A position before `*` or `**` is also a position after it (either may match nothing).
-	const skipStars = (at: Uint8Array) => {
+	// Generic, so the caller's array type comes back unchanged (TypeScript 5.7+ types `new Uint8Array(n)` as Uint8Array<ArrayBuffer>).
+	const skipStars = <T extends Uint8Array>(at: T): T => {
 		for (let i = 0; i < n; i++) if (at[i] && ("any" in toks[i] || "star" in toks[i])) at[i + 1] = 1;
 		return at;
 	};
