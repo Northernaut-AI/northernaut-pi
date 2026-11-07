@@ -452,7 +452,9 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 			let matches: string[] = [];
 			try {
 				matches = crew ? globPaths(cwd, w, fsr) : globSync(w, { cwd });
-			} catch {
+			} catch (e) {
+				// A crew glob with too many matches, or over the budget, cannot be checked: the gate turns this into an ask.
+				if (crew) throw e;
 				matches = [];
 			}
 			for (const m of matches.length ? matches : [w.replace(/[*?]/g, "x")]) {

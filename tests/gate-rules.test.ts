@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, realTarget, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -280,5 +280,20 @@ describe("RealPaths: a name the folder does not list (darwin and win32 rules)", 
 	test("darwin only: the NFD name resolves to the real NFC folder", (t) => {
 		if (process.platform !== "darwin") return t.skip("APFS normalization only exists on macOS");
 		assert.equal(new RealPaths().real(join(dir, nfd, "x")).normalize("NFC"), join(dir, nfc, "x"));
+	});
+});
+
+describe("a crew glob that cannot be checked stops the Tier 2 and outside checks", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-manyglob-"));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	mkdirSync(join(dir, "many"));
+	for (let i = 0; i < 5001; i++) writeFileSync(join(dir, "many", `f${i}`), "");
+	const cmd = "sed -i s/a/b/ many/*";
+	test("crew: the error goes up, so the gate asks (blocks) and never reaches the allowlist or Jev", () => {
+		assert.throws(() => tier2PathsInCommand(dir, cmd, [], true), /too many paths/);
+		assert.throws(() => outsidePathsInCommand(dir, cmd), /too many paths/);
+	});
+	test("person: unchanged, the glob is checked as before", () => {
+		assert.deepEqual(tier2PathsInCommand(dir, cmd), []);
 	});
 });
