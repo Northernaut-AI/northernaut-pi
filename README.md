@@ -23,12 +23,13 @@ For crew roles (`CREW_ROLE` set) the gate always blocks outbound commands (`git 
 
 In headless CI nobody can answer the gate and Jev may be unavailable, so it fails closed. crew passes the product's own commands (`product-pack.yml` `commands.*`, plus the test command it resolved) as `CREW_ALLOWED_COMMANDS`, a JSON array. With `CREW_ROLE` set, the gate allows a command that exactly equals one of them (trimmed), or one followed by plain arguments: whitespace-separated words of `A-Z a-z 0-9 _ . , : = / + -` only (no quotes, `$`, `%`, `@`, globs, backslashes or operators), e.g. `npm test -- tests/totals.test.ts`. Outbound, dangerous and Tier 2 path checks run first and still block. Absent or malformed JSON means no allowlist; without `CREW_ROLE` the variable is ignored. `product-pack.yml` is always Tier 2, and so is anything inside a `.git` folder (or a worktree's `.git` file), at any depth.
 
-Two more variables, both read only with `CREW_ROLE` set:
+Three more variables, all read only with `CREW_ROLE` set:
 
 | Variable | Format | Effect |
 | --- | --- | --- |
 | `CREW_GRANTED_COMMANDS` | JSON array of strings | A command whose trimmed text equals a trimmed entry, byte for byte (inner newlines kept), is allowed. No extra words. Same place in the order as `CREW_ALLOWED_COMMANDS`, so crew state, outbound, dangerous and Tier 2 checks still win. Bad JSON, not an array or a non-string item: no grants. |
 | `CREW_TIER2_GLOBS` | JSON array of globs | Added to the Tier 2 list (the repo's `risk-map.yml` and the always-Tier-2 entries, or the defaults when there is no map). Never removes one. An entry that is not a string, is empty or is over 200 characters is dropped, the others apply; at most 100 entries are used. Bad JSON or not an array: none. |
+| `CREW_TIER2_EXCLUDE` | JSON array of strings | Only when the repo has no `risk-map.yml`: removes the built-in default entries it names, exactly as written (after trimming), not as patterns. `package.json` removes the `package.json` entry only; `**/package.json` still matches `package.json` at the root and below, so list both to free the file. An entry that is not a default, or names `risk-map.yml`, `.pi/**` or `**/product-pack.yml`, does nothing; `.git` stays Tier 2. `CREW_TIER2_GLOBS` is added after the removal, so it wins. With a `risk-map.yml`: ignored. Parsed like `CREW_TIER2_GLOBS`; bad JSON, not an array or any error: no excludes. See `docs/adr/0004-crew-tier2-exclude.md`. |
 
 ## Sandbox
 
