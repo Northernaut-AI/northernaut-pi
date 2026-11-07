@@ -1,7 +1,7 @@
 # 0003. Crew state by resolved path, exact grants, crew's Tier 2 globs
 
 Date: 2026-11-06
-Status: Proposed
+Status: Accepted
 Deciders: Furkan, oecer
 
 ## Context

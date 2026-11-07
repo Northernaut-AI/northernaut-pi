@@ -1,0 +1,22 @@
+// `npm run typecheck`: the options of Node's type stripping, which runs these files as they are (no build step).
+// The tools are not in package.json: CI installs them pinned with --no-save (ADR 0005).
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "lib": ["esnext"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "strict": true,
+    "skipLibCheck": true,
+    // scripts/*.mjs that tests import get the types TypeScript infers; they are not checked themselves.
+    "allowJs": true
+  },
+  "include": ["extensions/**/*.ts", "tests/**/*.ts"],
+  // A faux Pi provider for the e2e tests: Pi loads it with its own loose JSON types.
+  "exclude": ["tests/e2e/faux.ts"]
+}

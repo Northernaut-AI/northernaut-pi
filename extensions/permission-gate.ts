@@ -96,7 +96,9 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (event.toolName === "edit" || event.toolName === "write") {
-			const raw = String(event.input.path ?? event.input.file_path ?? "");
+			// `file_path`: an older or custom tool may name it so; Pi 1.5 types know only `path`.
+			const input = event.input as Record<string, unknown>;
+			const raw = String(input.path ?? input.file_path ?? "");
 			if (!raw) return ask(ctx, "File change with no path", event.toolName);
 			let hit: string | undefined;
 			try {

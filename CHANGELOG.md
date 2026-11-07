@@ -9,6 +9,9 @@ All notable changes. Newest first. Versions follow SemVer.
 - Planner: a "Done when" column (last, so crew still reads Files and Tier by position), an "Out of scope" line and a "Verify" line (#26).
 - Reviewer: what a `[must]` item is, the plan scope rule, and REQUEST CHANGES only with a `[must]` item, the same rules crew applies (#27).
 - Test: every prompt template names a skill that exists.
+- `npm run typecheck` in CI: strict `tsc` on `extensions/**` and `tests/**`, tools installed pinned with `--no-save`, not in `package.json` (ADR 0005, #29).
+- Test: no source file over 400 lines; `extensions/lib/gate-rules.ts` may not grow past 930 until it is split with crew (#30).
+- `AGENTS.md` and `product-pack.yml` (`commands.test`, `commands.typecheck`) for agents working on this repo (#31).
 - Crew roles (`CREW_ROLE` set) may not run crew's person-only commands: `crew merge`, `crew pr-ready`, `crew approve`, `crew reject`, `crew resume`, `crew delete`, `crew publish`, `crew run`, `crew board`, `crew fix-pr`, `crew improve`, `crew panel` and `crew issues --file`, also through `node .../crew/src/cli.ts`, `npx` and wrappers. A step steered by issue text could otherwise merge a PR or approve its own job (Northernaut-AI/crew#78).
 - Crew roles may not read or change crew's own state with any tool: `~/.crew/panel` (the panel token), `~/.crew/settings.json` and `~/.crew/jobs`, or the same under `CREW_HOME`. Worktrees under it stay usable (Northernaut-AI/crew#78, #36).
 - `CREW_GRANTED_COMMANDS` (JSON array, crew roles only): a command that exactly equals an entry (trimmed, no extra words) is allowed, after the crew state, outbound, dangerous and Tier 2 checks. For crew's park-and-ask grants (Northernaut-AI/crew ADR 0014).
@@ -17,6 +20,8 @@ All notable changes. Newest first. Versions follow SemVer.
 ### Changed
 - Fixer: with no failing test it writes one first (reproducer steps 3 to 5) instead of stopping, and step 4 has a root-cause method: trace, 1 to 3 causes, smallest probe, confirm (#25).
 - Fixer and reviewer: a different model reviews "where one is available", since crew ADR 0019 allows the same model for worker and reviewer (#24).
+- `sandbox-bash` no longer passes `ctx` to `AgentTool.execute`, which takes 4 arguments in Pi 1.5; the gate reads `file_path` through an untyped view. No change in behaviour (#29).
+- README: the crew gate section is a table and lists, no longer one long paragraph; ADR 0003 is Accepted (#32).
 - `isTier2Path`, `tier2PathsInCommand` and `tier2Globs` take `{ add, exclude }` as well as an array of added globs; an array keeps its meaning.
 - `globMatcher` compiles with `tsc --strict` on TypeScript 5.7 and later (`skipStars` is generic). No change in behaviour.
 - Crew state is now all of the crew home (`CREW_HOME`, and `~/.crew`) except `worktrees/` and `trials/`, so also `lists/`, `git-pins/`, `push-urls.json`, `proposals.json` and job caps. Paths are resolved, not only matched as text: `../../panel/token` from a worktree, a symlink into the crew home, or `cd ../.. && cat panel/token` is blocked for every tool (ADR 0003).

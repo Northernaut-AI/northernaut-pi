@@ -232,8 +232,8 @@ describe("crew's Tier 2 globs (pure parts)", () => {
 
 describe("expandBraces", () => {
 	test("lists, sequences as a wildcard, literal braces, and a limit", () => {
-		assert.deepEqual(expandBraces("a{b,c}d").sort(), ["abd", "acd"]);
-		assert.deepEqual(expandBraces("{a,{b,c}}x").sort(), ["ax", "bx", "cx"]);
+		assert.deepEqual(expandBraces("a{b,c}d")!.sort(), ["abd", "acd"]);
+		assert.deepEqual(expandBraces("{a,{b,c}}x")!.sort(), ["ax", "bx", "cx"]);
 		assert.deepEqual(expandBraces("x{1..9}"), ["x*"]);
 		assert.deepEqual(expandBraces("{x}"), ["{x}"]);
 		assert.equal(expandBraces("{a,b}".repeat(10)), undefined);
