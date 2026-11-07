@@ -547,6 +547,9 @@ describe("crew's Tier 2 excludes (CREW_TIER2_EXCLUDE)", () => {
 		await tier2(crew('["migrations/**"]'), "supabase/migrations/001.sql");
 		// Not a DEFAULT_TIER2 entry: ignored, even though it would match.
 		await tier2(crew('["*.json", "**", "package.*"]'), "package.json");
+		// Exact and case-sensitive: a changed case or a hidden character excludes nothing.
+		await tier2(crew('["PACKAGE.JSON", "**/PACKAGE.JSON"]'), "package.json");
+		await tier2(crew('["package.json\u200b", "**/package.json\u200b"]'), "package.json");
 	});
 	test("the gate's own entries and .git can never be excluded", async () => {
 		const all = JSON.stringify(["risk-map.yml", ".pi/**", "**/product-pack.yml", ".git", ".git/**", "**/.git/**"]);
