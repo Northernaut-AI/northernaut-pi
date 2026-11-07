@@ -25,6 +25,19 @@ test("README has no broken characters and no /improve row", () => {
 	assert.ok(!readme.includes("/improve ("));
 });
 
+test("no source file over 400 lines", () => {
+	// shortcut: gate-rules.ts is split together with crew, which keeps a verbatim copy of it as a test fixture. Until then it may not grow.
+	const allowed: Record<string, number> = { "extensions/lib/gate-rules.ts": 930 };
+	const dirs = ["extensions", "extensions/lib", "scripts"];
+	for (const dir of dirs) {
+		for (const f of readdirSync(new URL(`../${dir}/`, import.meta.url)).filter((n) => /\.(ts|mjs|js)$/.test(n))) {
+			const path = `${dir}/${f}`;
+			const lines = read(path).split("\n").length;
+			assert.ok(lines <= (allowed[path] ?? 400), `${path}: ${lines} lines`);
+		}
+	}
+});
+
 test("every prompt template names a skill that exists", () => {
 	const prompts = readdirSync(new URL("../prompts/", import.meta.url)).filter((f) => f.endsWith(".md"));
 	assert.ok(prompts.length > 0);

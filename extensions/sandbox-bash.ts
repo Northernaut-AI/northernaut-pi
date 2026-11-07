@@ -52,6 +52,6 @@ export default function (pi: ExtensionAPI) {
 	const operations = sandboxOps(container, hostRoot);
 	pi.registerTool({
 		...createBashTool(process.cwd(), { operations }),
-		execute: (id, params, signal, onUpdate, ctx) => createBashTool(ctx.cwd, { operations }).execute(id, params, signal, onUpdate, ctx),
+		execute: (id, params, signal, onUpdate, ctx) => createBashTool(ctx.cwd, { operations }).execute(id, params, signal, onUpdate),
 	});
 }

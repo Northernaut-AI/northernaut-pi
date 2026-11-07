@@ -1,0 +1,4 @@
+# What crew and the skills read for this repo. Always Tier 2 for the permission gate.
+commands:
+  test: npm test
+  typecheck: npm run typecheck
