@@ -174,7 +174,7 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 /**
  * CREW_TIER2_GLOBS: crew's own Tier 2 globs (settings `tier2Paths`), a JSON array of strings. They only add to the list,
  * so a bad entry (not a string, empty, over MAX_GLOB_LENGTH characters) is dropped and the rest still apply, up to
- * MAX_TIER2_GLOBS (crew's own limits); bad JSON or not an array = none.
+ * MAX_TIER2_GLOBS (crew's own limits); bad JSON or not an array = none. CREW_TIER2_EXCLUDE is parsed the same way.
  */
 export const MAX_GLOB_LENGTH = 200;
 export const MAX_TIER2_GLOBS = 100;
@@ -189,11 +189,25 @@ export function parseTier2Globs(raw: string | undefined): string[] {
 	}
 }
 
-/** Tier 2 globs from risk-map.yml (items under `tier2:`), or the defaults when there is no map; `extra` (crew's) is added to either. */
-export function tier2Globs(cwd: string, extra: string[] = []): string[] {
+/**
+ * Crew's changes to the Tier 2 list: `add` (CREW_TIER2_GLOBS) and `exclude` (CREW_TIER2_EXCLUDE, exact DEFAULT_TIER2
+ * entries to drop). A plain array is `add` only.
+ */
+export type Tier2Extra = string[] | { add: string[]; exclude: string[] };
+
+/**
+ * Tier 2 globs from risk-map.yml (items under `tier2:`), or the defaults when there is no map; crew's `add` is added to either.
+ * Crew's `exclude` removes exact entries of the defaults only, never ALWAYS_TIER2, and is ignored when there is a map (ADR 0004).
+ */
+export function tier2Globs(cwd: string, extra: Tier2Extra = []): string[] {
+	const { add, exclude } = Array.isArray(extra) ? { add: extra, exclude: [] } : extra;
 	const file = join(cwd, "risk-map.yml");
-	if (!existsSync(file)) return extra.length ? [...DEFAULT_TIER2, ...extra] : DEFAULT_TIER2;
-	const globs: string[] = [...ALWAYS_TIER2, ...extra];
+	if (!existsSync(file)) {
+		const removed = new Set(exclude.map((g) => g.trim()));
+		// `add` comes after the removal, so a glob crew adds back wins: the lists add up.
+		return [...DEFAULT_TIER2.filter((g) => ALWAYS_TIER2.includes(g) || !removed.has(g)), ...add];
+	}
+	const globs: string[] = [...ALWAYS_TIER2, ...add];
 	let inTier2 = false;
 	for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
 		if (/^\S/.test(line)) inTier2 = /^tier2\s*:/.test(line);
@@ -332,12 +346,12 @@ export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths()):
  */
 const GIT_DIR = /(^|\/)(\.git[. ]*|git~\d+)(\/|:|$)/i;
 
-export function isTier2Path(cwd: string, raw: string, extraGlobs: string[] = [], fsr = new RealPaths()): string | undefined {
+export function isTier2Path(cwd: string, raw: string, extraGlobs: Tier2Extra = [], fsr = new RealPaths()): string | undefined {
 	return tier2Matcher(cwd, extraGlobs, fsr)(raw);
 }
 
 /** isTier2Path with the map read and the globs compiled once, for checking many paths. */
-function tier2Matcher(cwd: string, extraGlobs: string[], fsr: RealPaths): (raw: string) => string | undefined {
+function tier2Matcher(cwd: string, extraGlobs: Tier2Extra, fsr: RealPaths): (raw: string) => string | undefined {
 	const globs = tier2Globs(cwd, extraGlobs).map((g) => globMatcher(g));
 	return (raw) => {
 		for (const { rel, outside } of candidatePaths(cwd, raw, fsr)) {
@@ -381,9 +395,9 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
  * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
- * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 globs.
+ * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra).
  */
-export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: string[] = [], crew = false, fsr = new RealPaths()): string[] {
+export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths()): string[] {
 	return pathsInCommand(cwd, command, tier2Matcher(cwd, extraGlobs, fsr), false, crew, fsr);
 }
 

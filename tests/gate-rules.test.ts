@@ -206,6 +206,28 @@ describe("crew's Tier 2 globs (pure parts)", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+	test("tier2Globs: exclude removes exact default entries, never the always-Tier-2 ones, and only without a map", () => {
+		const dir = mkdtempSync(join(tmpdir(), "gate-exclude-"));
+		try {
+			const always = ["risk-map.yml", ".pi/**", "**/product-pack.yml"];
+			const exclude = [" package.json ", "**/auth/**", "*.json", ...always];
+			const globs = tier2Globs(dir, { add: [], exclude });
+			assert.deepEqual(globs, DEFAULT_TIER2.filter((g) => g !== "package.json" && g !== "**/auth/**"));
+			for (const g of always) assert.ok(globs.includes(g), g);
+			assert.deepEqual(tier2Globs(dir, { add: ["package.json"], exclude: ["package.json"] }).filter((g) => g === "package.json"), ["package.json"]);
+			assert.deepEqual(tier2Globs(dir, { add: ["web/**"], exclude: [] }), tier2Globs(dir, ["web/**"]));
+			// The same list reaches isTier2Path and tier2PathsInCommand.
+			const both = { add: [], exclude: ["package.json", "**/package.json"] };
+			assert.equal(isTier2Path(dir, "package.json", both), undefined);
+			assert.deepEqual(tier2PathsInCommand(dir, "sed -i s/a/b/ package.json web/package.json", both), []);
+			assert.ok(isTier2Path(dir, "web/package.json", { add: [], exclude: ["package.json"] }));
+			writeFileSync(join(dir, "risk-map.yml"), 'tier2:\n  - "package.json"\n');
+			assert.deepEqual(tier2Globs(dir, { add: ["web/**"], exclude: ["package.json", "risk-map.yml"] }), [...always, "web/**", "package.json"]);
+			assert.ok(isTier2Path(dir, "package.json", both));
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("expandBraces", () => {

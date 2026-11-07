@@ -315,7 +315,7 @@ describe("isOutbound (crew roles)", () => {
 });
 
 type Verdict = { block?: boolean; reason?: string } | undefined;
-const ENV_KEYS = ["CREW_ROLE", "CREW_HOME", "CREW_ALLOWED_COMMANDS", "CREW_GRANTED_COMMANDS", "CREW_TIER2_GLOBS", "CDPATH", "HOME", "USERPROFILE"] as const;
+const ENV_KEYS = ["CREW_ROLE", "CREW_HOME", "CREW_ALLOWED_COMMANDS", "CREW_GRANTED_COMMANDS", "CREW_TIER2_GLOBS", "CREW_TIER2_EXCLUDE", "CDPATH", "HOME", "USERPROFILE"] as const;
 /** Runs the gate on `call` with `env` set (undefined = unset) and every other crew variable unset; restores the env afterwards. */
 async function gateIn(env: Partial<Record<(typeof ENV_KEYS)[number], string>>, call: unknown, context: unknown = ctx): Promise<Verdict> {
 	const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -507,6 +507,83 @@ describe("crew's Tier 2 globs (CREW_TIER2_GLOBS)", () => {
 		});
 	}
 	test("no CREW_ROLE: ignored", async () => assert.equal(await gateIn({ CREW_TIER2_GLOBS: '["docs/**"]' }, write("docs/a.md")), undefined));
+});
+
+describe("crew's Tier 2 excludes (CREW_TIER2_EXCLUDE)", () => {
+	const bare = mkdtempSync(join(tmpdir(), "gate-t2x-"));
+	after(() => rmSync(bare, { recursive: true, force: true }));
+	const c = { ...ctx, cwd: bare };
+	const write = (path: string) => ({ toolName: "write", input: { path, content: "x" } });
+	const edit = (path: string) => ({ toolName: "edit", input: { path, edits: [{ oldText: "a", newText: "b" }] } });
+	// The allowlist runs after the Tier 2 check, so a Tier 2 path blocks this command and anything else lets it through.
+	const sed = (path: string) => `sed -i s/a/b/ ${path}`;
+	const crew = (exclude: string | undefined, more: Record<string, string> = {}) => ({ CREW_ROLE: "worker", CREW_TIER2_EXCLUDE: exclude, ...more });
+	const allowed = async (env: Record<string, string | undefined>, path: string, context: unknown = c) => {
+		const withSed = { ...env, CREW_ALLOWED_COMMANDS: JSON.stringify([sed(path)]) };
+		for (const call of [write(path), edit(path), bash(sed(path))]) assert.equal(await gateIn(withSed, call, context), undefined, `${path} ${JSON.stringify(call)}`);
+	};
+	const tier2 = async (env: Record<string, string | undefined>, path: string, context: unknown = c) => {
+		const withSed = { ...env, CREW_ALLOWED_COMMANDS: JSON.stringify([sed(path)]) };
+		for (const call of [write(path), edit(path), bash(sed(path))]) {
+			const r = await gateIn(withSed, call, context);
+			assert.equal(r?.block, true, `${path} ${JSON.stringify(call)}`);
+			assert.match(r?.reason ?? "", /Tier 2/, `${path} ${JSON.stringify(call)}`);
+		}
+	};
+
+	const pkg = '["package.json", "**/package.json"]';
+	test("an excluded default is not Tier 2 for a crew role: edit, write and bash", async () => {
+		await tier2(crew(undefined), "package.json");
+		await allowed(crew(pkg), "package.json");
+		await allowed(crew('["migrations/**", "**/auth/**"]'), "migrations/001.sql");
+		await allowed(crew('["migrations/**", "**/auth/**"]'), "src/auth/x.ts");
+	});
+	test("exact entries, not patterns: package.json leaves **/package.json, which still protects a nested one", async () => {
+		await tier2(crew('["package.json"]'), "web/package.json");
+		// `**/` also matches no folder, so the root package.json needs both entries too.
+		await tier2(crew('["package.json"]'), "package.json");
+		await allowed(crew(pkg), "web/package.json");
+		await tier2(crew('["**/package.json"]'), "package.json");
+		await tier2(crew('["migrations/**"]'), "supabase/migrations/001.sql");
+		// Not a DEFAULT_TIER2 entry: ignored, even though it would match.
+		await tier2(crew('["*.json", "**", "package.*"]'), "package.json");
+	});
+	test("the gate's own entries and .git can never be excluded", async () => {
+		const all = JSON.stringify(["risk-map.yml", ".pi/**", "**/product-pack.yml", ".git", ".git/**", "**/.git/**"]);
+		for (const p of [".pi/x", ".pi/settings.json", "product-pack.yml", "apps/web/product-pack.yml"]) await tier2(crew(all), p);
+		for (const p of ["risk-map.yml", ".git/hooks/pre-commit"]) assert.equal((await gateIn(crew(all), write(p), c))?.block, true, p);
+	});
+	test("a person session ignores the variable", async () => {
+		for (const p of ["package.json", ".env"]) {
+			assert.match((await gateIn({ CREW_TIER2_EXCLUDE: JSON.stringify(["package.json", "**/package.json", ".env*", "**/.env*"]) }, write(p), c))?.reason ?? "", /Tier 2/, p);
+		}
+		assert.match((await gateIn({ CREW_TIER2_EXCLUDE: pkg }, bash(sed("package.json")), c))?.reason ?? "", /Tier 2/);
+	});
+	test("a repo with a risk-map.yml ignores it", async () => {
+		// The suite's `proj` has a map that lists package.json; `bare` gets one that does not.
+		await tier2(crew(pkg), "package.json", ctx);
+		writeFileSync(join(bare, "risk-map.yml"), 'tier2:\n  - "src/payments/**"\n');
+		try {
+			await allowed(crew(undefined), "package.json");
+			await tier2(crew('["src/payments/**", "**/payments/**"]'), "src/payments/a.ts");
+		} finally {
+			rmSync(join(bare, "risk-map.yml"));
+		}
+	});
+	test("bad JSON or not an array: no excludes", async () => {
+		for (const raw of ["not json", '"package.json"', '{"a":"package.json"}', "[]", "", "null"]) await tier2(crew(raw), "package.json");
+	});
+	test("entries are trimmed; non-strings, empty and oversized entries are dropped, the rest apply; at most 100", async () => {
+		await allowed(crew(JSON.stringify([1, null, "", {}, `package.json${" x".repeat(100)}`, " package.json ", "\t**/package.json\n"])), "package.json");
+		await tier2(crew(JSON.stringify([...Array.from({ length: 99 }, (_, i) => `g${i}/**`), "package.json", "**/package.json"])), "package.json");
+		await allowed(crew(JSON.stringify([...Array.from({ length: 98 }, (_, i) => `g${i}/**`), "package.json", "**/package.json"])), "package.json");
+	});
+	test("CREW_TIER2_GLOBS adds back what an exclude removed (the lists add up)", async () => {
+		await tier2(crew(pkg, { CREW_TIER2_GLOBS: '["package.json"]' }), "package.json");
+		await allowed(crew(pkg, { CREW_TIER2_GLOBS: '["package.json"]' }), "web/package.json");
+		await tier2(crew('["**/auth/**"]', { CREW_TIER2_GLOBS: '["src/auth/**"]' }), "src/auth/x.ts");
+		await allowed(crew('["**/auth/**"]', { CREW_TIER2_GLOBS: '["src/auth/**"]' }), "lib/auth/x.ts");
+	});
 });
 
 describe("crew state: forms the shell expands (security review)", () => {

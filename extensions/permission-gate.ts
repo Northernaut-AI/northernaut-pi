@@ -16,6 +16,7 @@
  *   6. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
+ *   For crew roles with no map, CREW_TIER2_EXCLUDE removes exact default entries (never the gate's own), for bash too.
  *
  * Fails closed: no UI (print/JSON mode, crew steps) -> anything that would ask is blocked.
  */
@@ -63,7 +64,8 @@ export default function (pi: ExtensionAPI) {
 		if (state) {
 			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job and run files): ${event.toolName}: ${state}` };
 		}
-		const extraTier2 = role ? parseTier2Globs(process.env.CREW_TIER2_GLOBS) : [];
+		// Person sessions never read crew's Tier 2 changes. A bad CREW_TIER2_EXCLUDE parses to [] (no excludes).
+		const extraTier2 = role ? { add: parseTier2Globs(process.env.CREW_TIER2_GLOBS), exclude: parseTier2Globs(process.env.CREW_TIER2_EXCLUDE) } : [];
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
 			if (role && isOutbound(command)) {

@@ -107,6 +107,18 @@ describe("permission gate inside real Pi 1.5.0", () => {
 		assert.ok(!existsSync(join(proj, ".git", "hooks", "pre-commit")));
 	});
 
+	test("CREW_TIER2_EXCLUDE lets a crew step write package.json, but never .pi/", (t) => {
+		if (!needPi(t)) return;
+		const env = { CREW_TIER2_EXCLUDE: JSON.stringify(["package.json", "**/package.json", ".pi/**"]) };
+		const ok = runTool("write", { path: "package.json", content: "{}\n" }, env);
+		assert.equal(ok.end.isError, false, ok.text);
+		assert.ok(existsSync(join(ok.proj, "package.json")));
+		const { end, proj, text } = runTool("write", { path: ".pi/x", content: "x" }, env);
+		assert.equal(end.isError, true);
+		assert.match(text, GATE_BLOCK);
+		assert.ok(!existsSync(join(proj, ".pi", "x")));
+	});
+
 	test("headless gate blocks a write into @.git/hooks (Pi strips the @)", (t) => {
 		if (!needPi(t)) return;
 		const { end, proj, text } = runTool("write", { path: "@.git/hooks/pre-commit", content: "#!/bin/sh\necho pwned\n" });
