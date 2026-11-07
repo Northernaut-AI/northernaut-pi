@@ -39,8 +39,8 @@ With `CREW_SANDBOX` (name of a running Docker container) and `CREW_SANDBOX_ROOT`
 
 | Folder | What | Phase |
 | --- | --- | --- |
-| `skills/` | planner, researcher, reproducer, fixer, reviewer, release, writer, doc-adr | 1 (done) |
-| `prompts/` | /plan, /research, /reproduce, /fix, /review, /release | 1 (done) |
+| `skills/` | planner, researcher, reproducer, fixer, implementer, reviewer, release, writer, doc-adr, ui-expert | 1 (done) |
+| `prompts/` | /plan, /research, /reproduce, /fix, /implement, /review, /release | 1 (done) |
 | `extensions/` | `permission-gate`, `jev-router` (`northernaut/auto`), `sandbox-bash`; pure logic in `extensions/lib/` | 2 (done) |
 | `evals/` | 50-example Jev test and results | 2 (done) |
 | `skills/quality`, `prompts/quality.md` | /quality: 12-point checklist score (max 60) | 3 (done) |
