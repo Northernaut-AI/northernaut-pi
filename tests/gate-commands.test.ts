@@ -118,10 +118,13 @@ describe("gate handler behaviour (review round 2)", () => {
 	test("crew role: every person-only command is refused after an environment prefix or a wrapper's option value", () => {
 		const subs = ["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel", "bench", "precedents"];
 		for (const sub of subs) {
-			for (const prefix of ["X= ", "X=1 ", "env -u CREW_ROLE ", "env --unset CREW_ROLE ", "env -i ", "env -C /x ", "env -i -u CREW_ROLE X= ", "sudo -u x ", "nice -n 5 ", "exec -a x "]) {
+			for (const prefix of ["X= ", "X=1 ", "env -u CREW_ROLE ", "env --unset CREW_ROLE ", "env -i ", "env -C /x ", "env -i -u CREW_ROLE X= ", "sudo -u x ", "nice -n 5 ", "exec -a x ", "xargs -I {} ", "xargs -n 1 ", "xargs -L 1 ", "xargs -P 4 ", "xargs -a f ", "time -o f ", "/usr/bin/time -f %e ", "env -S "]) {
 				assert.equal(isOutbound(`${prefix}crew ${sub}`), true, `${prefix}crew ${sub}`);
 			}
+			// env -S splits its value into the command line, also when the value is written onto the option.
+			for (const c of [`env -S 'crew ${sub}'`, `env -S"crew ${sub}"`, `env -Screw ${sub}`, `env -iS'crew ${sub}'`, `env --split-string='crew ${sub}'`, `X=1 env -S'crew ${sub} x'`]) assert.equal(isOutbound(c), true, c);
 		}
+		for (const c of ["xargs -I {} ls", "time -o f npm test", "env -S 'npm test'", "env -Snpm test", "sort -S 50% x", "git log -Screw", "xargs -n 1 echo bench"]) assert.equal(isOutbound(c), false, c);
 	});
 	test("crew role: crew's own state is off limits to every tool", async () => {
 		process.env.CREW_ROLE = "worker";

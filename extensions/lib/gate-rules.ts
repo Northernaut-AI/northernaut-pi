@@ -651,8 +651,11 @@ const GH_WRITE_VERBS = new Set([
 	"cancel", "rerun", "enable", "disable", "ready", "revert", "update-branch",
 ]);
 const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice"]);
-/** A wrapper's options whose value is the next word. */
-const WRAPPER_VALUE_OPTS: Record<string, string[]> = { env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n"], exec: ["-a"] };
+/** A wrapper's options whose value is the next word. env's `-S` is not one: its value is the command line (isOutbound splits it). */
+const WRAPPER_VALUE_OPTS: Record<string, string[]> = {
+	env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n"], exec: ["-a"], time: ["-o", "-f", "--output", "--format"],
+	xargs: ["-I", "-n", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"],
+};
 /** Shell keywords and builtins that come before the real command word (`{ cd; }`, `if :; then cd; fi`, `builtin cd`). */
 const KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "case", "esac", "in", "builtin", "coproc", "time", "exec", "nohup", "env", "command", "function", "select", "[[", "]]"]);
 /** crew commands that act for a person (approve, merge, push, start, spend, remove their answers): a crew step must never run them. */
@@ -756,6 +759,10 @@ export function isOutbound(command: string, depth = 0): boolean {
 		if (segmentIsOutbound(words)) return true;
 		// A quoted script passed to another shell (bash -c "git push"): check it too.
 		if (depth < 2 && words.some((w) => /\s/.test(w) && isOutbound(w, depth + 1))) return true;
+		// env's split string written onto its option (`env -S'crew bench'`, `env -iScrew bench`, `--split-string=...`) is the command line.
+		const e = words.findIndex((w) => commandName(w) === "env");
+		const k = e < 0 ? -1 : words.findIndex((w, j) => j > e && /^(-[A-Za-z]*S|--split-string=)./.test(w));
+		if (depth < 2 && k >= 0 && isOutbound([words[k].replace(/^(-[A-Za-z]*S|--split-string=)/, ""), ...words.slice(k + 1)].join(" "), depth + 1)) return true;
 	}
 	return false;
 }
