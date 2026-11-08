@@ -334,3 +334,15 @@ describe("the gate: what cannot be checked is asked about, never sent to Jev (re
 		assert.deepEqual([verdict, asked], [undefined, ["grep -R foo src"]]);
 	});
 });
+
+describe("a thread's root and cwd links lead anywhere too (review round 2)", () => {
+	test("/proc/<pid>/task/<tid>/root and cwd, in the shared text rule", () => {
+		for (const c of ["cat /proc/self/task/1/root/pr?c/self/e*", "cat /proc/1/task/*/root/pr?c/1/e*", "cat /proc/1/task/1/cwd/x/e*", "cat /proc/self/task/1/root/pr?c/self/task/1/root/pr?c/self/e*"]) {
+			assert.equal(readsEnvironmentFile(c), true, c);
+			assert.equal(readsEnvironment(c), true, c);
+			assert.equal(isReadOnly(c, proj, true), false, c);
+		}
+		assert.equal(readsEnvironmentFile("cat /proc/self/task/1/status"), false);
+		assert.equal(readsEnvironmentFile("ls /proc/self/task/1/root/etc"), false);
+	});
+});

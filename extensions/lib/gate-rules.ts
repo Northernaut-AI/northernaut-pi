@@ -1401,7 +1401,7 @@ export function readsEnvironmentFile(command: string): boolean {
 /**
  * Whether absolute path `p`, globs and `..` included, can name `/proc/<pid>/environ` or `/proc/<pid>/task/<tid>/environ`. It also follows
  * the links that lead there, each tried as a plain folder too: `/dev/fd` (to `/proc/self/fd`) and `/proc/<pid>/root` (to `/`); after
- * `/proc/<pid>/cwd` (anywhere) a last part that may be `environ` counts. Past 5000 steps, all tries together, it counts (fails closed).
+ * `/proc/<pid>/cwd` (anywhere) a last part that may be `environ` counts. A thread's `root` and `cwd` (`/proc/<pid>/task/<tid>/root`) too. Past 5000 steps, all tries together, it counts (fails closed).
  */
 function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] = [], steps = { left: 5000 }): boolean {
 	const is = (seg: string | undefined, name: string) => seg !== undefined && globMatcher(seg, true).test(name);
@@ -1411,8 +1411,10 @@ function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] 
 		else if (segs[i] && segs[i] !== ".") s = [...s, segs[i]];
 		else continue;
 		if (s.length === 2 && is(s[0], "dev") && is(s[1], "fd") && mayBeEnvironFile(p, segs, i + 1, ["proc", "self", "fd"], steps)) return true;
-		if (s.length === 3 && is(s[0], "proc") && is(s[2], "root") && mayBeEnvironFile(p, segs, i + 1, [], steps)) return true;
-		if (s.length === 3 && is(s[0], "proc") && is(s[2], "cwd") && is(segs.at(-1), "environ")) return true;
+		// `/proc/<pid>/root` and `cwd`, also a thread's (`/proc/<pid>/task/<tid>/root`).
+		const link = is(s[0], "proc") && (s.length === 3 || (s.length === 5 && is(s[2], "task"))) ? s.at(-1) : undefined;
+		if (is(link, "root") && mayBeEnvironFile(p, segs, i + 1, [], steps)) return true;
+		if (is(link, "cwd") && is(segs.at(-1), "environ")) return true;
 	}
 	return is(s[0], "proc") && is(s.at(-1), "environ") && (s.length === 3 || (s.length === 5 && is(s[2], "task")));
 }
