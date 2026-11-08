@@ -291,7 +291,7 @@ function xxdWrites(args: string[]): boolean {
 		if (a === "--") return args.length - i - 1 > 1;
 		if (a === "-" || !a.startsWith("-")) return args.length - i > 1;
 		if (/^--?r/i.test(a)) return true; // also `-R` (colour, takes a value): refused rather than parsed
-		if (/^--?(c|cols|g|groupsize|l|len|n|name|o|s|seek)$/.test(a)) i++;
+		if (/^--?(c|cols|g|groupsize|l|len|n|name|s|seek)$/.test(a)) i++; // `-o` never gets here: WRITING_OPTIONS refuses it
 	}
 	return false;
 }
