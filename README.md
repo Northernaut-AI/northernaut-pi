@@ -30,6 +30,7 @@ For crew roles (`CREW_ROLE` set) the gate always blocks these, by any tool:
 | crew's person-only commands | `crew merge`, `crew approve`, `crew run` and the rest, also through `node .../crew/src/cli.ts` or `npx` |
 | crew's own state | all of the crew home (`CREW_HOME`, and `~/.crew`) except `worktrees/` and `trials/` |
 | A read-only command that names a path outside the project | `cat ../x`, `ls ~`, `grep -f/etc/x`, a `cd` with no target |
+| A command that reads the process environment, unless granted exactly or listed in `CREW_ALLOWED_COMMANDS` | `env`, `printenv`, `export -p`, `cat /proc/self/environ`, `node -p process.env`, `echo set \| sh`: the plain `Unchecked command` refusal, never Jev (a person session is asked; ADR 0007) |
 
 How paths are found: each path is resolved against the working folder and through symlinks. Each word of a shell command (and its `x=` and `-x` values) is resolved against the folder it runs in, after brace and glob expansion, with `..` walked as the kernel does and `cd` followed, also after keywords such as `{`, `if`, `then` and `builtin`. So `../../panel/token` from a job worktree, `cd ../.. && cat panel/token` and `cat ~/.cre?/panel/token` are blocked.
 

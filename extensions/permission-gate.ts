@@ -13,7 +13,9 @@
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
  *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
- *   6. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
+ *   6. a command that reads the process environment (`readsEnvironment`: env, printenv, /proc/self/environ, process.env...):
+ *      ask, never Jev, which rates printing a secret as safe. With no UI that is the plain unchecked refusal a person may grant.
+ *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
  *   For crew roles with no map, CREW_TIER2_EXCLUDE removes exact default entries (never the gate's own), for bash too.
@@ -22,7 +24,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, readsEnvironment, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -84,6 +86,7 @@ export default function (pi: ExtensionAPI) {
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
+			if (readsEnvironment(command)) return ask(ctx, "Unchecked command", command);
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);

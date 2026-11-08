@@ -5,8 +5,10 @@ All notable changes. Newest first. Versions follow SemVer.
 ## [Unreleased]
 ### Added
 - `evals/jev-commands.json` (50 labelled commands) and `evals/run-jev-commands.js`: the gate's own Jev question, with false alarms and misses at thresholds 0.1 to 0.5. A test keeps the question equal to the gate's (#38).
+- Permission gate: a command that reads the process environment (`env`, `printenv`, `set`, `export -p`, `declare -x`, `compgen -e`, `ps e`, `cat /proc/self/environ`, `jq env`, PowerShell `env:`, `node -p process.env`, `python -c 'import os; print(os.environ)'`, a shell fed on stdin, and the same after `sudo`, `xargs`, `sh -c` and other wrappers) never goes to Jev, which rates printing a secret as safe. It is asked about after the exact grants and the allowed list: with no UI (crew steps) that is the plain `Unchecked command` refusal, which crew's park-and-ask can grant. `readsEnvironment` in `gate-rules.ts` is crew's `readsEnv` (crew #205), so both repos share one rule; commands over 20 000 characters and commands it cannot read count as readers (ADR 0007, #41).
 - `evals/jev-crew.json`: 20 prompts from real crew issue titles. `run-jev-50.js` scores both sets and reports each set apart (#39).
 ### Changed
+- `tests/repo-hygiene.test.ts`: `gate-rules.ts` may have up to 1090 lines (was 930) for `readsEnvironment`, which must live in that file because crew copies it alone into a Claude Code step (ADR 0007).
 - `northernaut/auto` rates every new user message, not only the first, and only ever moves up a level. Once Jev calls a message risky, the session thinks at least at `high` (ADR 0006, #37).
 
 ## [0.4.0] - 2026-11-07
