@@ -2,6 +2,13 @@
 
 All notable changes. Newest first. Versions follow SemVer.
 
+## [Unreleased]
+### Added
+- `evals/jev-commands.json` (50 labelled commands) and `evals/run-jev-commands.js`: the gate's own Jev question, with false alarms and misses at thresholds 0.1 to 0.5. A test keeps the question equal to the gate's (#38).
+- `evals/jev-crew.json`: 20 prompts from real crew issue titles. `run-jev-50.js` scores both sets and reports each set apart (#39).
+### Changed
+- `northernaut/auto` rates every new user message, not only the first, and only ever moves up a level. Once Jev calls a message risky, the session thinks at least at `high` (ADR 0006, #37).
+
 ## [0.4.0] - 2026-11-07
 ### Added
 - `implementer` skill and `/implement` prompt: builds an approved plan step by step, test first, with the command and result for each step. For feature work; the fixer stays for bugs (#25).
