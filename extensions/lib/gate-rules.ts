@@ -136,6 +136,8 @@ function isSingleReadOnly(command: string): boolean {
 	// `printf -v NAME` sets a shell variable that later parts use (`printf -v PATH bin; ls` runs ./bin/ls). The other READ_ONLY
 	// commands change no shell state, and a part that starts with `NAME=value` or a builtin such as `export` never matches READ_ONLY.
 	if (/^\s*printf\s/i.test(command) && shellWords(command).some((w) => /^-[^-]*v/.test(w))) return false;
+	// `rg -z` (`--search-zip`, or `z` among short flags) runs a decompressor program on each file.
+	if (/^\s*rg\s/i.test(command) && shellWords(command).some((w) => w === "--search-zip" || /^-[^-]*z/.test(w))) return false;
 	// Also with quotes dropped, as the program gets it: `git diff '--output=package.json'` writes the file.
 	if ([command, shellWords(command).join(" ")].some((c) => WRITING_OPTIONS.test(c) || abbreviatesRunsProgram(c))) return false;
 	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);

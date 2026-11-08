@@ -62,6 +62,12 @@ describe("isReadOnly (skips Jev)", () => {
 	}
 });
 
+describe("isReadOnly: rg -z runs a decompressor", () => {
+	for (const cmd of ["rg -z foo", "rg --search-zip foo", "rg -iz foo", "rg -zi foo", "rg '-z' foo", "RG -z foo"]) test(`not read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), false));
+	test("not read-only in a compound either", () => assert.equal(isReadOnly("ls && rg -z foo", undefined, undefined, true), false));
+	for (const cmd of ["rg -i foo", "rg -e z foo", "rg --no-search-zip foo", "grep -z foo a"]) test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
+});
+
 describe("isReadOnly: read-only compound commands (#42)", () => {
 	// A project folder with a space in its name, as Windows user folders often have; a link inside it that points out.
 	const proj = mkdtempSync(join(tmpdir(), "A B-"));
