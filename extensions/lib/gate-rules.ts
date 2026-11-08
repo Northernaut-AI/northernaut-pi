@@ -59,12 +59,12 @@ const UNICODE_QUOTES = /[\u2018-\u201F\u2032-\u2037\uFF02\uFF07]/;
 
 /**
  * True for a plainly read-only command: one with no shell syntax or writing options. For `bash` only, also parts joined by `&&`, `||`,
- * `;` or `|` that are each such a command or `cd <path>` to the project root itself (`cwd`, by real path; without `cwd` a `cd` is not
+ * `;` or `|` that are each such a command or `cd <path>` to the project root itself (`isProjectRoot`; without `cwd` a `cd` is not
  * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, newlines, `&`, `|&` and every redirection but `2>&1` and
  * `2>/dev/null` keep a command from being read-only (#42). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before.
  */
-export function isReadOnly(command: string, cwd?: string, fsr = new RealPaths(), bash = false): boolean {
+export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform): boolean {
 	if (UNICODE_QUOTES.test(command)) return false;
 	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
@@ -73,18 +73,23 @@ export function isReadOnly(command: string, cwd?: string, fsr = new RealPaths(),
 		const words = shellWords(part);
 		if (words[0] !== "cd") {
 			if (!isSingleReadOnly(part)) return false;
-		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], fsr)) return false;
+		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], platform)) return false;
 	}
 	return true;
 }
 
 /**
- * Whether a `cd` target is the project root itself, by real path (case-insensitive on win32): Claude Code's `cd "<project>" &&`. Not a
- * subfolder, which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`).
+ * Whether a `cd` target (a shell word, quotes removed) is the project root itself: Claude Code's `cd "<project>" &&`. Not a subfolder,
+ * which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`). No path transform: the
+ * word is `.`, `./`, or `cwd` as given; on win32 also with `\` and `/` swapped, in any case, or as git-bash's `/c/...`. A word with `@`,
+ * `~`, a leading `-`, `file:`, a glob or brace, `$`, a character outside printable ASCII, a `..` segment, or a segment that ends in a
+ * dot or space never is (bash, Pi and Windows each read those their own way).
  */
-function isProjectRoot(cwd: string, target: string, fsr: RealPaths): boolean {
-	const [to, root] = [resolve(cwd, piPath(target)), resolve(cwd)].map((p) => fsr.real(p));
-	return fsr.platform === "win32" ? to.toLowerCase() === root.toLowerCase() : to === root;
+function isProjectRoot(cwd: string, target: string, platform: NodeJS.Platform): boolean {
+	if (target === "." || target === "./") return true;
+	if (/[@~$*?[\]{}]|file:|^-|[^\x20-\x7e]|(^|[\\/])\.\.([\\/]|$)|[. ]([\\/]|$)/i.test(target)) return false;
+	const win = (p: string) => p.replace(/\\/g, "/").replace(/^\/([a-z])(?=\/|$)/i, "$1:").toLowerCase();
+	return platform === "win32" ? win(target) === win(cwd) : target === cwd;
 }
 
 /** `command` with the text inside single quotes, which the shell keeps literal, as `_`. */

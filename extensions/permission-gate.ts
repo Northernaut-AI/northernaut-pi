@@ -79,7 +79,7 @@ export default function (pi: ExtensionAPI) {
 			let tier2: string[];
 			try {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
-				readOnly = !outside.length && isReadOnly(command, ctx.cwd, fsr, event.toolName === "bash");
+				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash");
 				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
