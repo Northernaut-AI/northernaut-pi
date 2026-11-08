@@ -68,9 +68,9 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
  * ASCII and tab (NOT_PLAIN), quoted or not (#42). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before. For every tool, a command that names a process's environment file never is (`readsEnvironmentFile`, #43).
  */
-export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform): boolean {
+export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths()): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command)) return false;
-	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command);
+	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !(cwd && readsLinkedEnviron(cwd, command, fsr));
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
 	for (const part of parts) {
@@ -79,7 +79,37 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 			if (!isSingleReadOnly(part)) return false;
 		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], platform)) return false;
 	}
-	return true;
+	return !(cwd && parts.some((part) => readsLinkedEnviron(cwd, part, fsr)));
+}
+
+/** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not). */
+const READS_FILES = /^(cat|type|head|tail|grep|rg|wc)$/i;
+
+/** Whether a read-only part's file words lead, through a symlink, to an environment file, or cannot be followed (fails closed). */
+function readsLinkedEnviron(cwd: string, part: string, fsr: RealPaths): boolean {
+	const words = shellWords(part);
+	return READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined;
+}
+
+/**
+ * Where `words` (globs expanded), resolved from `cwd` through every symlink (`fsr`), lead: `environ` when one is a process's environment
+ * file (a link in the project, `x -> /proc/self/environ`, is not in the text); `unresolved` for a link that cannot be resolved (dangling,
+ * a loop); `unchecked` for a glob too large to expand or a resolver over its budget. The gate treats `environ` as an environment reader (#43).
+ */
+export function environFileLink(cwd: string, words: string[], fsr = new RealPaths()): "environ" | "unresolved" | "unchecked" | undefined {
+	let found: "unresolved" | undefined;
+	try {
+		for (const v of words.flatMap(wordValues)) {
+			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
+				const real = fsr.real(resolve(cwd, p));
+				if (mayBeEnvironFile(real.replace(/\\/g, "/"))) return "environ";
+				if ([...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep))) found = "unresolved";
+			}
+		}
+	} catch {
+		return "unchecked"; // too many matches, or over the resolver's budget
+	}
+	return found;
 }
 
 /**
@@ -324,6 +354,8 @@ export const FS_BUDGET = 500;
  */
 export class RealPaths {
 	calls = 0;
+	/** Links that could not be resolved (dangling, a loop): `real()` stops at them. */
+	readonly unresolved = new Set<string>();
 	private lists = new Map<string, { byName: Map<string, Dirent>; folded: Set<string> } | undefined>();
 	private steps = new Map<string, string | undefined>();
 	readonly budget: number;
@@ -388,6 +420,11 @@ export class RealPaths {
 		if (!list) return this.realpath(key);
 		const entry = list.byName.get(name);
 		// A link, a junction (listed as a link on Windows) or anything unusual: ask where it really points.
+		if (entry?.isSymbolicLink()) {
+			const real = this.realpath(key);
+			if (real === undefined) this.unresolved.add(key);
+			return real;
+		}
 		if (entry) return entry.isDirectory() || entry.isFile() ? key : this.realpath(key);
 		if (this.platform === "linux") return undefined;
 		// Elsewhere the OS may open a name the folder lists differently: another case, another Unicode normalization (APFS),

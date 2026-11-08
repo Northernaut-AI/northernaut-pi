@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -32,11 +32,11 @@ const NOT_READERS = ["npm test", "node --test 2>&1 | tail -15", "node --test 2>&
 	"git commit -m \"Set the timeout\"", "npm test -- --grep \"env check\"", "cat README.md | grep -i set", "go env", "grep -rn env src", "echo set", "git log --grep=printenv", "cat x | node script.js", "timeout 60 npm test", "sudo -n true"];
 
 /** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
-async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}) {
+async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}, cwd = proj) {
 	const asked: string[] = [];
 	const jev = {};
 	const ctx = {
-		cwd: proj,
+		cwd,
 		hasUI: opts.ui !== undefined,
 		ui: { select: async () => opts.ui },
 		signal: undefined,
@@ -155,5 +155,48 @@ describe("a process's environment file is an environment reader and never read-o
 			assert.deepEqual(no.asked, [], c);
 		}
 		assert.equal((await gateWith("cat /proc/cpuinfo", {})).verdict, undefined, "still read-only");
+	});
+});
+
+/** #43: a link in the project that leads to an environment file. Links only: nothing here reads a real environ file. */
+describe("a read-only command's file words are resolved through symlinks (#43)", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+	const links = mkdtempSync(join(tmpdir(), "gate-env-links-"));
+	after(() => rmSync(links, { recursive: true, force: true }));
+	mkdirSync(join(links, "src"));
+	writeFileSync(join(links, "README.md"), "hi\n");
+	symlinkSync("/proc/self/environ", join(links, "x"));
+	symlinkSync("/proc/thread-self", join(links, "t"));
+	symlinkSync("/nonexistent/gate-env-links", join(links, "dangling"));
+	symlinkSync("loop2", join(links, "loop1"));
+	symlinkSync("loop1", join(links, "loop2"));
+	symlinkSync("README.md", join(links, "readme-link"));
+	test("a link to an environment file, a folder link that leads to one, a glob that matches one: not read-only", () => {
+		for (const c of ["cat x", "head -c 100 x", "grep -f x foo", "grep --file=x foo", "cat t/environ", "cat t/env*", "cat *", "cat README.md && cat x", "cd . && tail x"]) {
+			assert.equal(isReadOnly(c, links, true), false, c);
+			assert.equal(isReadOnly(c, links, false), false, c);
+		}
+	});
+	test("a link that cannot be resolved (dangling, a loop): not read-only (fails closed)", () => {
+		for (const c of ["cat dangling", "cat loop1", "head loop2", "wc -l dangling"]) assert.equal(isReadOnly(c, links, true), false, c);
+	});
+	test("plain files, a link to a plain file, a missing file and a folder: still read-only", () => {
+		for (const c of ["cat README.md", "cat readme-link", "cat missing.txt", "ls src", "ls", "git status", "cat /proc/cpuinfo", "cat src/*", "ls x", "ls *", "ls dangling"]) {
+			assert.equal(isReadOnly(c, links, true), true, c);
+			assert.equal(isReadOnly(c, links, false), true, c);
+		}
+		assert.equal(isReadOnly("cat x"), true, "without a cwd nothing is resolved, as before");
+	});
+	test("the gate: an environment reader, never Jev, also when the command is not read-only; a crew step is refused", async () => {
+		for (const c of ["cat x", "less x", "cat x | base64", "xxd t/environ", "strings ./x"]) {
+			const person = await gateWith(c, {}, {}, links);
+			assert.equal(person.verdict?.block, true, c);
+			assert.deepEqual(person.asked, [], c);
+			const crew = await gateWith(c, { CREW_ROLE: "worker" }, {}, links);
+			assert.equal(crew.verdict?.block, true, c);
+			assert.deepEqual(crew.asked, [], c);
+		}
+		assert.equal((await gateWith("less x", {}, {}, links)).verdict?.reason, "Unchecked command (blocked: no UI to confirm): less x");
+		const other = await gateWith("node build.js README.md", {}, { rating: 0 }, links);
+		assert.deepEqual([other.verdict, other.asked], [undefined, ["node build.js README.md"]], "no link: Jev as before");
 	});
 });

@@ -14,7 +14,8 @@
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
  *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
- *   6. a command that reads the process environment (`readsEnvironment`: env, printenv, /proc/self/environ, process.env...):
+ *   6. a command that reads the process environment (`readsEnvironment`: env, printenv, /proc/self/environ, process.env..., and a
+ *      word that leads there through a symlink, `environFileLink`):
  *      ask, never Jev, which rates printing a secret as safe. With no UI that is the plain unchecked refusal a person may grant.
  *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
@@ -25,7 +26,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, readsEnvironment, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, readsEnvironment, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -80,7 +81,7 @@ export default function (pi: ExtensionAPI) {
 			let tier2: string[];
 			try {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
-				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash");
+				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash", process.platform, fsr);
 				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
@@ -89,7 +90,8 @@ export default function (pi: ExtensionAPI) {
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
-			if (readsEnvironment(command)) return ask(ctx, "Unchecked command", command);
+			// Also a word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text.
+			if (readsEnvironment(command) || environFileLink(ctx.cwd, shellSegments(command).flatMap((w) => w.slice(1)), fsr) === "environ") return ask(ctx, "Unchecked command", command);
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);
