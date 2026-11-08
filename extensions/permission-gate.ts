@@ -8,8 +8,8 @@
  * - bash/powershell, in this order:
  *   1. crew roles may never send work outside (git push, gh pr create, curl POST, crew merge...): blocked.
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
- *   3. a plainly read-only command (no shell syntax, no writing options): allowed. For crew roles only when it names
- *      no path outside the project.
+ *   3. a plainly read-only command (no shell syntax, no writing options), or read-only parts joined by &&, ||, ; or |,
+ *      with `cd` into the project, 2>&1 and 2>/dev/null allowed: allowed. For crew roles only when it names no path outside the project.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
  *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
@@ -75,14 +75,16 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
 			let outside: string[];
+			let readOnly: boolean;
 			let tier2: string[];
 			try {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
-				tier2 = isReadOnly(command) && !outside.length ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
+				readOnly = !outside.length && isReadOnly(command, ctx.cwd, fsr);
+				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
 			}
-			if (isReadOnly(command) && !outside.length) return undefined;
+			if (readOnly) return undefined;
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;

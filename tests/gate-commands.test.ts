@@ -444,6 +444,23 @@ describe("crew roles: a read-only command that leaves the project is not allowed
 	}
 });
 
+describe("read-only compound commands skip the Tier 2 check (#42)", () => {
+	const cd = `cd "${proj.replace(/\\/g, "/")}" && ls && cat package.json`;
+	for (const env of [{ CREW_ROLE: "worker" }, {}]) {
+		const who = env.CREW_ROLE ? "crew" : "person";
+		test(`${who}: ${cd} is allowed (package.json is only read)`, async () => assert.equal(await gateIn(env, bash(cd)), undefined));
+		test(`${who}: cd . && cat package.json, git status; git diff --stat are allowed`, async () => {
+			for (const cmd of ["cd . && cat package.json", "git status; git diff --stat", "ls && head -5 package.json | wc -l", "git log 2>/dev/null | head", "git status 2>&1 | tail -3"]) assert.equal(await gateIn(env, bash(cmd)), undefined, cmd);
+		});
+		test(`${who}: a write, an outside cd, a second command or a substitution still asks`, async () => {
+			assert.match((await gateIn(env, bash("cat package.json > x")))?.reason ?? "", /Tier 2/);
+			assert.match((await gateIn(env, bash("cd .. && cat y")))?.reason ?? "", /outside the project/);
+			assert.match((await gateIn(env, bash("cat a && rm b")))?.reason ?? "", /Jev unavailable/);
+			assert.equal((await gateIn(env, bash("echo $(cat package.json)")))?.block, true);
+		});
+	}
+});
+
 describe("exact grants (CREW_GRANTED_COMMANDS)", () => {
 	const GRANTS = JSON.stringify(["node build.js", "  node a.js\nnode b.js  ", "rm -rf dist", "git push origin x", "sed -i s/a/b/ package.json", "cat ../../panel/token", "cat ~/.crew/lists/l1.json"]);
 	const crew = { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: GRANTS };

@@ -41,6 +41,8 @@ What the gate cannot follow, it blocks:
 - a `~user`, `~+`, `~-` or `~N` word
 - more than 64 brace words or 5000 glob matches, a command over 50 000 characters, or one that needs more than 500 file-system calls (each folder is listed once per tool call)
 
+Read-only commands run with no Tier 2 check and no Jev: `ls`, `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `echo`, listing `git` commands and the like, with no shell syntax or writing option. Read-only parts joined by `&&`, `||`, `;` or `|` count too, and so does `cd <path>` into a folder inside the project, so `cd "<project>" && ls && cat package.json` runs. Only `2>&1` and `2>/dev/null` may redirect; `$`, backticks, subshells, `&` and here-documents make a command not read-only. See `docs/adr/0007-env-readers-and-compound-reads.md`.
+
 Not caught: paths built at run time and dangling symlinks. That relies on Jev and the sandbox. See `docs/adr/0003-crew-state-grants-tier2-globs.md`.
 
 In headless CI nobody can answer the gate and Jev may be unavailable, so it fails closed. crew passes the product's own commands (`product-pack.yml` `commands.*`, plus the test command it resolved) as `CREW_ALLOWED_COMMANDS`, a JSON array. With `CREW_ROLE` set, the gate allows a command that exactly equals one of them (trimmed), or one followed by plain arguments: whitespace-separated words of `A-Z a-z 0-9 _ . , : = / + -` only (no quotes, `$`, `%`, `@`, globs, backslashes or operators), e.g. `npm test -- tests/totals.test.ts`. Outbound, dangerous and Tier 2 path checks run first and still block. Absent or malformed JSON means no allowlist; without `CREW_ROLE` the variable is ignored. `product-pack.yml` is always Tier 2, and so is anything inside a `.git` folder (or a worktree's `.git` file), at any depth.

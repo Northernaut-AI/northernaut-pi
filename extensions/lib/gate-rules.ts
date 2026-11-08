@@ -42,18 +42,71 @@ const abbreviatesRunsProgram = (command: string) =>
 		return name.length > 2 && name.startsWith("--") && RUNS_PROGRAM.some((o) => o.startsWith(name));
 	});
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|view|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|view|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
 }
 
-/** True only for a single, plainly read-only command with no shell syntax or writing options. */
 /** `git branch` and `git remote` are read-only only in their listing forms. */
 const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/i;
 const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/i;
+/** The only redirections a read-only command may have: `2>&1` and `2>/dev/null`, each a word of its own. */
+const HARMLESS_REDIRECT = /(?<=\s)2>(&1|\s*\/dev\/null)(?=[\s;&|]|$)/g;
 
-export function isReadOnly(command: string): boolean {
+/**
+ * True for a plainly read-only command: one with no shell syntax or writing options, or parts joined by `&&`, `||`, `;` or `|` that are
+ * each such a command or `cd <path>` into a folder inside the project (`cwd`, through symlinks; without `cwd` a `cd` is not read-only).
+ * After a `cd`, the later parts may name no path outside the folder it went to. `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, newlines,
+ * `&`, `|&` and every other redirection keep a command from being read-only (#42).
+ */
+export function isReadOnly(command: string, cwd?: string, fsr = new RealPaths()): boolean {
+	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
+	if (!parts) return false;
+	let dir = cwd;
+	for (const part of parts) {
+		const words = shellWords(part);
+		if (words[0] !== "cd") {
+			if (!isSingleReadOnly(part) || (dir && dir !== cwd && outsidePathsInCommand(dir, part, fsr).length)) return false;
+			continue;
+		}
+		// One target: no options (`cd -`, `cd -P`), no `~`, no glob.
+		if (!cwd || words.length !== 2 || /^[-~]|[*?[]/.test(words[1])) return false;
+		const to = resolve(dir ?? cwd, piPath(words[1]));
+		if (candidatePaths(cwd, to, fsr).some((c) => c.outside)) return false;
+		dir = to;
+	}
+	return true;
+}
+
+/** A command's parts at `&&`, `||`, `;` and `|` outside quotes; undefined for an empty part, `&`, `|&`, an open quote or other syntax. */
+function readOnlyParts(command: string): string[] | undefined {
+	const parts: string[] = [];
+	let cur = "";
+	let quote = "";
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		// Rejected even inside quotes, as before: `$` and backticks still run inside double quotes.
+		if (/[\r\n<>`$(){}\\]/.test(c)) return undefined;
+		if (quote) {
+			if (c === quote) quote = "";
+		} else if (c === "'" || c === '"') quote = c;
+		else if (";|&".includes(c)) {
+			const op = c !== ";" && command[i + 1] === c ? c + c : c;
+			if (op === "&" || command[i + op.length] === "&") return undefined; // a background job, `|&`, `;&`
+			parts.push(cur);
+			cur = "";
+			i += op.length - 1;
+			continue;
+		}
+		cur += c;
+	}
+	parts.push(cur);
+	return quote || parts.some((p) => !p.trim()) ? undefined : parts;
+}
+
+/** True only for a single, plainly read-only command with no shell syntax or writing options. */
+function isSingleReadOnly(command: string): boolean {
 	if (SHELL_SYNTAX.test(command)) return false;
 	if (WRITING_OPTIONS.test(command) || abbreviatesRunsProgram(command)) return false;
 	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
@@ -404,9 +457,10 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Ti
 /**
  * Paths a command names outside the project (`..`, `/etc/x`, `~`, a symlink that points out, also as an attached option
  * value: `-f/etc/x`), and what cannot be checked (`~user`, `~+`). A `cd` with no target goes to `~`. For crew roles even a
- * read-only command that names one is not allowed outright: it asks.
+ * read-only command that names one is not allowed outright: it asks. `2>/dev/null` (HARMLESS_REDIRECT) names no path (#42).
  */
-export function outsidePathsInCommand(cwd: string, command: string, fsr = new RealPaths()): string[] {
+export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths()): string[] {
+	const command = raw.replace(HARMLESS_REDIRECT, " ");
 	const outside = (p: string) => {
 		const out = candidatePaths(cwd, p, fsr).find((c) => c.outside);
 		return out && `${out.rel} (outside the project)`;
