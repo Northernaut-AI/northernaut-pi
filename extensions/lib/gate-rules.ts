@@ -63,9 +63,9 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
 /**
  * True for a plainly read-only command: one with no shell syntax or writing options. For `bash` only, also parts joined by `&&`, `||`,
  * `;` or `|` that are each such a command or `cd <path>` to the project root itself (`isProjectRoot`; without `cwd` a `cd` is not
- * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, `&`, `|&` and every
- * redirection but `2>&1`, `2>/dev/null` and `>/dev/null` keep a command from being read-only, and so does any newline or character outside
- * printable ASCII and tab (NOT_PLAIN), quoted or not (#42, crew#221). PowerShell reads quotes and operators its own way, so it gets one plain
+ * read-only), with quoted text literal. Outside single quotes, `$`, backticks and `\`, and outside any quotes `(`, `)`, `{`, `}`, `<`,
+ * `&`, `|&` and every redirection but `2>&1`, `2>/dev/null` and `>/dev/null` keep a command from being read-only, and so does any newline
+ * or character outside printable ASCII and tab (NOT_PLAIN), quoted or not (#42, crew#221). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before. For every tool, a command that names a process's environment file never is (`readsEnvironmentFile`, #43).
  */
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths()): boolean {
@@ -187,12 +187,15 @@ function isProjectRoot(cwd: string, target: string, platform: NodeJS.Platform): 
 	return platform === "win32" ? win(target) === win(cwd) : target === cwd;
 }
 
-/** `command` with the text inside single quotes, which the shell keeps literal, as `_`. */
-function blankSingleQuoted(command: string): string {
+/**
+ * `command` with quoted text as `_`: single quotes keep everything literal; inside double quotes only `$`, backticks and `\` are not,
+ * and the callers refuse those first (`readOnlyParts` for bash, SHELL_SYNTAX on the whole command otherwise).
+ */
+function blankQuoted(command: string): string {
 	let out = "";
 	let quote = "";
 	for (const c of command) {
-		if (quote === "'" && c !== "'") {
+		if (quote && c !== quote) {
 			out += "_";
 			continue;
 		}
@@ -211,8 +214,9 @@ function readOnlyParts(command: string): string[] | undefined {
 	let quote = "";
 	for (let i = 0; i < command.length; i++) {
 		const c = command[i];
-		// Rejected inside double quotes too, where `$` and backticks still run; single quotes keep everything literal.
-		if (quote !== "'" && /[\r\n<>`$(){}\\]/.test(c)) return undefined;
+		// `$`, backticks and `\` are rejected inside double quotes too, where they still work; single quotes keep everything literal.
+		if (quote !== "'" && /[\r\n`$\\]/.test(c)) return undefined;
+		if (!quote && /[<>(){}]/.test(c)) return undefined;
 		if (quote) {
 			if (c === quote) quote = "";
 		} else if (c === "'" || c === '"') quote = c;
@@ -232,7 +236,7 @@ function readOnlyParts(command: string): string[] | undefined {
 
 /** True only for a single, plainly read-only command with no shell syntax or writing options. */
 function isSingleReadOnly(command: string): boolean {
-	if (SHELL_SYNTAX.test(blankSingleQuoted(command))) return false;
+	if (SHELL_SYNTAX.test(blankQuoted(command))) return false;
 	// `printf -v NAME` sets a shell variable that later parts use (`printf -v PATH bin; ls` runs ./bin/ls). The other READ_ONLY
 	// commands change no shell state, and a part that starts with `NAME=value` or a builtin such as `export` never matches READ_ONLY.
 	if (/^\s*printf\s/i.test(command) && shellWords(command).some((w) => /^-[^-]*v/.test(w))) return false;
