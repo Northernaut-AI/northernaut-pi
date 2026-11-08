@@ -66,10 +66,10 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
  * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, `&`, `|&` and every
  * redirection but `2>&1` and `2>/dev/null` keep a command from being read-only, and so does any newline or character outside printable
  * ASCII and tab (NOT_PLAIN), quoted or not (#42). PowerShell reads quotes and operators its own way, so it gets one plain
- * command only, as before.
+ * command only, as before. For every tool, a command that names a process's environment file never is (`readsEnvironmentFile`, #43).
  */
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform): boolean {
-	if (NOT_PLAIN.test(command)) return false;
+	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command)) return false;
 	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
@@ -1194,22 +1194,39 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
  * - `env`, `printenv`, `compgen`; `set` not followed by an option; `export`, `declare` and `typeset` not followed by a name;
  * - `ps` with any word that has an `e` or `E`; `jq` with `env` or `$ENV`; `cmake -E environment`; `npm run env`;
  * - a shell fed on stdin (`| sh`, `|& sudo bash`, `sh -s`, `<<<` or `<<`), and an interpreter with no script fed so;
- * - anywhere, in the command and with its quotes and backslashes dropped: PowerShell's `env:`; a `/proc/` path naming `env` or a glob;
+ * - a process's environment file in any spelling (`readsEnvironmentFile`);
+ * - anywhere, in the command and with its quotes and backslashes dropped: PowerShell's `env:`;
  *   `process.env` (also `process["env"]`, `require("process").env`, `{ env } = process`), `environ` as a word (`os.environ`, awk's
  *   `ENVIRON`), `getenv`, `ENV` (Perl, Ruby, jq), `$_ENV`, `$_SERVER`, `Deno.env`.
  * So `git commit -m "Set the timeout"` and `cat README.md | grep -i set` still go to Jev. Wider than needed on purpose elsewhere: such a
  * command is refused, and a person may grant it. Ported from crew `src/engines/env-readers.ts` (`readsEnv`); a command it throws on
- * counts as a reader (fails closed).
+ * counts as a reader (fails closed). Each spelling the path scanners read (`scannedForms`) is checked.
  */
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		const plain = command.replace(/['"\\]/g, "");
-		return readsEnvironmentWords(lexShell(command)) || [command, plain].some((c) => /\benv:/i.test(c)
-			|| /\/proc\/\S*(env|[*?[])/i.test(c)
+		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || [form, form.replace(/['"\\]/g, "")].some((c) => /\benv:/i.test(c)
 			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env/i.test(c)
-			|| /\bENV\b/.test(c));
+			|| /\bENV\b/.test(c)));
 	} catch {
 		return true;
 	}
+}
+
+/**
+ * Whether a command names a process's environment file (`/proc/<pid>/environ`, `/proc/self/environ`, `/proc/thread-self/environ`), in each
+ * spelling the path scanners read: a `/proc/` path naming `env` or a glob, or a word whose last part may be `environ` (`env*`, `e?viron`)
+ * with a word that may be a folder under /proc (`/proc/self`, `/pro?`, `/`, `../../proc`, or `/dev/fd/..` through the link). Such a
+ * command is never read-only, in every session (#43).
+ */
+export function readsEnvironmentFile(command: string): boolean {
+	const environ = (w: string) => globMatcher(w.slice(w.lastIndexOf("/") + 1), true).test("environ");
+	const procDir = (w: string) => {
+		const first = w.split("/").find((s) => s && s !== "." && s !== "..");
+		return /^(\/|\.\.\/)/.test(w) && (first === undefined ? w.startsWith("/") : globMatcher(first, true).test("proc") || (first === "dev" && /\/\.\.(\/|$)/.test(w)));
+	};
+	return scannedForms(command).some((form) => {
+		const words = lexShell(form).flatMap((t) => ("word" in t ? [t.word] : []));
+		return [form, form.replace(/['"\\]/g, "")].some((c) => /\/proc\/\S*(env|[*?[])/i.test(c)) || (words.some(environ) && words.some(procDir));
+	});
 }

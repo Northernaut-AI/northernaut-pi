@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, readsEnvironment } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, isReadOnly, readsEnvironment, readsEnvironmentFile } from "../extensions/lib/gate-rules.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -103,5 +103,48 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 		const no = await gateWith("printenv", {}, { ui: "No" });
 		assert.deepEqual([no.verdict?.reason, no.asked], ["Unchecked command: not approved", []]);
 		assert.equal((await gateWith("printenv", {})).verdict?.reason, "Unchecked command (blocked: no UI to confirm): printenv");
+	});
+});
+
+/** #43: reading a process's environment file is never read-only, in every session. Fixture strings only: nothing here reads a real file. */
+const FILE_READERS = ["cat", "head", "tail", "less", "strings", "xxd", "od", "grep -a .", "rg -a .", "awk 1", "sed -n p"];
+const ENVIRON_PATHS = ["/proc/self/environ", "/proc/thread-self/environ", "/proc/1/environ", "/proc/1/task/1/environ", "/proc/self/../self/environ", "/usr/../proc/self/environ", "//proc//self/./environ",
+	"/proc/self/root/proc/self/environ", "/dev/fd/../environ", "/dev/fd/../env*", "/proc/*/environ", "/pro?/self/env?ron", "/[p]roc/self/e*", "../../../../pro?/self/e*", "'/proc/self/environ'", "/proc/self/\"env\"iron", "/proc/self/envir\\on"];
+/** The three spellings the path scanners read (ADR 0007): as given; PowerShell's blanks (U+3000, U+0085) as spaces; `\r` dropped (Git Bash's igncr). */
+const spellings = (r: string) => [`${r} /proc/self/environ`, `cd\u3000/proc/self; ${r} env*`, `cd\u0085/proc; ${r} */e*`, `${r} /pro\rc/self/en\rviron`];
+
+describe("a process's environment file is an environment reader and never read-only (#43)", () => {
+	for (const r of FILE_READERS) {
+		test(`${r}: every path spelling and every scanner spelling`, () => {
+			for (const c of [...ENVIRON_PATHS.map((p) => `${r} ${p}`), ...spellings(r), `cd /proc/self && ${r} env*`, `cd / && ${r} proc/self/e*`]) {
+				assert.equal(readsEnvironment(c), true, c);
+				assert.equal(readsEnvironmentFile(c), true, c);
+				assert.equal(isReadOnly(c, proj, true), false, c);
+				assert.equal(isReadOnly(c, proj, false), false, c);
+			}
+		});
+	}
+	test("caught only through the other two scanner spellings (PowerShell's blanks, Git Bash's dropped \\r)", () => {
+		for (const c of ["cd\u3000/proc/self; cat env*", "cat /pro\rc/self/en\rviron"]) assert.equal(readsEnvironmentFile(c), true, c);
+		assert.equal(readsEnvironment("x;\u3000printenv"), true, "a reader word after a PowerShell blank");
+	});
+	test("other /proc files, globs and /dev/null stay as they were", () => {
+		for (const c of ["cat /proc/cpuinfo", "ls *", "cat src/*.ts", "ls ./*", "grep -rn foo * 2>/dev/null", "cat environment.md", "cat ../x", "git status"]) {
+			assert.equal(readsEnvironmentFile(c), false, c);
+			assert.equal(isReadOnly(c, proj, true), true, c);
+		}
+		assert.equal(isReadOnly("cat /proc/cpuinfo", proj, false), true);
+		assert.equal(readsEnvironment("cat /proc/cpuinfo"), false);
+	});
+	test("the gate: a person session is asked, never Jev; with no UI it is blocked", async () => {
+		for (const c of ["cat /proc/self/environ", "tr '\\0' '\\n' < /proc/self/environ", "head -c 4096 /proc/thread-self/environ", "cat /dev/fd/../env*"]) {
+			const none = await gateWith(c, {});
+			assert.equal(none.verdict?.block, true, c);
+			assert.deepEqual(none.asked, [], c);
+			const no = await gateWith(c, {}, { ui: "No" });
+			assert.equal(no.verdict?.block, true, c);
+			assert.deepEqual(no.asked, [], c);
+		}
+		assert.equal((await gateWith("cat /proc/cpuinfo", {})).verdict, undefined, "still read-only");
 	});
 });
