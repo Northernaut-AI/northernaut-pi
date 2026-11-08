@@ -93,10 +93,10 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 		assert.equal(isReadOnly(cmd, "C:\\Users\\A B\\dev\\x", true, "win32"), true);
 		assert.equal(isReadOnly(cmd, "C:\\Users\\A B\\dev\\x", true, "linux"), false);
 	});
-	test("on win32 the cd target may swap slashes, change case or use git-bash's /c/ drive form; nothing else", () => {
+	test("on win32 the cd target may swap slashes, change the drive letter's case or use git-bash's /c/ drive form; nothing else", () => {
 		const root = "C:\\Users\\A B\\dev\\x";
-		for (const t of ["C:\\Users\\A B\\dev\\x", "c:/users/a b/dev/x", "/c/Users/A B/dev/x", "/C/users/A B/dev/x"]) assert.equal(isReadOnly(`cd '${t}' && git status`, root, true, "win32"), true, t);
-		for (const t of ["C:/Users/A B/dev/x/", "/mnt/c/Users/A B/dev/x", "/cygdrive/c/Users/A B/dev/x", "C:/Users/A B/dev/x.", "C:/Users/A B/dev/x ", "C:/Users/A B/dev/x/.", "C:/Users/A B/dev/y/../x", "//?/C:/Users/A B/dev/x", "C:/Users/AB~1/dev/x"]) {
+		for (const t of ["C:\\Users\\A B\\dev\\x", "c:/Users/A B/dev/x", "/c/Users/A B/dev/x", "/C/Users/A B/dev/x"]) assert.equal(isReadOnly(`cd '${t}' && git status`, root, true, "win32"), true, t);
+		for (const t of ["c:/users/a b/dev/x", "C:/USERS/A B/DEV/X", "/C/users/A B/dev/x", "C:/Users/A B/dev/x/", "/mnt/c/Users/A B/dev/x", "/cygdrive/c/Users/A B/dev/x", "C:/Users/A B/dev/x.", "C:/Users/A B/dev/x ", "C:/Users/A B/dev/x/.", "C:/Users/A B/dev/y/../x", "//?/C:/Users/A B/dev/x", "C:/Users/AB~1/dev/x"]) {
 			assert.equal(isReadOnly(`cd '${t}' && git status`, root, true, "win32"), false, t);
 		}
 	});
@@ -149,9 +149,9 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 		assert.equal(isReadOnly('cd "C:/Users/FURKAN~2/x" && ls', "C:\\Users\\FURKAN~1\\x", true, "win32"), false, "another 8.3 name is another folder");
 		for (const t of ["~", "~/x", "~user", "~user/x", "~+", "~-"]) assert.equal(isReadOnly(`cd ${t} && ls`, t, true), false, t);
 	});
-	test("the project root as given, case-sensitive off win32", () => {
+	test("the project root as given, case-sensitive but for a win32 drive letter (a folder can be case-sensitive on NTFS too)", () => {
 		const upper = `cd "${proj.toUpperCase()}" && git status`;
-		assert.equal(isReadOnly(upper, proj, true, "win32"), true);
+		assert.equal(isReadOnly(upper, proj, true, "win32"), proj.toUpperCase() === proj);
 		assert.equal(isReadOnly(upper, proj, true, "linux"), proj.toUpperCase() === proj);
 	});
 	test("without a project folder a cd is not read-only; the rest still is", () => {
