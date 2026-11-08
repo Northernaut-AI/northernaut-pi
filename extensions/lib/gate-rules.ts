@@ -70,7 +70,7 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
  */
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths()): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command)) return false;
-	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !(cwd && readsLinkedEnviron(cwd, command, fsr));
+	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !readsLinkedEnviron(cwd, command, fsr);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
 	for (const part of parts) {
@@ -79,16 +79,75 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 			if (!isSingleReadOnly(part)) return false;
 		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], platform)) return false;
 	}
-	return !(cwd && parts.some((part) => readsLinkedEnviron(cwd, part, fsr)));
+	return !parts.some((part) => readsLinkedEnviron(cwd, part, fsr));
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not). */
 const READS_FILES = /^(cat|type|head|tail|grep|rg|wc)$/i;
 
-/** Whether a read-only part's file words lead, through a symlink, to an environment file, or cannot be followed (fails closed). */
-function readsLinkedEnviron(cwd: string, part: string, fsr: RealPaths): boolean {
+/**
+ * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
+ * below it (`recursiveEnvironReader`); what cannot be followed counts (fails closed). Without `cwd` only absolute start paths are read.
+ */
+function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
 	const words = shellWords(part);
-	return READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined;
+	if (recursiveEnvironReader(cwd, words, fsr) !== undefined) return true;
+	return !!cwd && READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined;
+}
+
+/**
+ * A recursive reader's start paths: always for `rg`, `ag` and `ack`; with `-r`, `-R`, `--recursive` or `-d recurse` for `grep`; with
+ * `--no-index` for `git grep`; with `-exec`, `-execdir`, `-ok` or `-okdir` for `find`. The first other word is the pattern unless `-e` or
+ * `-f` gives it; no start path is `.`. `follow`: it also follows the links it meets below a start (`grep -R`, `rg -L`, `find -L`...).
+ */
+function recursiveStarts(words: string[]): { starts: string[]; follow: boolean } | undefined {
+	const name = commandName(words[0] ?? "");
+	const git = name === "git" && words[1] === "grep" && words.includes("--no-index");
+	const rest = words.slice(git ? 2 : 1);
+	const opts = rest.filter((w) => w.startsWith("-"));
+	const short = (re: RegExp) => opts.some((o) => /^-[^-]/.test(o) && re.test(o.slice(1)));
+	if (name === "find") {
+		if (!rest.some((w) => /^-(exec|execdir|ok|okdir)$/.test(w))) return undefined;
+		let k = 0;
+		while (k < rest.length && /^-([HLP]|D|O\d*)$/.test(rest[k])) k += rest[k] === "-D" ? 2 : 1;
+		const starts: string[] = [];
+		for (; k < rest.length && !/^[-(!]/.test(rest[k]); k++) starts.push(rest[k]);
+		return { starts: starts.length ? starts : ["."], follow: rest.includes("-L") || rest.includes("-follow") };
+	}
+	const grep = name === "grep" && (short(/[rR]/) || opts.some((o) => /^--(recursive|dereference-recursive|directories=recurse)$|^-d ?recurse$/.test(o)) || /(^|\s)-d\s+recurse(\s|$)/.test(words.join(" ")));
+	if (!grep && !git && !["rg", "ag", "ack"].includes(name)) return undefined;
+	const args = rest.filter((w) => !w.startsWith("-") && w !== "recurse");
+	const given = opts.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
+	const starts = args.slice(given ? 0 : 1);
+	const follow = (name === "grep" && (short(/R/) || opts.includes("--dereference-recursive"))) || (name === "rg" && (short(/L/) || opts.includes("--follow")))
+		|| (name === "ag" && (short(/f/) || opts.includes("--follow"))) || (name === "ack" && opts.includes("--follow"));
+	return { starts: starts.length ? starts : ["."], follow };
+}
+
+/**
+ * Whether a recursive reader (`recursiveStarts`) reads below `/proc`: `environ` when a start path, as given or through its links, is `/`
+ * (or another root), `/proc` or below it; `unchecked` when it follows links below its starts, a start is a link that cannot be resolved,
+ * or a glob or the resolver is over its budget (fails closed). Without `cwd` only absolute start paths are read. The gate treats
+ * `environ` as an environment reader; a read-only command with either is not read-only (#43).
+ */
+export function recursiveEnvironReader(cwd: string | undefined, words: string[], fsr = new RealPaths()): "environ" | "unchecked" | undefined {
+	const found = recursiveStarts(words.slice(commandIndex(words)));
+	if (!found) return undefined;
+	let result: "unchecked" | undefined = found.follow ? "unchecked" : undefined;
+	try {
+		for (const v of found.starts) {
+			if (!cwd && !isAbsolute(v)) continue;
+			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd ?? "/", v, fsr) : [v]) {
+				const abs = resolve(cwd ?? "/", p);
+				const real = fsr.real(abs);
+				for (const t of [abs, real].map((x) => x.replace(/\\/g, "/"))) if (/^([a-z]:)?\/$|^\/proc(\/|$)/i.test(t)) return "environ";
+				if ([...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep))) result = "unchecked";
+			}
+		}
+	} catch {
+		return "unchecked"; // too many matches, or over the resolver's budget
+	}
+	return result;
 }
 
 /**

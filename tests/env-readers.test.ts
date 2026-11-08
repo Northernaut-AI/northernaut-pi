@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, isReadOnly, readsEnvironment, readsEnvironmentFile } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, isReadOnly, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -198,5 +198,66 @@ describe("a read-only command's file words are resolved through symlinks (#43)",
 		assert.equal((await gateWith("less x", {}, {}, links)).verdict?.reason, "Unchecked command (blocked: no UI to confirm): less x");
 		const other = await gateWith("node build.js README.md", {}, { rating: 0 }, links);
 		assert.deepEqual([other.verdict, other.asked], [undefined, ["node build.js README.md"]], "no link: Jev as before");
+	});
+});
+
+/** #43: a recursive reader that starts at `/`, `/proc` or below it reads every process's environment file. */
+describe("a recursive read from /, /proc or below is an environment reader and never read-only (#43)", () => {
+	const reads = (c: string, cwd: string | undefined = proj) => recursiveEnvironReader(cwd, shellWords(c));
+	const READERS = ["grep -r KEY /proc/self", "grep -R KEY /proc", "grep -rn KEY /", "grep --recursive KEY /proc/1", "grep -d recurse KEY /proc", "grep -drecurse KEY /proc", "grep --directories=recurse KEY /",
+		"grep -rn -e KEY /proc", "grep -rf pats /proc", "grep -r -A 3 KEY /", "rg KEY /proc", "rg KEY /", "rg KEY //", "rg KEY /.", "rg KEY /*", "rg KEY /pr?c", "rg KEY ../../../../../../../../..", "rg KEY /proc/self/root",
+		"rg KEY /proc/self/cwd", "rg -e KEY /proc", "sudo rg KEY /proc", "ag KEY /proc", "ack KEY /", "git grep --no-index KEY /proc", "find /proc -name x -exec cat {} ;", "find / -execdir grep KEY {} +", "find -P /proc -ok cat {} ;"];
+	test("each recursive reader and start path counts; a read-only one is not read-only", () => {
+		for (const c of READERS) {
+			assert.equal(reads(c), "environ", c);
+			assert.equal(isReadOnly(c, proj, true), false, c);
+			assert.equal(isReadOnly(c, proj, false), false, c);
+		}
+		assert.equal(isReadOnly("rg KEY /proc"), false, "without a cwd an absolute start path is still read");
+	});
+	test("a recursive read inside a normal project, a plain read of a /proc file, git grep and find without -exec: as before", () => {
+		for (const c of ["rg foo src", "grep -r foo .", "grep -r foo", "rg foo", "rg -n foo extensions tests", "grep -rn proc src", "grep -r -m 5 foo src", "rg / src", "grep foo /proc/cpuinfo"]) {
+			assert.equal(reads(c), undefined, c);
+			assert.equal(isReadOnly(c, proj, true), true, c);
+		}
+		for (const c of ["git grep KEY /proc", "find /proc -name status", "ag foo src", "ack foo src"]) assert.equal(reads(c), undefined, c);
+		assert.equal(isReadOnly("rg foo src"), true);
+	});
+	test("one that follows the links below its start cannot be checked: not read-only, and it goes to Jev as before", async () => {
+		for (const c of ["grep -R foo .", "grep --dereference-recursive foo src", "rg -L foo", "rg --follow foo src", "ag -f foo", "ack --follow foo", "find -L . -exec cat {} +", "find . -follow -exec cat {} +"]) {
+			assert.equal(reads(c), "unchecked", c);
+		}
+		assert.equal(isReadOnly("grep -R foo .", proj, true), false);
+		const { verdict, asked } = await gateWith("grep -R foo .", {}, { rating: 0 });
+		assert.deepEqual([verdict, asked], [undefined, ["grep -R foo ."]]);
+	});
+	test("the gate: asked, never Jev; a crew step is refused", async () => {
+		for (const c of ["grep -r KEY /proc/self", "rg KEY /", "ag KEY /proc", "find /proc -name x -exec cat {} ;", "git grep --no-index KEY /proc"]) {
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env);
+				assert.equal(verdict?.block, true, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+	});
+	test("start paths through links: a link to /proc or / counts; a link that cannot be resolved fails closed", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, async () => {
+		const d = mkdtempSync(join(tmpdir(), "gate-env-rlinks-"));
+		try {
+			symlinkSync("/proc/self", join(d, "p"));
+			symlinkSync("/", join(d, "r"));
+			symlinkSync("/nonexistent/gate-env-rlinks", join(d, "dangling"));
+			mkdirSync(join(d, "src"));
+			for (const c of ["rg KEY p", "grep -r KEY r", "rg KEY r/proc", "ag KEY ./p"]) {
+				assert.equal(reads(c, d), "environ", c);
+				assert.equal(isReadOnly(c, d, true), false, c);
+			}
+			assert.equal(reads("rg KEY dangling", d), "unchecked");
+			assert.equal(isReadOnly("rg KEY dangling", d, true), false);
+			assert.equal(isReadOnly("rg KEY src", d, true), true);
+			const { verdict, asked } = await gateWith("rg KEY p", {}, {}, d);
+			assert.deepEqual([verdict?.block, asked], [true, []]);
+		} finally {
+			rmSync(d, { recursive: true, force: true });
+		}
 	});
 });
