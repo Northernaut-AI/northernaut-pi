@@ -86,7 +86,7 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
-const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/i;
+export const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/i;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -95,7 +95,33 @@ const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/i;
 function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
 	const words = shellWords(part);
 	if (recursiveEnvironReader(cwd, words, fsr) !== undefined) return true;
-	return !!cwd && READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined;
+	return !!cwd && READS_FILES.test(words[0] ?? "") && (environFileLink(cwd, words.slice(1), fsr) !== undefined || readerLinkHits(cwd, words.slice(1), fsr).length > 0);
+}
+
+const CREDENTIALS = [".env*", "**/.env*", ".npmrc", "**/.npmrc"].map((g) => globMatcher(g));
+
+/**
+ * A reader's file words (globs expanded, a plain word without `.` or `/` included) resolved through every link: one that names a
+ * credential file (`.env*`, `.npmrc`) at all, or leads through a link outside the project or to a Tier 2 path. A word with no link keeps
+ * its rules: `cat package.json` stays read-only, and a person may still read `../x` (crew roles get the outside check). A glob or a
+ * resolver over its budget counts (crew#221 review).
+ */
+export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths()): string[] {
+	const hits = new Set<string>();
+	try {
+		for (const v of words.flatMap(wordValues)) {
+			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
+				const [given, ...real] = candidatePaths(cwd, p, fsr);
+				if ([given, ...real].some((c) => !c.outside && CREDENTIALS.some((m) => m.test(c.rel)))) hits.add(`${v} (a credential file)`);
+				else if (given.outside || real.every((c) => c.rel === given.rel)) continue;
+				else if (real.some((c) => c.outside)) hits.add(`${v} (a link that leads outside the project)`);
+				else if (isTier2Path(cwd, p, [], fsr)) hits.add(`${v} (a link to a Tier 2 path)`);
+			}
+		}
+	} catch {
+		hits.add(`${words.join(" ")} (too large to check)`);
+	}
+	return [...hits];
 }
 
 /**

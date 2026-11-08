@@ -387,3 +387,38 @@ describe("crew#221: the guards still bite inside a read-only pipe", { skip: proc
 		assert.equal(isReadOnly('echo "é" | od -c', d, true), false);
 	});
 });
+
+/** crew#221 review: a reader's plain file word that is a link is resolved too. Fake files only: nothing here reads a real credential. */
+describe("a reader's file word that leads through a link outside the project, to Tier 2 or to a credential file is not read-only", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-links-"));
+	const out = mkdtempSync(join(tmpdir(), "gate-221-out-"));
+	after(() => [d, out].forEach((p) => rmSync(p, { recursive: true, force: true })));
+	writeFileSync(join(out, "fake-credentials"), "not a real secret\n");
+	writeFileSync(join(d, "plain"), "hi\n");
+	writeFileSync(join(d, "package.json"), "{}");
+	writeFileSync(join(d, ".env.local"), "FAKE=1\n");
+	symlinkSync(join(out, "fake-credentials"), join(d, "k"));
+	symlinkSync("package.json", join(d, "pj"));
+	symlinkSync(".env.local", join(d, "e"));
+	symlinkSync("plain", join(d, "p2"));
+	const READERS = ["cat", "head", "tail", "wc", "grep x", "rg x", "od -c", "hexdump -C", "xxd"];
+	test("a plain word k that links outside the project: not read-only for any reader, also in a pipe; the gate never sends it to Jev", async () => {
+		for (const r of READERS) {
+			for (const c of [`${r} k`, `git status && ${r} k | tail -3`]) {
+				assert.equal(isReadOnly(c, d, true), false, c);
+				assert.equal(isReadOnly(`${r} k`, d, false), false, `powershell: ${r} k`);
+			}
+		}
+		for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+			const { verdict, asked } = await gateWith("od -c k", env, { rating: 0 }, d);
+			assert.match(verdict?.reason ?? "", /k \(a link that leads outside the project\)/);
+			assert.deepEqual(asked, []);
+		}
+	});
+	test("through a link to a Tier 2 file, or to a credential file directly or through a link: not read-only", () => {
+		for (const c of ["cat pj", "od -c e", "cat .env.local", "xxd sub/../.env.local"]) assert.equal(isReadOnly(c, d, true), false, c);
+	});
+	test("a plain file, a link to a plain file and a Tier 2 file read directly: still read-only", () => {
+		for (const c of ["cat plain", "od -c plain", "xxd p2", "cat package.json", "tail -c 20 plain | od -c | tail -3"]) assert.equal(isReadOnly(c, d, true), true, c);
+	});
+});

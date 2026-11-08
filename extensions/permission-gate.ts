@@ -11,7 +11,8 @@
  *   3. a plainly read-only command (no shell syntax, no writing options), or for bash read-only parts joined by &&, ||, ; or |,
  *      with `cd` to the project root, 2>&1, 2>/dev/null and >/dev/null allowed: allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
  *      Never a command that names a process's environment file (`/proc/self/environ` and its spellings), in any session.
- *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
+ *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable, or a reader's file word
+ *      leads through a link outside the project or to Tier 2, or names a credential file (`readerLinkHits`): ask.
  *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
  *   6. a command that reads the process environment (`readsEnvironment`: env, printenv, /proc/self/environ, process.env..., and a
@@ -26,7 +27,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, READS_FILES, readerLinkHits, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -82,7 +83,9 @@ export default function (pi: ExtensionAPI) {
 			try {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash", process.platform, fsr);
-				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
+				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
+				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (READS_FILES.test(w[0] ?? "") ? readerLinkHits(ctx.cwd, w.slice(1), fsr) : []));
+				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr), ...linked])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
 			}
