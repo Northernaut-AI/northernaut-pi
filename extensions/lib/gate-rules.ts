@@ -36,7 +36,7 @@ const SHELL_SYNTAX = /[\r\n;&|<>`$(){}\\]/;
 const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls|--ext-diff|--textconv)(=|\s|$)/i;
 /** `-c` runs a program or sets config (`sh -c`, `git -c`), but these read it as a count or a format: `tail -c 20`, `od -c`, `hexdump -C`. */
 const RUNS_C = /(^|\s)-c(=|\s|$)/i;
-const C_IS_FORMAT = /^\s*(head|tail|wc|od|hexdump|xxd)\s/i;
+const C_IS_FORMAT = /^\s*(head|tail|wc|od|hexdump|xxd)\s/;
 /** Long options that write or run a program. git takes any unambiguous start of one (`--ext` for `--ext-diff`), so a start counts. */
 const RUNS_PROGRAM = ["--output", "--ext-diff", "--textconv", "--exec", "--pre", "--pre-glob", "--hostname-bin"];
 const abbreviatesRunsProgram = (command: string) =>
@@ -44,16 +44,17 @@ const abbreviatesRunsProgram = (command: string) =>
 		const name = w.split("=")[0].toLowerCase();
 		return name.length > 2 && name.startsWith("--") && RUNS_PROGRAM.some((o) => o.startsWith(name));
 	});
+/** Command words match in case on every platform, as on Linux and macOS (`HEAD` is libwww-perl's, not `head`); on Windows a case variant is refused, which fails closed. */
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
 }
 
 /** `git branch` and `git remote` are read-only only in their listing forms. */
-const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/i;
-const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/i;
+const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/;
+const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/;
 /** The only redirections a read-only command may have: `2>&1`, `2>/dev/null` and `>/dev/null`, each a word of its own. */
 const HARMLESS_REDIRECT = /(?<=[ \t])(2>&1|2?>[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
 
@@ -86,7 +87,7 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
-export const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/i;
+export const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -268,15 +269,15 @@ function isSingleReadOnly(command: string): boolean {
 	if (SHELL_SYNTAX.test(blankQuoted(command))) return false;
 	// `printf -v NAME` sets a shell variable that later parts use (`printf -v PATH bin; ls` runs ./bin/ls). The other READ_ONLY
 	// commands change no shell state, and a part that starts with `NAME=value` or a builtin such as `export` never matches READ_ONLY.
-	if (/^\s*printf\s/i.test(command) && shellWords(command).some((w) => /^-[^-]*v/.test(w))) return false;
+	if (/^\s*printf\s/.test(command) && shellWords(command).some((w) => /^-[^-]*v/.test(w))) return false;
 	// `rg -z` (`--search-zip`, or `z` among short flags) runs a decompressor program on each file.
-	if (/^\s*rg\s/i.test(command) && shellWords(command).some((w) => w === "--search-zip" || /^-[^-]*z/.test(w))) return false;
+	if (/^\s*rg\s/.test(command) && shellWords(command).some((w) => w === "--search-zip" || /^-[^-]*z/.test(w))) return false;
 	// Also with quotes dropped, as the program gets it: `git diff '--output=package.json'` writes the file.
 	const writes = (c: string) => WRITING_OPTIONS.test(c) || (RUNS_C.test(c) && !C_IS_FORMAT.test(command)) || abbreviatesRunsProgram(c);
 	if ([command, shellWords(command).join(" ")].some(writes)) return false;
-	if (/^\s*xxd\s/i.test(command) && xxdWrites(shellWords(command).slice(1))) return false;
-	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
-	if (/^\s*git\s+remote\b/i.test(command)) return GIT_REMOTE_LIST.test(command);
+	if (/^\s*xxd\s/.test(command) && xxdWrites(shellWords(command).slice(1))) return false;
+	if (/^\s*git\s+branch\b/.test(command)) return GIT_BRANCH_LIST.test(command);
+	if (/^\s*git\s+remote\b/.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
 }
 

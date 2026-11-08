@@ -208,6 +208,15 @@ describe("isReadOnly: common read-only checks (crew#221)", () => {
 			assert.equal(isReadOnly(cmd, proj, true), false, cmd);
 		}
 	});
+	test("command words match in case on every platform: HEAD (libwww-perl, sends a request) is not head (crew#221 review)", () => {
+		for (const platform of ["linux", "darwin", "win32"] as NodeJS.Platform[]) {
+			for (const cmd of ["HEAD https://example.com/", "HEAD -c 5 README.md", "Cat README.md", "OD -c README.md", "XXD README.md", "Ls", "GIT status", "git STATUS", "Git log", "ECHO x", "ls && TAIL -c 5 README.md"]) {
+				assert.equal(isReadOnly(cmd, proj, true, platform), false, `${platform}: ${cmd}`);
+				assert.equal(isReadOnly(cmd, proj, false, platform), false, `${platform} powershell: ${cmd}`);
+			}
+			assert.equal(isReadOnly("head -c 5 README.md", proj, true, platform), true, platform);
+		}
+	});
 	test("a pipe of read-only parts is read-only; tee, a program or a redirection to a file in it is not", () => {
 		for (const cmd of ["cat README.md | od -c | tail -3", "git log | head -5 | wc -l", "od -c README.md 2>/dev/null | tail -3"]) assert.equal(isReadOnly(cmd, proj, true), true, cmd);
 		for (const cmd of ["cat a | tee b", "cat a | tee", "git log | tee -a log.txt | head", "od -c a | sh", "cat a | od -c > b", "ls | xargs cat", "cat a | node x.js", 'echo "é" | od -c']) {
