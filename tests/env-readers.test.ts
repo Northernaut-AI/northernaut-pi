@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, readsFileOperands, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -422,6 +422,13 @@ describe("a reader's file word that leads through a link outside the project, to
 			assert.match(verdict?.reason ?? "", /k \(a link that leads outside the project\)/);
 			assert.deepEqual(asked, []);
 		}
+	});
+	test("on case-insensitive platforms (win32, darwin) a case variant of a reader gets the reader checks, and still is not read-only", () => {
+		for (const words of [["Cat", "k"], ["OD", "-c", "k"], ["Git", "show", "HEAD:.env"], ["cat.EXE", "k"]]) {
+			for (const platform of ["win32", "darwin"] as NodeJS.Platform[]) assert.equal(readsFileOperands(words, platform), true, `${platform}: ${words.join(" ")}`);
+			assert.equal(readsFileOperands(words, "linux"), false, `linux: ${words.join(" ")}`);
+		}
+		for (const platform of ["win32", "darwin", "linux"] as NodeJS.Platform[]) assert.equal(isReadOnly("Cat k", d, true, platform), false, platform);
 	});
 	test("through a link to a Tier 2 file, or to a credential file directly or through a link: not read-only", () => {
 		for (const c of ["cat pj", "od -c e", "cat .env.local", "xxd sub/../.env.local"]) assert.equal(isReadOnly(c, d, true), false, c);

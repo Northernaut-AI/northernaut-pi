@@ -88,7 +88,7 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
-export const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/;
+const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -102,11 +102,16 @@ function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPath
 }
 
 /** `git show` and `git diff --no-index` print the files they name, as a reader does (crew#221 review). */
-const gitPrintsFiles = (words: string[]) => words[0] === "git" && (words[1] === "show" || (words[1] === "diff" && words.includes("--no-index")));
+const gitPrintsFiles = (words: string[], name = words[0]) => name === "git" && (words[1] === "show" || (words[1] === "diff" && words.includes("--no-index")));
 
-/** Whether `words` (a simple command) read the files they name: a `READS_FILES` reader, `git show` or `git diff --no-index`. */
-export function readsFileOperands(words: string[]): boolean {
-	return READS_FILES.test(words[0] ?? "") || gitPrintsFiles(words);
+/**
+ * Whether `words` (a simple command) read the files they name: a `READS_FILES` reader, `git show` or `git diff --no-index`. On win32
+ * and darwin, whose file systems ignore case by default, `Cat` runs `cat`, so the name is matched without case (and `.exe` dropped) for
+ * these checks; it still never counts as read-only (`READ_ONLY` keeps case).
+ */
+export function readsFileOperands(words: string[], platform: NodeJS.Platform = process.platform): boolean {
+	const name = platform === "win32" || platform === "darwin" ? commandName(words[0] ?? "") : (words[0] ?? "");
+	return READS_FILES.test(name) || gitPrintsFiles(words, name);
 }
 
 /** A credential file by its last path segment: `.env`, `.env.<anything>` or `.npmrc`, in any case; not `process.env` or `foo.env`. */

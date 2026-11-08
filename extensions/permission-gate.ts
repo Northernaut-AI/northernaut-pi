@@ -30,7 +30,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, printsEnvironment, READS_FILES, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, printsEnvironment, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -88,7 +88,7 @@ export default function (pi: ExtensionAPI) {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
-				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (readsFileOperands(w) ? readerLinkHits(ctx.cwd, w, fsr) : []));
+				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (readsFileOperands(w, process.platform) ? readerLinkHits(ctx.cwd, w, fsr) : []));
 				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
@@ -102,7 +102,7 @@ export default function (pi: ExtensionAPI) {
 			const recursive = segments.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
 			// Before the grants: what is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a
 			// command that only prints the environment. A dangling link counts here only as a reader's file operand.
-			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => READS_FILES.test(w[0] ?? "")).flatMap((w) => w.slice(1)), fsr);
+			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => readsFileOperands(w, process.platform)).flatMap((w) => w.slice(1)), fsr);
 			if (link === "environ" || readerLink !== undefined || recursive || printsEnvironment(command)) return ask(ctx, "Unchecked command", command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
