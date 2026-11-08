@@ -2,7 +2,7 @@
 
 All notable changes. Newest first. Versions follow SemVer.
 
-## [Unreleased]
+## [0.4.0] - 2026-11-07
 ### Added
 - `implementer` skill and `/implement` prompt: builds an approved plan step by step, test first, with the command and result for each step. For feature work; the fixer stays for bugs (#25).
 - An "In a crew job" section in the planner, fixer, implementer and reviewer skills: the crew prompt's branch, commit and approval rules win, so a step no longer stops or leaves the job branch because a skill told it to (#24).
