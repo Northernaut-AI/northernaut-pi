@@ -197,7 +197,7 @@ describe("isReadOnly: common read-only checks (crew#221)", () => {
 		for (const cmd of ["git -c core.pager=x log", "sh -c ls", "ls -c && od -c README.md"]) assert.equal(isReadOnly(cmd, proj, true), false, cmd);
 	});
 	test("xxd that reverts or names a second file (which it writes): not read-only", () => {
-		for (const cmd of ["xxd -r a b", "xxd -r a", "xxd -revert a", "xxd --revert a", "xxd -rp a", "xxd '-r' a", "xxd -R always a", "xxd a b", "xxd -l 16 a b", "xxd a -r", "xxd -- a b", "xxd -o 4 a", "cat a | xxd -r - b", "xxd -seekX 5 a"]) {
+		for (const cmd of ["xxd -r a b", "xxd -r a", "xxd -revert a", "xxd --revert a", "xxd -rp a", "xxd '-r' a", "xxd -R always a", "xxd a b", "xxd -l 16 a b", "xxd a -r", "xxd -- a b", "xxd -o 4 a", "cat a | xxd -r - b", "xxd -seekX 5 a", "xxd - b", "cat a | xxd - b"]) {
 			assert.equal(isReadOnly(cmd, proj, true), false, cmd);
 			assert.equal(isReadOnly(cmd, proj), false, `powershell: ${cmd}`);
 		}
