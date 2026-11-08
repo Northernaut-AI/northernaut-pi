@@ -458,6 +458,10 @@ describe("read-only compound commands skip the Tier 2 check (#42)", () => {
 			assert.match((await gateIn(env, bash("cat a && rm b")))?.reason ?? "", /Jev unavailable/);
 			assert.equal((await gateIn(env, bash("echo $(cat package.json)")))?.block, true);
 		});
+		test(`${who}: cd is read-only only into the project root (a subfolder may hold a planted git repository)`, async () => {
+			assert.equal(await gateIn(env, bash(`cd "${proj.replace(/\\/g, "/")}" && git status`)), undefined);
+			for (const cmd of ["cd extensions && git status", "cd extensions && cat gate.ts"]) assert.match((await gateIn(env, bash(cmd)))?.reason ?? "", /Jev unavailable|Tier 2/, cmd);
+		});
 		test(`${who}: the powershell tool gets no compound rule, and Unicode quotes are never read-only`, async () => {
 			const ps = (command: string) => ({ toolName: "powershell", input: { command } });
 			for (const cmd of ["echo 'x’; node evil.js; ‘y'", "echo \"x”; node evil.js; “y\""]) {

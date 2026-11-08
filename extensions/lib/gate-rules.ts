@@ -59,9 +59,8 @@ const UNICODE_QUOTES = /[\u2018-\u201F\u2032-\u2037\uFF02\uFF07]/;
 
 /**
  * True for a plainly read-only command: one with no shell syntax or writing options. For `bash` only, also parts joined by `&&`, `||`,
- * `;` or `|` that are each such a command or `cd <path>` into a folder inside the project (`cwd`, through symlinks; without `cwd` a `cd`
- * is not read-only), with single-quoted text literal. After a `cd`, the later parts may name no path outside the folder it went to.
- * Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, newlines, `&`, `|&` and every redirection but `2>&1` and
+ * `;` or `|` that are each such a command or `cd <path>` to the project root itself (`cwd`, by real path; without `cwd` a `cd` is not
+ * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, newlines, `&`, `|&` and every redirection but `2>&1` and
  * `2>/dev/null` keep a command from being read-only (#42). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before.
  */
@@ -70,20 +69,22 @@ export function isReadOnly(command: string, cwd?: string, fsr = new RealPaths(),
 	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
-	let dir = cwd;
 	for (const part of parts) {
 		const words = shellWords(part);
 		if (words[0] !== "cd") {
-			if (!isSingleReadOnly(part) || (dir && dir !== cwd && outsidePathsInCommand(dir, part, fsr).length)) return false;
-			continue;
-		}
-		// One target: no options (`cd -`, `cd -P`), no `~`, no glob.
-		if (!cwd || words.length !== 2 || /^[-~]|[*?[]/.test(words[1])) return false;
-		const to = resolve(dir ?? cwd, piPath(words[1]));
-		if (candidatePaths(cwd, to, fsr).some((c) => c.outside)) return false;
-		dir = to;
+			if (!isSingleReadOnly(part)) return false;
+		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], fsr)) return false;
 	}
 	return true;
+}
+
+/**
+ * Whether a `cd` target is the project root itself, by real path (case-insensitive on win32): Claude Code's `cd "<project>" &&`. Not a
+ * subfolder, which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`).
+ */
+function isProjectRoot(cwd: string, target: string, fsr: RealPaths): boolean {
+	const [to, root] = [resolve(cwd, piPath(target)), resolve(cwd)].map((p) => fsr.real(p));
+	return fsr.platform === "win32" ? to.toLowerCase() === root.toLowerCase() : to === root;
 }
 
 /** `command` with the text inside single quotes, which the shell keeps literal, as `_`. */

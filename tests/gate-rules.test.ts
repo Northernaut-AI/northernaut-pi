@@ -72,16 +72,17 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	symlinkSync(out, join(proj, "link"), "junction");
 	symlinkSync(out, join(proj, "sub", "inner"), "junction");
 	const slash = proj.replace(/\\/g, "/");
-	for (const cmd of ["cd . && cat package.json", "ls && head -5 package.json | wc -l", "git status; git diff --stat", `cd "${slash}" && ls && cat package.json`, `cd '${slash}' && git status`, "cd sub && ls", "cd sub && cd .. && cat package.json",
+	for (const cmd of ["cd . && cat package.json", "ls && head -5 package.json | wc -l", "git status; git diff --stat", `cd "${slash}" && ls && cat package.json`, `cd '${slash}' && git status`, `cd "${slash}/" && git status`, "cd ./ && ls", "cd sub/.. && cat package.json",
 		"node --version 2>&1 | head -1", "git log 2>/dev/null | head", "git log 2> /dev/null", "cat README.md | grep -i set", "git status || git log", "ls ; ls", "echo 'a && b' && ls", "echo '$(rm x) `rm y` > z' | cat", "grep 'a|b' x"]) {
 		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd, proj, undefined, true), true));
 	}
-	test('read-only: cd "C:/Users/A B/dev/x" && ls && cat package.json, with that folder as the project (Windows forward-slash form)', () => {
+	test('read-only: cd "C:/Users/A B/dev/x" && ls && cat package.json, with that folder as the project (Windows forward-slash form)', { skip: process.platform !== "win32" && "C:/... is a relative path on Linux and macOS; the real folder with a space covers them" }, () => {
 		assert.equal(isReadOnly('cd "C:/Users/A B/dev/x" && ls && cat package.json', "C:/Users/A B/dev/x", undefined, true), true);
 	});
 	// Inside double quotes an operator is literal too, but `$` and backticks run, so double-quoted syntax still fails (fails closed).
 	for (const cmd of ["echo \"a && b\" && ls", "echo \"a'b\" $(x) 'c'", "echo \"it's\" `rm x`", "cat package.json > x", "cd .. && cat y", "cat a && rm b", "echo $(cat package.json)", "echo \"$(cat x)\" && ls", "cat a & ls", "ls &", "ls |& cat", "cat < /etc/passwd", "cat a 2> err.txt", "cat a 2>&2", "cat a >> b", "cat a >/dev/null", "cat <<EOF", "(cd . && ls)", "{ ls; }",
 		"ls && ", "&& ls", "ls;", "ls ;; ls", "cd && ls", "cd ~ && ls", "cd ~/x && ls", "cd - && ls", "cd -P . && ls", "cd a b && ls", "cd ../x && ls", "cd /etc && ls", "cd s* && ls", "cd link && ls", "cd sub && cat inner/x", "cd sub && cat ../../y", "cd sub && cat ../package.json",
+		"cd sub && ls", "cd sub && git status", "cd src && cat x", "cd sub && cd .. && cat package.json", "cd sub; git status",
 		"echo \"unclosed && ls", "cd . && env", "pushd . && ls", "ls `pwd`", "ls && cat a\\b", "ls\ncat x", "ls 2>&1& cat x", "git diff && git branch -D x"]) {
 		test(`not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj, undefined, true), false));
 	}
@@ -106,6 +107,14 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 		assert.deepEqual(outsidePathsInCommand(proj, "git log 2>/dev/null | head"), []);
 		assert.ok(outsidePathsInCommand(proj, "cat /dev/null").length > 0);
 		assert.ok(outsidePathsInCommand(proj, "git log >/dev/null").length > 0);
+	});
+	test("a cd target is the project root by real path; on win32 in any case", () => {
+		const upper = `cd "${proj.toUpperCase()}" && git status`;
+		assert.equal(isReadOnly(upper, proj, new RealPaths(Infinity, "win32"), true), true);
+		assert.equal(isReadOnly(upper, proj, new RealPaths(Infinity, "linux"), true), proj.toUpperCase() === proj);
+		const rootLink = join(proj, "root-link");
+		symlinkSync(proj, rootLink, "junction");
+		assert.equal(isReadOnly("cd root-link && git status", proj, undefined, true), true, "a link to the root is the root");
 	});
 	test("without a project folder a cd is not read-only; the rest still is", () => {
 		assert.equal(isReadOnly("cd . && cat package.json", undefined, undefined, true), false);
