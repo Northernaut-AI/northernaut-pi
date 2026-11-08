@@ -496,7 +496,17 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * `2>/dev/null` (HARMLESS_REDIRECT) name no path.
  */
 export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths()): string[] {
-	return pathsInCommand(cwd, command.replace(HARMLESS_REDIRECT, " "), tier2Matcher(cwd, extraGlobs, fsr), false, crew, fsr);
+	const matcher = tier2Matcher(cwd, extraGlobs, fsr);
+	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, c.replace(HARMLESS_REDIRECT, " "), matcher, false, crew, fsr)))];
+}
+
+/**
+ * A command as the path scanners read it: as given (bash's blanks); with every blank PowerShell reads as whitespace (JS `\s`, `\r`
+ * included, and U+0085) as a space; and with every `\r` dropped (Git Bash's igncr). The scanners check each and merge the hits: fails
+ * closed.
+ */
+function scannedForms(command: string): string[] {
+	return [...new Set([command, command.replace(/[\s\u0085]/g, " "), command.replace(/\r/g, "")])];
 }
 
 /**
@@ -505,7 +515,10 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Ti
  * read-only command that names one is not allowed outright: it asks. `2>/dev/null` (HARMLESS_REDIRECT) names no path (#42).
  */
 export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths()): string[] {
-	const command = raw.replace(HARMLESS_REDIRECT, " ");
+	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, c.replace(HARMLESS_REDIRECT, " "), fsr)))];
+}
+
+function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): string[] {
 	const outside = (p: string) => {
 		const out = candidatePaths(cwd, p, fsr).find((c) => c.outside);
 		return out && `${out.rel} (outside the project)`;
@@ -1020,7 +1033,13 @@ export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome
 		const command = (input as { command?: unknown } | undefined)?.command;
 		if ((tool !== "bash" && tool !== "powershell") || typeof command !== "string") return undefined;
 		if (command.length > MAX_CHECKED_COMMAND) return `command too large to check (${command.length} characters, at most ${MAX_CHECKED_COMMAND})`;
-		return crewStateInCommand(cwd, command, homes, 0, { left: GLOB_BUDGET }, fsr);
+		// One glob budget for both forms (scannedForms), as for one command.
+		const budget = { left: GLOB_BUDGET };
+		for (const form of scannedForms(command)) {
+			const hit = crewStateInCommand(cwd, form, homes, 0, budget, fsr);
+			if (hit) return hit;
+		}
+		return undefined;
 	} catch (e) {
 		return `could not be checked (${e instanceof Error ? e.message : String(e)})`;
 	}

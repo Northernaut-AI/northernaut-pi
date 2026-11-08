@@ -333,6 +333,26 @@ async function gateIn(env: Partial<Record<(typeof ENV_KEYS)[number], string>>, c
 	}
 }
 
+/** Whitespace to PowerShell (and \r, which Git Bash's igncr drops) that bash does not split on. */
+const PS_BLANKS = ["\v", "\f", "\u00a0", "\u2003", "\u2028", "\u3000", "\u0085", "\r"];
+
+describe("Tier 2 paths behind a blank PowerShell reads as whitespace (#42 round 5)", () => {
+	for (const toolName of ["powershell", "bash"]) {
+		test(`${toolName}: Set-Content<blank>package.json and cp x<blank>package.json ask`, async () => {
+			for (const b of PS_BLANKS) {
+				for (const command of [`Set-Content${b}package.json x`, `cp x${b}package.json`]) {
+					assert.match((await gateIn({ CREW_ROLE: "worker" }, { toolName, input: { command } }))?.reason ?? "", /Tier 2 or unchecked path\(s\): .*package\.json/, JSON.stringify(command));
+				}
+			}
+		});
+	}
+	test("echo x >pack\\rage.json asks (Git Bash drops the \\r)", async () => {
+		assert.match((await gateIn({ CREW_ROLE: "worker" }, bash("echo x >pack\rage.json")))?.reason ?? "", /Tier 2 or unchecked path\(s\): .*package\.json/);
+		assert.ok(tier2PathsInCommand(proj, "echo x >pack\rage.json").includes("package.json"));
+		assert.ok(outsidePathsInCommand(proj, "cat\u3000../x").some((h) => h.includes("outside the project")));
+	});
+});
+
 describe("crew state is all of the crew home but worktrees/ and trials/, resolved (not just named)", () => {
 	const home = mkdtempSync(join(tmpdir(), "gate-crewhome-"));
 	after(() => rmSync(home, { recursive: true, force: true }));
@@ -372,6 +392,12 @@ describe("crew state is all of the crew home but worktrees/ and trials/, resolve
 			}
 		});
 	}
+	test("a blank PowerShell (or Git Bash) reads as whitespace still separates words for the crew-state check", async () => {
+		for (const b of PS_BLANKS) {
+			await blocked({ toolName: "powershell", input: { command: `gc${b}../../panel/token` } });
+			await blocked(bash(`cat${b}../../panel/token`));
+		}
+	});
 	test("cd into crew state, then a relative path (cd ../.. && cat panel/token)", async () => {
 		for (const cmd of ["cd ../.. && cat panel/token", "cd ../..; cat settings.json", "cd .. && cd .. && cat lists/l1.json", "cd ../../panel && cat token", "pushd ../.. && cat panel/token", "cd ~/.crew && cat x", "cd && cat .crew/lists/l1.json", "cd - && cat panel/token", "cd $CREW_HOME && cat panel/token", "popd && cat panel/token", "cd .. && cat ../lists/l1.json", "cd src && cat ../../../panel/token", "cd src; cd ..; cd ..; cat ../settings.json"]) {
 			await blocked(bash(cmd));
