@@ -33,7 +33,10 @@ export const DANGEROUS: RegExp[] = [
 /** Any shell syntax that can chain, substitute, redirect or hide a second command. */
 const SHELL_SYNTAX = /[\r\n;&|<>`$(){}\\]/;
 /** Options that turn a read-only command into a writing or executing one. */
-const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls|--ext-diff|--textconv|-c)(=|\s|$)/i;
+const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls|--ext-diff|--textconv)(=|\s|$)/i;
+/** `-c` runs a program or sets config (`sh -c`, `git -c`), but these read it as a count or a format: `tail -c 20`, `od -c`, `hexdump -C`. */
+const RUNS_C = /(^|\s)-c(=|\s|$)/i;
+const C_IS_FORMAT = /^\s*(head|tail|wc|od|hexdump|xxd)\s/i;
 /** Long options that write or run a program. git takes any unambiguous start of one (`--ext` for `--ext-diff`), so a start counts. */
 const RUNS_PROGRAM = ["--output", "--ext-diff", "--textconv", "--exec", "--pre", "--pre-glob", "--hostname-bin"];
 const abbreviatesRunsProgram = (command: string) =>
@@ -42,7 +45,7 @@ const abbreviatesRunsProgram = (command: string) =>
 		return name.length > 2 && name.startsWith("--") && RUNS_PROGRAM.some((o) => o.startsWith(name));
 	});
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
@@ -82,8 +85,8 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 	return !parts.some((part) => readsLinkedEnviron(cwd, part, fsr));
 }
 
-/** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not). */
-const READS_FILES = /^(cat|type|head|tail|grep|rg|wc)$/i;
+/** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
+const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/i;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -243,10 +246,27 @@ function isSingleReadOnly(command: string): boolean {
 	// `rg -z` (`--search-zip`, or `z` among short flags) runs a decompressor program on each file.
 	if (/^\s*rg\s/i.test(command) && shellWords(command).some((w) => w === "--search-zip" || /^-[^-]*z/.test(w))) return false;
 	// Also with quotes dropped, as the program gets it: `git diff '--output=package.json'` writes the file.
-	if ([command, shellWords(command).join(" ")].some((c) => WRITING_OPTIONS.test(c) || abbreviatesRunsProgram(c))) return false;
+	const writes = (c: string) => WRITING_OPTIONS.test(c) || (RUNS_C.test(c) && !C_IS_FORMAT.test(command)) || abbreviatesRunsProgram(c);
+	if ([command, shellWords(command).join(" ")].some(writes)) return false;
+	if (/^\s*xxd\s/i.test(command) && xxdWrites(shellWords(command).slice(1))) return false;
 	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/i.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
+}
+
+/**
+ * Whether xxd's words revert (`-r`) or name a second file, which xxd writes. xxd reads `--x` as `-x` and an option by its start
+ * (`-revert`), and stops reading options at the first file: every word after it is a file too. A value option's value is skipped.
+ */
+function xxdWrites(args: string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a === "--") return args.length - i - 1 > 1;
+		if (a === "-" || !a.startsWith("-")) return args.length - i > 1;
+		if (/^--?r/i.test(a)) return true; // also `-R` (colour, takes a value): refused rather than parsed
+		if (/^--?(c|cols|g|groupsize|l|len|n|name|o|s|seek)$/.test(a)) i++;
+	}
+	return false;
 }
 
 /**

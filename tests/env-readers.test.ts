@@ -346,3 +346,44 @@ describe("a thread's root and cwd links lead anywhere too (review round 2)", () 
 		assert.equal(readsEnvironmentFile("ls /proc/self/task/1/root/etc"), false);
 	});
 });
+
+/** crew#221: every guard still bites inside a pipe of read-only parts. Links only: nothing here reads a real environ file. */
+describe("crew#221: the guards still bite inside a read-only pipe", { skip: process.platform !== "linux" && "links to /proc exist on Linux only" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-pipe-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	writeFileSync(join(d, "README.md"), "hi\n");
+	symlinkSync("/proc/self/environ", join(d, "x"));
+	symlinkSync("/proc/self/fd", join(d, "fd"));
+	const job = `cd "${d}" && git status --short && tail -c 20 README.md | od -c | tail -3`;
+	test("the job's check runs for a crew role and a person with no prompt and no Jev", async () => {
+		for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+			assert.deepEqual(await gateWith(job, env, { rating: 1 }, d), { verdict: undefined, asked: [] });
+		}
+	});
+	test("a link to environ, or a `..` after a link, in any part: not read-only; asked or refused, never Jev", async () => {
+		for (const c of ["cat x | od -c", "od -c x | tail -3", "git status && hexdump -C x | head", "xxd x | head", "od -c fd/../environ | tail -3", "cat /proc/self/environ | od -c", "git status | env", "echo ok | printenv"]) {
+			assert.equal(isReadOnly(c, d, true), false, c);
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env, {}, d);
+				assert.equal(verdict?.block, true, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+	});
+	test("a person-only crew command in a pipe is refused for a crew role", async () => {
+		for (const c of ["git status | crew approve", "echo ok && crew run | od -c", "echo crew run | od -c"]) {
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker" }, {}, d);
+			assert.match(verdict?.reason ?? "", /may not send work outside/, c);
+			assert.deepEqual(asked, [], c);
+		}
+	});
+	test("a Tier 2 write in a pipe, in each scanner spelling, and non-ASCII text: not read-only, and the Tier 2 path is named", async () => {
+		for (const c of ["cat README.md | tee package.json", "od -c README.md > package.json", "cat README.md | tee pack\rage.json", "cat README.md | tee　package.json"]) {
+			assert.equal(isReadOnly(c, d, true), false, c);
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker" }, {}, d);
+			assert.match(verdict?.reason ?? "", /Tier 2 or unchecked path\(s\):.*\bpackage\.json/, c);
+			assert.deepEqual(asked, [], c);
+		}
+		assert.equal(isReadOnly('echo "é" | od -c', d, true), false);
+	});
+});

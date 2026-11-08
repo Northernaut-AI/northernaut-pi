@@ -174,6 +174,48 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	}
 });
 
+describe("isReadOnly: common read-only checks (crew#221)", () => {
+	const proj = mkdtempSync(join(tmpdir(), "gate-221-"));
+	after(() => rmSync(proj, { recursive: true, force: true }));
+	writeFileSync(join(proj, "README.md"), "hi\n");
+	// The two checks a real crew job (j202611081954g293) parked on.
+	const JOB = [`cd "${proj}" && git status --short && tail -c 20 README.md | od -c | tail -3`,
+		`cd "${proj}" && git status --short && echo "--- diff:" && git diff -- README.md && echo "--- tail:" && tail -n 1 README.md && od -c README.md | tail -n 3 && git log --oneline -3 -- README.md`];
+	test("the job's two checks, run in the project: read-only, and they name no outside path; PowerShell stays strict", () => {
+		for (const cmd of JOB) {
+			assert.equal(isReadOnly(cmd, proj, true), true, cmd);
+			assert.deepEqual(outsidePathsInCommand(proj, cmd), [], cmd);
+			assert.equal(isReadOnly(cmd, proj), false, `powershell: ${cmd}`);
+		}
+		assert.equal(isReadOnly("od -c README.md", proj), true, "one plain command in PowerShell, as cat");
+	});
+	test("od, hexdump and xxd read; -c is a count or a format for head, tail, wc, od, hexdump and xxd only", () => {
+		for (const cmd of ["od -c README.md", "od -An -tx1 README.md", "hexdump -C README.md", "hexdump -c README.md | head", "xxd README.md", "xxd -l 16 README.md", "xxd -c 8 -g 1 README.md", "xxd -s 4 -len 8 README.md", "xxd -p README.md",
+			"cat README.md | xxd", "cat README.md | xxd -","head -c 5 README.md", "tail -c 20 README.md", "wc -c README.md"]) {
+			assert.equal(isReadOnly(cmd, proj, true), true, cmd);
+		}
+		for (const cmd of ["git -c core.pager=x log", "sh -c ls", "ls -c && od -c README.md"]) assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+	});
+	test("xxd that reverts or names a second file (which it writes): not read-only", () => {
+		for (const cmd of ["xxd -r a b", "xxd -r a", "xxd -revert a", "xxd --revert a", "xxd -rp a", "xxd '-r' a", "xxd -R always a", "xxd a b", "xxd -l 16 a b", "xxd a -r", "xxd -- a b", "xxd -o 4 a", "cat a | xxd -r - b", "xxd -seekX 5 a"]) {
+			assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+			assert.equal(isReadOnly(cmd, proj), false, `powershell: ${cmd}`);
+		}
+	});
+	test("echo and printf with literal arguments, in single or double quotes; $, backticks, \\, redirection and printf -v are not", () => {
+		for (const cmd of ['echo "--- diff:"', "echo 'x' \"y\" z", "printf '%s\\n' \"a b\"", 'echo "a; b | c > d" && ls', 'git status >/dev/null && echo "ok"']) assert.equal(isReadOnly(cmd, proj, true), true, cmd);
+		for (const cmd of ['echo "$HOME"', 'echo "${HOME}"', 'echo "`id`"', "echo $HOME", 'printf "a\\n"', "printf -v x y", "echo x > out.txt", "echo x >> out.txt", 'echo "x" >/dev/nullx', "echo x 1>&2"]) {
+			assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+		}
+	});
+	test("a pipe of read-only parts is read-only; tee, a program or a redirection to a file in it is not", () => {
+		for (const cmd of ["cat README.md | od -c | tail -3", "git log | head -5 | wc -l", "od -c README.md 2>/dev/null | tail -3"]) assert.equal(isReadOnly(cmd, proj, true), true, cmd);
+		for (const cmd of ["cat a | tee b", "cat a | tee", "git log | tee -a log.txt | head", "od -c a | sh", "cat a | od -c > b", "ls | xargs cat", "cat a | node x.js", 'echo "é" | od -c']) {
+			assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+		}
+	});
+});
+
 describe("Tier 2 paths", () => {
 	const dir = mkdtempSync(join(tmpdir(), "gate-"));
 	after(() => rmSync(dir, { recursive: true, force: true }));
