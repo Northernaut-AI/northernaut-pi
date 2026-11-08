@@ -421,6 +421,14 @@ describe("a reader's file word that leads through a link outside the project, to
 	test("through a link to a Tier 2 file, or to a credential file directly or through a link: not read-only", () => {
 		for (const c of ["cat pj", "od -c e", "cat .env.local", "xxd sub/../.env.local"]) assert.equal(isReadOnly(c, d, true), false, c);
 	});
+	test("an example env file that is a regular file, at any depth: still read-only; a link with that name, or any other .env* or .npmrc: not", () => {
+		mkdirSync(join(d, "cfg"));
+		for (const f of [".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults", "cfg/.env.example"]) writeFileSync(join(d, f), "FAKE=\n");
+		writeFileSync(join(d, ".npmrc"), "fake\n");
+		symlinkSync(".env.local", join(d, "cfg", ".env.sample"));
+		for (const c of ["cat .env.example", "od -c .env.sample", "head .env.template", "tail .env.dist", "wc .env.defaults", "cat cfg/.env.example", "cat ./.env.example | od -c"]) assert.equal(isReadOnly(c, d, true), true, c);
+		for (const c of ["cat cfg/.env.sample", "cat .env", "cat .env.local", "cat .env.example.local", "cat .env.examples", "cat .npmrc", "cat cfg/.env.missing", "cat .env.dist2"]) assert.equal(isReadOnly(c, d, true), false, c);
+	});
 	test("a plain file, a link to a plain file and a Tier 2 file read directly: still read-only", () => {
 		for (const c of ["cat plain", "od -c plain", "xxd p2", "cat package.json", "tail -c 20 plain | od -c | tail -3"]) assert.equal(isReadOnly(c, d, true), true, c);
 	});

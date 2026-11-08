@@ -3,7 +3,7 @@
  * without Pi. See tests/gate-rules.test.ts. Lives in lib/ so Pi does not load it as an extension.
  */
 
-import { type Dirent, existsSync, globSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { type Dirent, existsSync, globSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,10 +100,20 @@ function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPath
 }
 
 const CREDENTIALS = [".env*", "**/.env*", ".npmrc", "**/.npmrc"].map((g) => globMatcher(g));
+/** Env templates with no secrets, read-only when they are a regular file on a path with no link (`cat .env.example`). */
+const ENV_TEMPLATES = new Set([".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults"]);
+const isEnvTemplate = (cwd: string, rel: string, noLink: boolean) => {
+	if (!noLink || !ENV_TEMPLATES.has(rel.split("/").pop() ?? "")) return false;
+	try {
+		return lstatSync(join(cwd, rel)).isFile();
+	} catch {
+		return false; // missing or unreadable: still a credential name (fails closed)
+	}
+};
 
 /**
  * A reader's file words (globs expanded, a plain word without `.` or `/` included) resolved through every link: one that names a
- * credential file (`.env*`, `.npmrc`) at all, or leads through a link outside the project or to a Tier 2 path. A word with no link keeps
+ * credential file (`.env*` but a regular-file template such as `.env.example`, `.npmrc`) at all, or leads through a link outside the project or to a Tier 2 path. A word with no link keeps
  * its rules: `cat package.json` stays read-only, and a person may still read `../x` (crew roles get the outside check). A glob or a
  * resolver over its budget counts (crew#221 review).
  */
@@ -113,8 +123,10 @@ export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths
 		for (const v of words.flatMap(wordValues)) {
 			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
 				const [given, ...real] = candidatePaths(cwd, p, fsr);
-				if ([given, ...real].some((c) => !c.outside && CREDENTIALS.some((m) => m.test(c.rel)))) hits.add(`${v} (a credential file)`);
-				else if (given.outside || real.every((c) => c.rel === given.rel)) continue;
+				const noLink = real.every((c) => c.rel === given.rel);
+				const credential = [given, ...real].some((c) => !c.outside && CREDENTIALS.some((m) => m.test(c.rel)));
+				if (credential && !isEnvTemplate(cwd, given.rel, noLink)) hits.add(`${v} (a credential file)`);
+				else if (given.outside || noLink) continue;
 				else if (real.some((c) => c.outside)) hits.add(`${v} (a link that leads outside the project)`);
 				else if (isTier2Path(cwd, p, [], fsr)) hits.add(`${v} (a link to a Tier 2 path)`);
 			}
