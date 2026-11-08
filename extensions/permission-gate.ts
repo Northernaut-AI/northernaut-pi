@@ -9,7 +9,7 @@
  *   1. crew roles may never send work outside (git push, gh pr create, curl POST, crew merge...): blocked.
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
  *   3. a plainly read-only command (no shell syntax, no writing options), or for bash read-only parts joined by &&, ||, ; or |,
- *      with `cd` to the project root, 2>&1 and 2>/dev/null allowed: allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
+ *      with `cd` to the project root, 2>&1, 2>/dev/null and >/dev/null allowed: allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
  *      Never a command that names a process's environment file (`/proc/self/environ` and its spellings), in any session.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
  *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS

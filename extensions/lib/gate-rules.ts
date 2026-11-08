@@ -51,8 +51,8 @@ export function isDangerous(command: string): boolean {
 /** `git branch` and `git remote` are read-only only in their listing forms. */
 const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/i;
 const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/i;
-/** The only redirections a read-only command may have: `2>&1` and `2>/dev/null`, each a word of its own. */
-const HARMLESS_REDIRECT = /(?<=[ \t])2>(&1|[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
+/** The only redirections a read-only command may have: `2>&1`, `2>/dev/null` and `>/dev/null`, each a word of its own. */
+const HARMLESS_REDIRECT = /(?<=[ \t])(2>&1|2?>[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
 
 /**
  * Anything but printable ASCII and tab: PowerShell reads U+2018-U+201E as quotes, and bash splits words only on space, tab and newline
@@ -64,8 +64,8 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
  * True for a plainly read-only command: one with no shell syntax or writing options. For `bash` only, also parts joined by `&&`, `||`,
  * `;` or `|` that are each such a command or `cd <path>` to the project root itself (`isProjectRoot`; without `cwd` a `cd` is not
  * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, `&`, `|&` and every
- * redirection but `2>&1` and `2>/dev/null` keep a command from being read-only, and so does any newline or character outside printable
- * ASCII and tab (NOT_PLAIN), quoted or not (#42). PowerShell reads quotes and operators its own way, so it gets one plain
+ * redirection but `2>&1`, `2>/dev/null` and `>/dev/null` keep a command from being read-only, and so does any newline or character outside
+ * printable ASCII and tab (NOT_PLAIN), quoted or not (#42, crew#221). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before. For every tool, a command that names a process's environment file never is (`readsEnvironmentFile`, #43).
  */
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths()): boolean {
@@ -592,7 +592,7 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
  * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra). `2>&1` and
- * `2>/dev/null` (HARMLESS_REDIRECT) name no path.
+ * `2>/dev/null` and `>/dev/null` (HARMLESS_REDIRECT) name no path.
  */
 export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths()): string[] {
 	const matcher = tier2Matcher(cwd, extraGlobs, fsr);
@@ -611,7 +611,7 @@ function scannedForms(command: string): string[] {
 /**
  * Paths a command names outside the project (`..`, `/etc/x`, `~`, a symlink that points out, also as an attached option
  * value: `-f/etc/x`), and what cannot be checked (`~user`, `~+`). A `cd` with no target goes to `~`. For crew roles even a
- * read-only command that names one is not allowed outright: it asks. `2>/dev/null` (HARMLESS_REDIRECT) names no path (#42).
+ * read-only command that names one is not allowed outright: it asks. `2>/dev/null` and `>/dev/null` (HARMLESS_REDIRECT) name no path (#42).
  */
 export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths()): string[] {
 	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, c.replace(HARMLESS_REDIRECT, " "), fsr)))];
