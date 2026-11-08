@@ -96,6 +96,12 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	for (const cmd of ["printf '%s\\n' a && cat b", "grep -v x a", "ls -v", "printf -- '%s' x", "cat a | grep -v b"]) {
 		test(`still read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj), true));
 	}
+	test("tier2PathsInCommand: 2>/dev/null and 2>&1 name no path; a real Tier 2 path next to them still counts", () => {
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>/dev/null"), []);
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>&1 | tail -5"), []);
+		assert.deepEqual(tier2PathsInCommand(proj, "sed -i s/a/b/ package.json 2>/dev/null"), ["package.json"]);
+		assert.ok(tier2PathsInCommand(proj, "npm test >/dev/null").length > 0, ">/dev/null is not one of them");
+	});
 	test("2>/dev/null names no outside path; /dev/null as a word still does", () => {
 		assert.deepEqual(outsidePathsInCommand(proj, "git log 2>/dev/null | head"), []);
 		assert.ok(outsidePathsInCommand(proj, "cat /dev/null").length > 0);

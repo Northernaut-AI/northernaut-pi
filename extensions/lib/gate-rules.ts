@@ -469,10 +469,11 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
  * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
- * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra).
+ * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra). `2>&1` and
+ * `2>/dev/null` (HARMLESS_REDIRECT) name no path.
  */
 export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths()): string[] {
-	return pathsInCommand(cwd, command, tier2Matcher(cwd, extraGlobs, fsr), false, crew, fsr);
+	return pathsInCommand(cwd, command.replace(HARMLESS_REDIRECT, " "), tier2Matcher(cwd, extraGlobs, fsr), false, crew, fsr);
 }
 
 /**
