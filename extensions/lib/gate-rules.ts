@@ -42,20 +42,114 @@ const abbreviatesRunsProgram = (command: string) =>
 		return name.length > 2 && name.startsWith("--") && RUNS_PROGRAM.some((o) => o.startsWith(name));
 	});
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|view|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
 }
 
-/** True only for a single, plainly read-only command with no shell syntax or writing options. */
 /** `git branch` and `git remote` are read-only only in their listing forms. */
 const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/i;
 const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/i;
+/** The only redirections a read-only command may have: `2>&1` and `2>/dev/null`, each a word of its own. */
+const HARMLESS_REDIRECT = /(?<=[ \t])2>(&1|[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
 
-export function isReadOnly(command: string): boolean {
-	if (SHELL_SYNTAX.test(command)) return false;
-	if (WRITING_OPTIONS.test(command) || abbreviatesRunsProgram(command)) return false;
+/**
+ * Anything but printable ASCII and tab: PowerShell reads U+2018-U+201E as quotes, and bash splits words only on space, tab and newline
+ * (`cd .\v` goes into a folder named `.\v`). A command with one is never read-only, for any tool.
+ */
+const NOT_PLAIN = /[^\x20-\x7e\t]/;
+
+/**
+ * True for a plainly read-only command: one with no shell syntax or writing options. For `bash` only, also parts joined by `&&`, `||`,
+ * `;` or `|` that are each such a command or `cd <path>` to the project root itself (`isProjectRoot`; without `cwd` a `cd` is not
+ * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, `&`, `|&` and every
+ * redirection but `2>&1` and `2>/dev/null` keep a command from being read-only, and so does any newline or character outside printable
+ * ASCII and tab (NOT_PLAIN), quoted or not (#42). PowerShell reads quotes and operators its own way, so it gets one plain
+ * command only, as before.
+ */
+export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform): boolean {
+	if (NOT_PLAIN.test(command)) return false;
+	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command);
+	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
+	if (!parts) return false;
+	for (const part of parts) {
+		const words = shellWords(part);
+		if (words[0] !== "cd") {
+			if (!isSingleReadOnly(part)) return false;
+		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], platform)) return false;
+	}
+	return true;
+}
+
+/**
+ * Whether a `cd` target (a shell word, quotes removed) is the project root itself: Claude Code's `cd "<project>" &&`. Not a subfolder,
+ * which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`). No path transform: the
+ * word is `.`, `./`, or `cwd` as given; on win32 also with `\` and `/` swapped, the drive letter in either case, or as git-bash's `/c/...`. A word with `@`,
+ * a leading `~` (bash expands it only there; `FURKAN~1` is literal) or `-`, `file:`, a glob or brace, `$`, a character outside printable ASCII, a `..` segment, or a segment that ends in a
+ * dot or space never is (bash, Pi and Windows each read those their own way).
+ */
+function isProjectRoot(cwd: string, target: string, platform: NodeJS.Platform): boolean {
+	if (target === "." || target === "./") return true;
+	if (/[@$*?[\]{}]|file:|^[-~]|[^\x20-\x7e]|(^|[\\/])\.\.([\\/]|$)|[. ]([\\/]|$)/i.test(target)) return false;
+	// Only the drive letter in any case: NTFS can make a folder case-sensitive, so the rest must match as given.
+	const win = (p: string) => p.replace(/\\/g, "/").replace(/^\/([a-z])(?=\/|$)/i, "$1:").replace(/^[a-z]:/i, (d) => d.toLowerCase());
+	return platform === "win32" ? win(target) === win(cwd) : target === cwd;
+}
+
+/** `command` with the text inside single quotes, which the shell keeps literal, as `_`. */
+function blankSingleQuoted(command: string): string {
+	let out = "";
+	let quote = "";
+	for (const c of command) {
+		if (quote === "'" && c !== "'") {
+			out += "_";
+			continue;
+		}
+		if (quote) {
+			if (c === quote) quote = "";
+		} else if (c === "'" || c === '"') quote = c;
+		out += c;
+	}
+	return out;
+}
+
+/** A command's parts at `&&`, `||`, `;` and `|` outside quotes; undefined for an empty part, `&`, `|&`, an open quote or other syntax. */
+function readOnlyParts(command: string): string[] | undefined {
+	const parts: string[] = [];
+	let cur = "";
+	let quote = "";
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		// Rejected inside double quotes too, where `$` and backticks still run; single quotes keep everything literal.
+		if (quote !== "'" && /[\r\n<>`$(){}\\]/.test(c)) return undefined;
+		if (quote) {
+			if (c === quote) quote = "";
+		} else if (c === "'" || c === '"') quote = c;
+		else if (";|&".includes(c)) {
+			const op = c !== ";" && command[i + 1] === c ? c + c : c;
+			if (op === "&" || command[i + op.length] === "&") return undefined; // a background job, `|&`, `;&`
+			parts.push(cur);
+			cur = "";
+			i += op.length - 1;
+			continue;
+		}
+		cur += c;
+	}
+	parts.push(cur);
+	return quote || parts.some((p) => !p.trim()) ? undefined : parts;
+}
+
+/** True only for a single, plainly read-only command with no shell syntax or writing options. */
+function isSingleReadOnly(command: string): boolean {
+	if (SHELL_SYNTAX.test(blankSingleQuoted(command))) return false;
+	// `printf -v NAME` sets a shell variable that later parts use (`printf -v PATH bin; ls` runs ./bin/ls). The other READ_ONLY
+	// commands change no shell state, and a part that starts with `NAME=value` or a builtin such as `export` never matches READ_ONLY.
+	if (/^\s*printf\s/i.test(command) && shellWords(command).some((w) => /^-[^-]*v/.test(w))) return false;
+	// `rg -z` (`--search-zip`, or `z` among short flags) runs a decompressor program on each file.
+	if (/^\s*rg\s/i.test(command) && shellWords(command).some((w) => w === "--search-zip" || /^-[^-]*z/.test(w))) return false;
+	// Also with quotes dropped, as the program gets it: `git diff '--output=package.json'` writes the file.
+	if ([command, shellWords(command).join(" ")].some((c) => WRITING_OPTIONS.test(c) || abbreviatesRunsProgram(c))) return false;
 	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/i.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
@@ -102,6 +196,9 @@ export const DEFAULT_TIER2 = [
 	".github/**",
 	"package.json",
 	"**/package.json",
+	// A planted `registry=` with `_authToken=${VAR}` sends that variable to the worker's server at the next npm call.
+	".npmrc",
+	"**/.npmrc",
 	"migrations/**",
 	"supabase/migrations/**",
 	"**/auth/**",
@@ -362,7 +459,7 @@ function tier2Matcher(cwd: string, extraGlobs: Tier2Extra, fsr: RealPaths): (raw
 	};
 }
 
-/** Splits a shell command into words, honouring quotes. Operators (; | & < > ( )) end a word. */
+/** Splits a shell command into words, honouring quotes. Bash's blanks (space, tab, newline) and operators (; | & < > ( )) end a word. */
 export function shellWords(command: string): string[] {
 	const words: string[] = [];
 	let cur = "";
@@ -375,7 +472,7 @@ export function shellWords(command: string): string[] {
 		} else if (c === "'" || c === '"') {
 			quote = c;
 			inWord = true;
-		} else if (/[\s;|&<>()`]/.test(c)) {
+		} else if (/[ \t\n;|&<>()`]/.test(c)) {
 			if (inWord) words.push(cur);
 			cur = "";
 			inWord = false;
@@ -395,18 +492,33 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
  * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
- * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra).
+ * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra). `2>&1` and
+ * `2>/dev/null` (HARMLESS_REDIRECT) name no path.
  */
 export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths()): string[] {
-	return pathsInCommand(cwd, command, tier2Matcher(cwd, extraGlobs, fsr), false, crew, fsr);
+	const matcher = tier2Matcher(cwd, extraGlobs, fsr);
+	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, c.replace(HARMLESS_REDIRECT, " "), matcher, false, crew, fsr)))];
+}
+
+/**
+ * A command as the path scanners read it: as given (bash's blanks); with every blank PowerShell reads as whitespace (JS `\s`, `\r`
+ * included, and U+0085) as a space; and with every `\r` dropped (Git Bash's igncr). The scanners check each and merge the hits: fails
+ * closed.
+ */
+function scannedForms(command: string): string[] {
+	return [...new Set([command, command.replace(/[\s\u0085]/g, " "), command.replace(/\r/g, "")])];
 }
 
 /**
  * Paths a command names outside the project (`..`, `/etc/x`, `~`, a symlink that points out, also as an attached option
  * value: `-f/etc/x`), and what cannot be checked (`~user`, `~+`). A `cd` with no target goes to `~`. For crew roles even a
- * read-only command that names one is not allowed outright: it asks.
+ * read-only command that names one is not allowed outright: it asks. `2>/dev/null` (HARMLESS_REDIRECT) names no path (#42).
  */
-export function outsidePathsInCommand(cwd: string, command: string, fsr = new RealPaths()): string[] {
+export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths()): string[] {
+	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, c.replace(HARMLESS_REDIRECT, " "), fsr)))];
+}
+
+function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): string[] {
 	const outside = (p: string) => {
 		const out = candidatePaths(cwd, p, fsr).find((c) => c.outside);
 		return out && `${out.rel} (outside the project)`;
@@ -516,8 +628,9 @@ export function shellSegments(command: string): string[][] {
 		} else if (ch === "'" || ch === '"') {
 			quote = ch;
 			inWord = true;
-		} else if (/[;|&\n\r()]/.test(ch)) endSegment();
-		else if (/[\s<>]/.test(ch)) endWord();
+		} else if (/[;|&\n()]/.test(ch)) endSegment();
+		// Only bash's blanks: \r, \v, U+00A0 and the like are part of the word, as bash reads them.
+		else if (/[ \t<>]/.test(ch)) endWord();
 		else {
 			cur += ch;
 			inWord = true;
@@ -920,8 +1033,176 @@ export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome
 		const command = (input as { command?: unknown } | undefined)?.command;
 		if ((tool !== "bash" && tool !== "powershell") || typeof command !== "string") return undefined;
 		if (command.length > MAX_CHECKED_COMMAND) return `command too large to check (${command.length} characters, at most ${MAX_CHECKED_COMMAND})`;
-		return crewStateInCommand(cwd, command, homes, 0, { left: GLOB_BUDGET }, fsr);
+		// One glob budget for both forms (scannedForms), as for one command.
+		const budget = { left: GLOB_BUDGET };
+		for (const form of scannedForms(command)) {
+			const hit = crewStateInCommand(cwd, form, homes, 0, budget, fsr);
+			if (hit) return hit;
+		}
+		return undefined;
 	} catch (e) {
 		return `could not be checked (${e instanceof Error ? e.message : String(e)})`;
+	}
+}
+
+/** readsEnvironment: shells, and interpreters that run a here-string or here-document (`tclsh <<< ...`, `python3 <<EOF`). */
+const ENV_SHELLS = /^(sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd)$/;
+const ENV_INTERPRETERS = /^(tclsh|wish|python\d*(\.\d+)?|node|perl|ruby|php|lua|rscript|deno|bun|awk|gawk)$/;
+/** Programs that run a later word as a command: every word after one counts as a program, whatever its options (`sudo -u x env`). */
+const ENV_WRAPPERS = new Set(["sudo", "exec", "command", "nohup", "xargs", "time", "nice", "timeout", "stdbuf", "busybox", "builtin", "doas", "chrt", "ionice", "taskset", "setsid", "flock", "watch", "strace", "ltrace", "eval", "coproc", "runuser", "su"]);
+/** Longer commands are refused without being read (the reader's work grows with the command). */
+export const MAX_READ_CHARS = 20_000;
+/** Shell words after which a command starts. */
+const ENV_KEYWORDS = new Set(["{", "then", "do", "else", "elif", "if", "while", "until", "!"]);
+/** Operators after which a command starts; `|` and `|&` also feed it on stdin. */
+const ENV_STARTS = new Set(["|", "|&", ";", "&&", "||", "&", "(", "\n", "`", "$("]);
+
+type ShellToken = { op: string } | { word: string; raw: string };
+
+/**
+ * A command's words as the shell reads them, quotes and backslashes dropped (`e'nv'`, `pr\intenv`); `raw` keeps the backslashes, for a
+ * Windows path (`C:\bin\env.exe`). Operators come as `{ op }`: the command separators, `(`, `)`, a backtick, `$(`, and the redirections.
+ */
+function lexShell(command: string): ShellToken[] {
+	const out: ShellToken[] = [];
+	let word = "";
+	let raw = "";
+	let open = false;
+	const end = () => {
+		if (open) out.push({ word, raw });
+		word = raw = "";
+		open = false;
+	};
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		const two = command.slice(i, i + 2);
+		const three = command.slice(i, i + 3);
+		if (c === "'" || (c === "$" && command[i + 1] === "'")) {
+			if (c === "$") i++; // `$'...'` as `'...'`: its escapes are not read, which fails closed only for the plain ones
+			const j = command.indexOf("'", i + 1);
+			const part = command.slice(i + 1, j < 0 ? undefined : j);
+			word += part;
+			raw += part;
+			open = true;
+			i = j < 0 ? command.length : j;
+		} else if (c === '"') {
+			let j = i + 1;
+			for (; j < command.length && command[j] !== '"'; j++) {
+				if (command[j] === "\\" && j + 1 < command.length) raw += command[j++];
+				word += command[j];
+				raw += command[j];
+			}
+			open = true;
+			i = j;
+		} else if (c === "\\") {
+			if (command[i + 1] !== "\n") (word += command[i + 1] ?? ""), (raw += c + (command[i + 1] ?? ""));
+			open = command[i + 1] !== "\n" || open;
+			i++;
+		} else if (c === " " || c === "\t" || c === "\r") end();
+		else if (three === "<<<" || ["|&", "||", "&&", "<<", ">>", ">&", "&>", "$("].includes(two)) {
+			end();
+			out.push({ op: three === "<<<" ? three : two });
+			i += three === "<<<" ? 2 : 1;
+		} else if ("|&;()<>\n`".includes(c)) {
+			end();
+			out.push({ op: c });
+		} else {
+			word += c;
+			raw += c;
+			open = true;
+		}
+	}
+	end();
+	return out;
+}
+
+const ENV_REDIRECT = /^(<|>|<<|<<<|>>|>&|&>)$/;
+/** A program's name: its last path part, in lower case, with no `.exe`, from the word and from the raw word. */
+const envProgramOf = (t: { word: string; raw: string }) => [t.word, t.raw].map((w) => w.replace(/^.*[\\/]/, "").toLowerCase().replace(/\.exe$/, ""));
+
+/** Whether one command line, as tokens, starts a program that reads the environment (`readsEnvironment`'s word rules). */
+function readsEnvironmentWords(tokens: ShellToken[]): boolean {
+	let start = true; // a command may start at this word
+	let piped = false; // the command that starts here reads a pipe
+	let wrapped = false; // after a wrapper, every word of the simple command counts as a program
+	let skipTarget = false;
+	for (let i = 0; i < tokens.length; i++) {
+		const t = tokens[i];
+		if ("op" in t) {
+			if (ENV_STARTS.has(t.op)) (start = true), (piped = t.op === "|" || t.op === "|&"), (wrapped = false);
+			skipTarget = ENV_REDIRECT.test(t.op);
+			continue;
+		}
+		if (skipTarget) {
+			skipTarget = false;
+			continue;
+		}
+		const names = envProgramOf(t);
+		const is = (re: RegExp | string) => names.some((n) => (typeof re === "string" ? n === re : re.test(n)));
+		if (!start) {
+			if (/^-(exec|execdir|ok)$/.test(t.word)) start = true; // find runs the next word
+			continue;
+		}
+		// Still a command position: `{ set; }`, `FOO=1 env`, and a redirection's file descriptor (`2>&1 env`).
+		if (ENV_KEYWORDS.has(t.word) || /^[A-Za-z_]\w*=/.test(t.word) || (/^\d+$/.test(t.word) && ENV_REDIRECT.test((tokens[i + 1] as { op?: string } | undefined)?.op ?? ""))) continue;
+		// The simple command from here: its words, up to the next separator (redirections and their targets left out).
+		const args: string[] = [];
+		const ops: string[] = [];
+		for (let j = i + 1; j < tokens.length; j++) {
+			const a = tokens[j];
+			if ("op" in a) {
+				if (ENV_STARTS.has(a.op) || a.op === ")") break;
+				ops.push(a.op);
+				if (ENV_REDIRECT.test(a.op)) j++;
+			} else args.push(a.word);
+		}
+		const next = "word" in (tokens[i + 1] ?? {}) ? (tokens[i + 1] as { word: string }).word : undefined;
+		if (is(/^(env|printenv|compgen)$/)) return true;
+		if (is("set") && (!next || !/^[-+]/.test(next))) return true;
+		if (is(/^(export|declare|typeset)$/) && !(next && /^[A-Za-z_]\w*(=|$)/.test(next))) return true;
+		if (is("ps") && args.some((a) => /e/i.test(a))) return true;
+		if (is("jq") && args.some((a) => /\benv\b|\$ENV\b/.test(a))) return true;
+		if (is("cmake") && args.some((a) => a.toLowerCase() === "environment")) return true;
+		if (is(/^(npm|pnpm|yarn)$/) && /^(run|run-script)? ?env$/.test(args.filter((a) => !a.startsWith("-")).slice(0, 2).join(" "))) return true;
+		if (is("eval") && readsEnvironment(args.join(" "))) return true;
+		if (is(ENV_SHELLS) || is(/^(su|runuser)$/)) {
+			if (is(ENV_SHELLS) && (piped || args.includes("-s") || ops.some((o) => o === "<<" || o === "<<<"))) return true;
+			// `bash -c '<script>'`, `bash -lc ...`, `sh -c -e '<script>'`, `su -c ...`, `cmd /c ...`: the script is a command line of its own.
+			const c = args.findIndex((a) => /^-[a-z]*c$/i.test(a) || /^\/[ck]$/i.test(a));
+			const script = /^\//.test(args[c] ?? "") ? args.slice(c + 1).join(" ") : args.slice(c + 1).find((a) => !a.startsWith("-"));
+			if (c >= 0 && readsEnvironment(script ?? "")) return true;
+		}
+		if (is(ENV_INTERPRETERS) && (piped || ops.some((o) => o === "<<" || o === "<<<")) && !args.some((a) => !a.startsWith("-"))) return true;
+		if (names.some((n) => ENV_WRAPPERS.has(n))) wrapped = true; // fails closed: `timeout -s KILL 5 env`, `exec -a x env`
+		if (!wrapped) (start = false), (piped = false);
+	}
+	return false;
+}
+
+/**
+ * Whether a command reads the process environment (#41, crew #205): Jev's question is about damage only, so it rates printing a secret
+ * as safe. A built name (`'e'+'nv'`) passes this check (crew ADR 0022 says why only a sandbox closes that). The words are read as the
+ * shell reads them (`lexShell`), and count only where a command starts: at the line's start, after `|`, `|&`, `;`, `&&`, `||`, `&`, `(`, `{`, `then`, `do`, `else`, a newline, a backtick or `$(`,
+ * after a wrapper (`sudo`, `exec`, `command`, `nohup`, `xargs`, `time`, ...), after find's `-exec`, and inside a shell's `-c` script:
+ * - `env`, `printenv`, `compgen`; `set` not followed by an option; `export`, `declare` and `typeset` not followed by a name;
+ * - `ps` with any word that has an `e` or `E`; `jq` with `env` or `$ENV`; `cmake -E environment`; `npm run env`;
+ * - a shell fed on stdin (`| sh`, `|& sudo bash`, `sh -s`, `<<<` or `<<`), and an interpreter with no script fed so;
+ * - anywhere, in the command and with its quotes and backslashes dropped: PowerShell's `env:`; a `/proc/` path naming `env` or a glob;
+ *   `process.env` (also `process["env"]`, `require("process").env`, `{ env } = process`), `environ` as a word (`os.environ`, awk's
+ *   `ENVIRON`), `getenv`, `ENV` (Perl, Ruby, jq), `$_ENV`, `$_SERVER`, `Deno.env`.
+ * So `git commit -m "Set the timeout"` and `cat README.md | grep -i set` still go to Jev. Wider than needed on purpose elsewhere: such a
+ * command is refused, and a person may grant it. Ported from crew `src/engines/env-readers.ts` (`readsEnv`); a command it throws on
+ * counts as a reader (fails closed).
+ */
+export function readsEnvironment(command: string): boolean {
+	try {
+		if (command.length > MAX_READ_CHARS) return true;
+		const plain = command.replace(/['"\\]/g, "");
+		return readsEnvironmentWords(lexShell(command)) || [command, plain].some((c) => /\benv:/i.test(c)
+			|| /\/proc\/\S*(env|[*?[])/i.test(c)
+			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env/i.test(c)
+			|| /\bENV\b/.test(c));
+	} catch {
+		return true;
 	}
 }

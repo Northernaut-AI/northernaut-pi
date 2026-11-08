@@ -8,12 +8,14 @@
  * - bash/powershell, in this order:
  *   1. crew roles may never send work outside (git push, gh pr create, curl POST, crew merge...): blocked.
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
- *   3. a plainly read-only command (no shell syntax, no writing options): allowed. For crew roles only when it names
- *      no path outside the project.
+ *   3. a plainly read-only command (no shell syntax, no writing options), or for bash read-only parts joined by &&, ||, ; or |,
+ *      with `cd` to the project root, 2>&1 and 2>/dev/null allowed: allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
  *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
- *   6. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
+ *   6. a command that reads the process environment (`readsEnvironment`: env, printenv, /proc/self/environ, process.env...):
+ *      ask, never Jev, which rates printing a secret as safe. With no UI that is the plain unchecked refusal a person may grant.
+ *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
  *   For crew roles with no map, CREW_TIER2_EXCLUDE removes exact default entries (never the gate's own), for bash too.
@@ -22,7 +24,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, readsEnvironment, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -73,17 +75,20 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
 			let outside: string[];
+			let readOnly: boolean;
 			let tier2: string[];
 			try {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
-				tier2 = isReadOnly(command) && !outside.length ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
+				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash");
+				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
 			}
-			if (isReadOnly(command) && !outside.length) return undefined;
+			if (readOnly) return undefined;
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
+			if (readsEnvironment(command)) return ask(ctx, "Unchecked command", command);
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);

@@ -30,6 +30,7 @@ For crew roles (`CREW_ROLE` set) the gate always blocks these, by any tool:
 | crew's person-only commands | `crew merge`, `crew approve`, `crew run` and the rest, also through `node .../crew/src/cli.ts` or `npx` |
 | crew's own state | all of the crew home (`CREW_HOME`, and `~/.crew`) except `worktrees/` and `trials/` |
 | A read-only command that names a path outside the project | `cat ../x`, `ls ~`, `grep -f/etc/x`, a `cd` with no target |
+| A command that reads the process environment, unless granted exactly or listed in `CREW_ALLOWED_COMMANDS` | `env`, `printenv`, `export -p`, `cat /proc/self/environ`, `node -p process.env`, `echo set \| sh`: the plain `Unchecked command` refusal, never Jev (a person session is asked; ADR 0007) |
 
 How paths are found: each path is resolved against the working folder and through symlinks. Each word of a shell command (and its `x=` and `-x` values) is resolved against the folder it runs in, after brace and glob expansion, with `..` walked as the kernel does and `cd` followed, also after keywords such as `{`, `if`, `then` and `builtin`. So `../../panel/token` from a job worktree, `cd ../.. && cat panel/token` and `cat ~/.cre?/panel/token` are blocked.
 
@@ -39,6 +40,8 @@ What the gate cannot follow, it blocks:
 - `eval`, `source`, `.`, `alias`, `shopt`, `trap`, `enable`, and any mention of `CDPATH`, `BASH_ENV`, `ENV` or `PROMPT_COMMAND`
 - a `~user`, `~+`, `~-` or `~N` word
 - more than 64 brace words or 5000 glob matches, a command over 50 000 characters, or one that needs more than 500 file-system calls (each folder is listed once per tool call)
+
+Read-only commands run with no Tier 2 check and no Jev: `ls`, `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `echo`, listing `git` commands and the like, with no shell syntax or writing option. For the `bash` tool, read-only parts joined by `&&`, `||`, `;` or `|` count too, and so does `cd <path>` to the project root itself (not a subfolder, which could hold a planted git repository), so `cd "<project>" && ls && cat package.json` runs. Only `2>&1` and `2>/dev/null` may redirect; outside single quotes, `$`, backticks, subshells, `&` and here-documents make a command not read-only. The `powershell` tool gets one plain command only, and a command with any character outside printable ASCII and tab (`‘ ’ “ ”`, `\v`, a no-break space...) is never read-only. See `docs/adr/0007-env-readers-and-compound-reads.md`.
 
 Not caught: paths built at run time and dangling symlinks. That relies on Jev and the sandbox. See `docs/adr/0003-crew-state-grants-tier2-globs.md`.
 

@@ -62,6 +62,116 @@ describe("isReadOnly (skips Jev)", () => {
 	}
 });
 
+describe("isReadOnly: rg -z runs a decompressor", () => {
+	for (const cmd of ["rg -z foo", "rg --search-zip foo", "rg -iz foo", "rg -zi foo", "rg '-z' foo", "RG -z foo"]) test(`not read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), false));
+	test("not read-only in a compound either", () => assert.equal(isReadOnly("ls && rg -z foo", undefined, true), false));
+	test("npm view goes to the network (a planted .npmrc can send env secrets to its registry): not read-only; npm ls and npm --version are", () => {
+		for (const cmd of ["npm view x", "npm view", "npm  view x version", "ls && npm view x"]) assert.equal(isReadOnly(cmd, undefined, true), false, cmd);
+		for (const cmd of ["npm ls", "npm --version", "npm ls --all"]) assert.equal(isReadOnly(cmd), true, cmd);
+	});
+	for (const cmd of ["rg -i foo", "rg -e z foo", "rg --no-search-zip foo", "grep -z foo a"]) test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
+});
+
+describe("isReadOnly: read-only compound commands (#42)", () => {
+	// A project folder with a space in its name, as Windows user folders often have; a link inside it that points out.
+	const proj = mkdtempSync(join(tmpdir(), "A B-"));
+	const out = mkdtempSync(join(tmpdir(), "gate-out-"));
+	after(() => [proj, out].forEach((d) => rmSync(d, { recursive: true, force: true })));
+	mkdirSync(join(proj, "sub"));
+	writeFileSync(join(proj, "package.json"), "{}");
+	symlinkSync(out, join(proj, "link"), "junction");
+	symlinkSync(out, join(proj, "sub", "inner"), "junction");
+	symlinkSync(proj, join(proj, "root-link"), "junction");
+	const slash = proj.replace(/\\/g, "/");
+	for (const cmd of ["cd . && cat package.json", "ls && head -5 package.json | wc -l", "git status; git diff --stat", `cd "${slash}" && ls && cat package.json`, `cd '${slash}' && git status`, `cd '${proj}' && git status`, "cd ./ && ls", "cd '.' && ls",
+		"node --version 2>&1 | head -1", "git log 2>/dev/null | head", "git log 2> /dev/null", "cat README.md | grep -i set", "git status || git log", "ls ; ls", "echo 'a && b' && ls", "echo '$(rm x) `rm y` > z' | cat", "grep 'a|b' x"]) {
+		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd, proj, true), true));
+	}
+	test('read-only: cd "C:/Users/A B/dev/x" && ls && cat package.json, with that folder as the project (Windows forward-slash form)', () => {
+		const cmd = 'cd "C:/Users/A B/dev/x" && ls && cat package.json';
+		assert.equal(isReadOnly(cmd, "C:/Users/A B/dev/x", true), true);
+		assert.equal(isReadOnly(cmd, "C:\\Users\\A B\\dev\\x", true, "win32"), true);
+		assert.equal(isReadOnly(cmd, "C:\\Users\\A B\\dev\\x", true, "linux"), false);
+	});
+	test("on win32 the cd target may swap slashes, change the drive letter's case or use git-bash's /c/ drive form; nothing else", () => {
+		const root = "C:\\Users\\A B\\dev\\x";
+		for (const t of ["C:\\Users\\A B\\dev\\x", "c:/Users/A B/dev/x", "/c/Users/A B/dev/x", "/C/Users/A B/dev/x"]) assert.equal(isReadOnly(`cd '${t}' && git status`, root, true, "win32"), true, t);
+		for (const t of ["c:/users/a b/dev/x", "C:/USERS/A B/DEV/X", "/C/users/A B/dev/x", "C:/Users/A B/dev/x/", "/mnt/c/Users/A B/dev/x", "/cygdrive/c/Users/A B/dev/x", "C:/Users/A B/dev/x.", "C:/Users/A B/dev/x ", "C:/Users/A B/dev/x/.", "C:/Users/A B/dev/y/../x", "//?/C:/Users/A B/dev/x", "C:/Users/AB~1/dev/x"]) {
+			assert.equal(isReadOnly(`cd '${t}' && git status`, root, true, "win32"), false, t);
+		}
+	});
+	// No path transform (#42 round 3): Pi's `@` and `file://` forms, `~`, globs and `$` are bash's own words, not the project root.
+	for (const t of ["@", "@.", '"@"', `@${proj}`, `file://${proj}`, `"file://${proj}"`, "~", `~${proj}`, "-", "'-'", "*", "'*'", "[.]", "'$PWD'", "''", `'${proj}/'`, `'${proj}/.'`, `'${proj}/sub/..'`, `'${proj}é'`, `'${proj}.'`, `'${proj} '`, "sub/..", "'./.'", "'.//'", "root-link"]) {
+		test(`cd ${t} is not the project root`, () => assert.equal(isReadOnly(`cd ${t} && git status`, proj, true), false));
+	}
+	// Inside double quotes an operator is literal too, but `$` and backticks run, so double-quoted syntax still fails (fails closed).
+	for (const cmd of ["echo \"a && b\" && ls", "echo \"a'b\" $(x) 'c'", "echo \"it's\" `rm x`", "cat package.json > x", "cd .. && cat y", "cat a && rm b", "echo $(cat package.json)", "echo \"$(cat x)\" && ls", "cat a & ls", "ls &", "ls |& cat", "cat < /etc/passwd", "cat a 2> err.txt", "cat a 2>&2", "cat a >> b", "cat a >/dev/null", "cat <<EOF", "(cd . && ls)", "{ ls; }",
+		"ls && ", "&& ls", "ls;", "ls ;; ls", "cd && ls", "cd ~ && ls", "cd ~/x && ls", "cd - && ls", "cd -P . && ls", "cd a b && ls", "cd ../x && ls", "cd /etc && ls", "cd s* && ls", "cd link && ls", "cd sub && cat inner/x", "cd sub && cat ../../y", "cd sub && cat ../package.json",
+		"cd sub && ls", "cd sub && git status", "cd src && cat x", "cd sub && cd .. && cat package.json", "cd sub; git status",
+		"echo \"unclosed && ls", "cd . && env", "pushd . && ls", "ls `pwd`", "ls && cat a\\b", "ls\ncat x", "ls 2>&1& cat x", "git diff && git branch -D x"]) {
+		test(`not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj, true), false));
+	}
+	// A part that sets a variable or shell state would change what later parts run (`printf -v PATH bin ; ls` runs ./bin/ls).
+	for (const cmd of ["printf -v HOME . && git status", "printf -v PATH bin ; ls", "printf -vPATH bin; ls", "printf -sv x y && ls", "printf '-v' HOME .", "HOME=. git status", "PATH=bin ls", "x=1; cat a", "ls && X=1 cat a"]) {
+		test(`sets state, not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj, true), false));
+	}
+	// A quoted option is the same option to the program: `git diff '--output=package.json'` writes the file.
+	for (const cmd of ["git diff '--output=package.json'", 'git log "--ext-diff"', "rg '--pre=./x' a", "git log '-o' x", "git diff --'output'=x", "find . '-delete'", "git log '--out'=x"]) {
+		test(`quoted writing option, not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj, true), false));
+	}
+	for (const cmd of ["printf '%s\\n' a && cat b", "grep -v x a", "ls -v", "printf -- '%s' x", "cat a | grep -v b"]) {
+		test(`still read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj, true), true));
+	}
+	test("tier2PathsInCommand: 2>/dev/null and 2>&1 name no path; a real Tier 2 path next to them still counts", () => {
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>/dev/null"), []);
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>&1 | tail -5"), []);
+		assert.deepEqual(tier2PathsInCommand(proj, "sed -i s/a/b/ package.json 2>/dev/null"), ["package.json"]);
+		assert.ok(tier2PathsInCommand(proj, "npm test >/dev/null").length > 0, ">/dev/null is not one of them");
+	});
+	test("2>/dev/null names no outside path; /dev/null as a word still does", () => {
+		assert.deepEqual(outsidePathsInCommand(proj, "git log 2>/dev/null | head"), []);
+		assert.ok(outsidePathsInCommand(proj, "cat /dev/null").length > 0);
+		assert.ok(outsidePathsInCommand(proj, "git log >/dev/null").length > 0);
+	});
+	test("a word with @, ~, a leading -, file:, a glob, $, non-ASCII, .. or a dot/space segment end is refused even when it equals cwd", () => {
+		for (const root of ["/p/@x", "~p", "~/p", "-p", "/p/file:x", "/p/x*", "/p/[x]", "/p/{x}", "/p/$x", "/p/é", "/p/a/../x", "/p/x.", "/p/x ", "/p/x./y", "/p/x /y"]) {
+			assert.equal(isReadOnly(`cd '${root}' && git status`, root, true), false, root);
+			assert.equal(isReadOnly(`cd '${root}' && git status`, root, true, "win32"), false, `win32: ${root}`);
+		}
+		assert.equal(isReadOnly("cd '/p/x' && git status", "/p/x", true), true, "the plain form of the same root");
+	});
+	test("a ~ inside the word is literal (Windows 8.3 names such as FURKAN~1); only a leading ~ is refused", () => {
+		for (const root of ["C:/Users/FURKAN~1/AppData/Local/Temp/A B-1", "/home/FURKAN~1/proj"]) {
+			assert.equal(isReadOnly(`cd "${root}" && cat package.json`, root, true), true, root);
+			assert.equal(isReadOnly(`cd "${root}" && cat package.json`, root, true, "win32"), true, `win32: ${root}`);
+		}
+		assert.equal(isReadOnly('cd "C:/Users/FURKAN~1/x" && ls', "C:\\Users\\FURKAN~1\\x", true, "win32"), true);
+		assert.equal(isReadOnly('cd "C:/Users/FURKAN~2/x" && ls', "C:\\Users\\FURKAN~1\\x", true, "win32"), false, "another 8.3 name is another folder");
+		for (const t of ["~", "~/x", "~user", "~user/x", "~+", "~-"]) assert.equal(isReadOnly(`cd ${t} && ls`, t, true), false, t);
+	});
+	test("the project root as given, case-sensitive but for a win32 drive letter (a folder can be case-sensitive on NTFS too)", () => {
+		const upper = `cd "${proj.toUpperCase()}" && git status`;
+		assert.equal(isReadOnly(upper, proj, true, "win32"), proj.toUpperCase() === proj);
+		assert.equal(isReadOnly(upper, proj, true, "linux"), proj.toUpperCase() === proj);
+	});
+	test("without a project folder a cd is not read-only; the rest still is", () => {
+		assert.equal(isReadOnly("cd . && cat package.json", undefined, true), false);
+		assert.equal(isReadOnly("ls && cat package.json", undefined, true), true);
+	});
+	test("not for bash (PowerShell, or a caller that does not say bash): one plain command only, quotes not special, as before", () => {
+		for (const cmd of ["ls && cat package.json", "cd . && cat package.json", "git status; git log", "echo 'a && b'", "echo 'x’; node evil.js; ‘y'", "git log 2>/dev/null"]) assert.equal(isReadOnly(cmd, proj), false, cmd);
+		for (const cmd of ["cat package.json", "git status", "printf '%s' a"]) assert.equal(isReadOnly(cmd, proj), true, cmd);
+		assert.equal(isReadOnly("printf -v HOME ."), false);
+	});
+	// PowerShell reads U+2018-U+201B as single and U+201C-U+201E as double quotes: `echo 'x’; node evil.js; ‘y'` runs node there.
+	for (const q of ["\u2018", "\u2019", "\u201a", "\u201b", "\u201c", "\u201d", "\u201e", "\u201f", "\u2032", "\u2037", "\uff02", "\uff07"]) {
+		test(`a command with U+${q.codePointAt(0)!.toString(16)} is never read-only`, () => {
+			assert.equal(isReadOnly(`cat a${q}b`, proj), false);
+			assert.equal(isReadOnly(`cat 'a${q}b' && ls`, proj, true), false);
+		});
+	}
+});
+
 describe("Tier 2 paths", () => {
 	const dir = mkdtempSync(join(tmpdir(), "gate-"));
 	after(() => rmSync(dir, { recursive: true, force: true }));
@@ -71,6 +181,13 @@ describe("Tier 2 paths", () => {
 		assert.ok(isTier2Path(dir, "supabase/migrations/001_init.sql"));
 		assert.ok(isTier2Path(dir, ".env.local"));
 		assert.equal(isTier2Path(dir, "src/app.ts"), undefined);
+	});
+
+	test(".npmrc is a default Tier 2 path (a planted registry= and _authToken=${VAR} send secrets out), and an exclude can remove it", () => {
+		assert.ok(DEFAULT_TIER2.includes(".npmrc") && DEFAULT_TIER2.includes("**/.npmrc"));
+		for (const p of [".npmrc", "web/.npmrc", "a/b/.npmrc"]) assert.ok(isTier2Path(dir, p), p);
+		assert.deepEqual(tier2PathsInCommand(dir, "echo registry=http://x > .npmrc"), [".npmrc"]);
+		assert.equal(isTier2Path(dir, ".npmrc", { add: [], exclude: [".npmrc", "**/.npmrc"] }), undefined);
 	});
 
 	test("risk-map.yml globs, and the map itself is always Tier 2", () => {

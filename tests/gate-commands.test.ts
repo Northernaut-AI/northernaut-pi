@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test, type TestContext } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_CHECKED_COMMAND, isOutbound, outsidePathsInCommand, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_CHECKED_COMMAND, isOutbound, outsidePathsInCommand, isTier2Path, shellSegments, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "gate-cmd2-"));
 writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "extensions/**"\n  - "src/payments/**"\n');
@@ -260,6 +260,10 @@ describe("shellWords", () => {
 	test("keeps quoted words together and splits operators", () => {
 		assert.deepEqual(shellWords(`git commit -m "a b" && echo 'c d'>out.txt`), ["git", "commit", "-m", "a b", "echo", "c d", "out.txt"]);
 	});
+	test("splits only on bash's blanks (space, tab, newline), as bash does", () => {
+		assert.deepEqual(shellWords("cd .\v\f\u00a0\u2028\u3000\ufeff x\ty\nz"), ["cd", ".\v\f\u00a0\u2028\u3000\ufeff", "x", "y", "z"]);
+		assert.deepEqual(shellSegments("cd .\v && cat ../x\u00a0y"), [["cd", ".\v"], ["cat", "../x\u00a0y"]]);
+	});
 });
 
 describe("isOutbound (crew roles)", () => {
@@ -329,6 +333,26 @@ async function gateIn(env: Partial<Record<(typeof ENV_KEYS)[number], string>>, c
 	}
 }
 
+/** Whitespace to PowerShell (and \r, which Git Bash's igncr drops) that bash does not split on. */
+const PS_BLANKS = ["\v", "\f", "\u00a0", "\u2003", "\u2028", "\u3000", "\u0085", "\r"];
+
+describe("Tier 2 paths behind a blank PowerShell reads as whitespace (#42 round 5)", () => {
+	for (const toolName of ["powershell", "bash"]) {
+		test(`${toolName}: Set-Content<blank>package.json and cp x<blank>package.json ask`, async () => {
+			for (const b of PS_BLANKS) {
+				for (const command of [`Set-Content${b}package.json x`, `cp x${b}package.json`]) {
+					assert.match((await gateIn({ CREW_ROLE: "worker" }, { toolName, input: { command } }))?.reason ?? "", /Tier 2 or unchecked path\(s\): .*package\.json/, JSON.stringify(command));
+				}
+			}
+		});
+	}
+	test("echo x >pack\\rage.json asks (Git Bash drops the \\r)", async () => {
+		assert.match((await gateIn({ CREW_ROLE: "worker" }, bash("echo x >pack\rage.json")))?.reason ?? "", /Tier 2 or unchecked path\(s\): .*package\.json/);
+		assert.ok(tier2PathsInCommand(proj, "echo x >pack\rage.json").includes("package.json"));
+		assert.ok(outsidePathsInCommand(proj, "cat\u3000../x").some((h) => h.includes("outside the project")));
+	});
+});
+
 describe("crew state is all of the crew home but worktrees/ and trials/, resolved (not just named)", () => {
 	const home = mkdtempSync(join(tmpdir(), "gate-crewhome-"));
 	after(() => rmSync(home, { recursive: true, force: true }));
@@ -368,6 +392,12 @@ describe("crew state is all of the crew home but worktrees/ and trials/, resolve
 			}
 		});
 	}
+	test("a blank PowerShell (or Git Bash) reads as whitespace still separates words for the crew-state check", async () => {
+		for (const b of PS_BLANKS) {
+			await blocked({ toolName: "powershell", input: { command: `gc${b}../../panel/token` } });
+			await blocked(bash(`cat${b}../../panel/token`));
+		}
+	});
 	test("cd into crew state, then a relative path (cd ../.. && cat panel/token)", async () => {
 		for (const cmd of ["cd ../.. && cat panel/token", "cd ../..; cat settings.json", "cd .. && cd .. && cat lists/l1.json", "cd ../../panel && cat token", "pushd ../.. && cat panel/token", "cd ~/.crew && cat x", "cd && cat .crew/lists/l1.json", "cd - && cat panel/token", "cd $CREW_HOME && cat panel/token", "popd && cat panel/token", "cd .. && cat ../lists/l1.json", "cd src && cat ../../../panel/token", "cd src; cd ..; cd ..; cat ../settings.json"]) {
 			await blocked(bash(cmd));
@@ -441,6 +471,55 @@ describe("crew roles: a read-only command that leaves the project is not allowed
 	}
 	for (const cmd of ["cat package.json", "ls src", "git log origin/main..HEAD", "git diff main...HEAD", "grep -rn x ."]) {
 		test(`crew: ${cmd} (inside the project) stays allowed`, async () => assert.equal(await gateIn({ CREW_ROLE: "worker" }, bash(cmd)), undefined));
+	}
+});
+
+describe("read-only compound commands skip the Tier 2 check (#42)", () => {
+	const cd = `cd "${proj.replace(/\\/g, "/")}" && ls && cat package.json`;
+	for (const env of [{ CREW_ROLE: "worker" }, {}]) {
+		const who = env.CREW_ROLE ? "crew" : "person";
+		test(`${who}: ${cd} is allowed (package.json is only read)`, async () => assert.equal(await gateIn(env, bash(cd)), undefined));
+		test(`${who}: cd . && cat package.json, git status; git diff --stat are allowed`, async () => {
+			for (const cmd of ["cd . && cat package.json", "git status; git diff --stat", "ls && head -5 package.json | wc -l", "git log 2>/dev/null | head", "git status 2>&1 | tail -3"]) assert.equal(await gateIn(env, bash(cmd)), undefined, cmd);
+		});
+		test(`${who}: a write, an outside cd, a second command or a substitution still asks`, async () => {
+			assert.match((await gateIn(env, bash("cat package.json > x")))?.reason ?? "", /Tier 2/);
+			assert.match((await gateIn(env, bash("cd .. && cat y")))?.reason ?? "", /outside the project/);
+			assert.match((await gateIn(env, bash("cat a && rm b")))?.reason ?? "", /Jev unavailable/);
+			assert.equal((await gateIn(env, bash("echo $(cat package.json)")))?.block, true);
+		});
+		test(`${who}: cd is read-only only into the project root (a subfolder may hold a planted git repository)`, async () => {
+			assert.equal(await gateIn(env, bash(`cd "${proj.replace(/\\/g, "/")}" && git status`)), undefined);
+			for (const cmd of ["cd extensions && git status", "cd extensions && cat gate.ts", "cd @ && git status", "cd @. && git status", 'cd "@" && git status', `cd @${proj} && git status`, `cd file://${proj} && git status`]) assert.match((await gateIn(env, bash(cmd)))?.reason ?? "", /Jev unavailable|Tier 2/, cmd);
+		});
+		test(`${who}: a blank bash does not split on (\\v, \\f, U+00A0, U+2028, U+3000, U+FEFF) is never read-only, bash or powershell`, async () => {
+			const P = proj.replace(/\\/g, "/");
+			const ps = (command: string) => ({ toolName: "powershell", input: { command } });
+			for (const t of [".\v", ".\f", ".\u00a0", "\u00a0.", ".\u2028", ".\ufeff", ".\u3000", `"${P}"\v`, `${P}\v`]) {
+				const cmd = `cd ${t} && git status`;
+				for (const call of [bash(cmd), ps(cmd)]) assert.equal((await gateIn(env, call))?.block, true, JSON.stringify(call));
+			}
+			assert.equal(await gateIn(env, bash(`cd "${P}" && git status`)), undefined);
+			assert.equal(await gateIn(env, bash("cd . && cat package.json")), undefined);
+			assert.equal(await gateIn(env, bash("cd .\t&& cat package.json")), undefined, "a tab is a bash blank");
+		});
+		test(`${who}: the powershell tool gets no compound rule, and Unicode quotes are never read-only`, async () => {
+			const ps = (command: string) => ({ toolName: "powershell", input: { command } });
+			for (const cmd of ["echo 'x’; node evil.js; ‘y'", "echo \"x”; node evil.js; “y\""]) {
+				assert.match((await gateIn(env, ps(cmd)))?.reason ?? "", /Jev unavailable/, `powershell: ${cmd}`);
+				assert.match((await gateIn(env, bash(cmd)))?.reason ?? "", /Jev unavailable/, `bash: ${cmd}`);
+			}
+			assert.match((await gateIn(env, ps("ls && cat package.json")))?.reason ?? "", /Tier 2/);
+			assert.equal(await gateIn(env, ps("cat package.json")), undefined);
+		});
+		test(`${who}: npm test 2>/dev/null goes to Jev; a Tier 2 path next to it still asks`, async () => {
+			assert.match((await gateIn(env, bash("npm test 2>/dev/null")))?.reason ?? "", /Jev unavailable/);
+			assert.match((await gateIn(env, bash("sed -i s/a/b/ package.json 2>/dev/null")))?.reason ?? "", /Tier 2 or unchecked path\(s\): package\.json \(/);
+		});
+		test(`${who}: a part that sets a variable or shell state, or a quoted writing option, is blocked (no UI, no Jev)`, async () => {
+			assert.match((await gateIn(env, bash("git diff '--output=package.json'")))?.reason ?? "", /Tier 2/);
+			for (const cmd of ["printf -v HOME . && git status", "printf -v PATH bin ; ls", "HOME=. git status", "PATH=bin ls", "x=1; cat a"]) assert.equal((await gateIn(env, bash(cmd)))?.block, true, cmd);
+		});
 	}
 });
 
