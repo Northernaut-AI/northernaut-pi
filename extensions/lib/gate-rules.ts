@@ -721,7 +721,9 @@ export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPa
 	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, harmlessDropped(c, bash), fsr)))];
 }
 
-const harmlessDropped = (command: string, bash: boolean) => (bash ? command.replace(HARMLESS_REDIRECT, " ") : command);
+/** PowerShell's `2>$null` and `>$null` (`$null` in any case): output thrown away, no file. */
+const POWERSHELL_HARMLESS = /(?<=[ \t])2?>[ \t]*\$null(?=[ \t\n;&|]|$)/gi;
+const harmlessDropped = (command: string, bash: boolean) => command.replace(bash ? HARMLESS_REDIRECT : POWERSHELL_HARMLESS, " ");
 
 function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): string[] {
 	const outside = (p: string) => {

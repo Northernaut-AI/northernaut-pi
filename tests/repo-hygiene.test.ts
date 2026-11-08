@@ -28,7 +28,7 @@ test("README has no broken characters and no /improve row", () => {
 test("no source file over 400 lines", () => {
 	// shortcut: gate-rules.ts is split together with crew, which keeps a verbatim copy of it as a test fixture and copies it alone into a
 	// Claude Code step, so it may import nothing of its own. Until the split it grows only for rules crew shares (ADR 0007).
-	const allowed: Record<string, number> = { "extensions/lib/gate-rules.ts": 1631 };
+	const allowed: Record<string, number> = { "extensions/lib/gate-rules.ts": 1633 };
 	const dirs = ["extensions", "extensions/lib", "scripts"];
 	for (const dir of dirs) {
 		for (const f of readdirSync(new URL(`../${dir}/`, import.meta.url)).filter((n) => /\.(ts|mjs|js)$/.test(n))) {

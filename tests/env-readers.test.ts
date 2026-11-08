@@ -456,6 +456,16 @@ describe("/dev/null redirections are harmless for bash only", () => {
 			assert.match(tier2PathsInCommand(proj, c).join(), /dev\/null/, c);
 		}
 	});
+	test("PowerShell's 2>$null and >$null name no path for the PowerShell tool; for bash $null is a variable that cannot be checked", async () => {
+		for (const c of ["Get-Content a 2>$null", "Get-Content a >$null", "Get-Content a > $null", "Get-Content a 2>$NULL"]) {
+			assert.deepEqual(outsidePathsInCommand(proj, c), [], c);
+			assert.deepEqual(tier2PathsInCommand(proj, c), [], c);
+			assert.match(tier2PathsInCommand(proj, c, [], false, undefined, true).join(), /built from a variable/, `bash: ${c}`);
+		}
+		assert.match(tier2PathsInCommand(proj, "Get-Content a 2>$x").join(), /built from a variable/, "another variable still counts");
+		const ps = await gateWith("Get-Content a 2>$null", { CREW_ROLE: "worker" }, { rating: 0 }, proj, "powershell");
+		assert.deepEqual([ps.verdict, ps.asked], [undefined, ["Get-Content a 2>$null"]], "goes on to Jev, as a bash 2>/dev/null does");
+	});
 	test("the gate, crew role: PowerShell asks with the outside note, never Jev; bash goes on to Jev as before", async () => {
 		for (const c of ["Get-Content a > /dev/null", "Get-Content a 2>/dev/null"]) {
 			const ps = await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }, proj, "powershell");
