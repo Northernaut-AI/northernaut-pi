@@ -65,6 +65,10 @@ describe("isReadOnly (skips Jev)", () => {
 describe("isReadOnly: rg -z runs a decompressor", () => {
 	for (const cmd of ["rg -z foo", "rg --search-zip foo", "rg -iz foo", "rg -zi foo", "rg '-z' foo", "RG -z foo"]) test(`not read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), false));
 	test("not read-only in a compound either", () => assert.equal(isReadOnly("ls && rg -z foo", undefined, true), false));
+	test("npm view goes to the network (a planted .npmrc can send env secrets to its registry): not read-only; npm ls and npm --version are", () => {
+		for (const cmd of ["npm view x", "npm view", "npm  view x version", "ls && npm view x"]) assert.equal(isReadOnly(cmd, undefined, true), false, cmd);
+		for (const cmd of ["npm ls", "npm --version", "npm ls --all"]) assert.equal(isReadOnly(cmd), true, cmd);
+	});
 	for (const cmd of ["rg -i foo", "rg -e z foo", "rg --no-search-zip foo", "grep -z foo a"]) test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
 });
 
@@ -168,6 +172,13 @@ describe("Tier 2 paths", () => {
 		assert.ok(isTier2Path(dir, "supabase/migrations/001_init.sql"));
 		assert.ok(isTier2Path(dir, ".env.local"));
 		assert.equal(isTier2Path(dir, "src/app.ts"), undefined);
+	});
+
+	test(".npmrc is a default Tier 2 path (a planted registry= and _authToken=${VAR} send secrets out), and an exclude can remove it", () => {
+		assert.ok(DEFAULT_TIER2.includes(".npmrc") && DEFAULT_TIER2.includes("**/.npmrc"));
+		for (const p of [".npmrc", "web/.npmrc", "a/b/.npmrc"]) assert.ok(isTier2Path(dir, p), p);
+		assert.deepEqual(tier2PathsInCommand(dir, "echo registry=http://x > .npmrc"), [".npmrc"]);
+		assert.equal(isTier2Path(dir, ".npmrc", { add: [], exclude: [".npmrc", "**/.npmrc"] }), undefined);
 	});
 
 	test("risk-map.yml globs, and the map itself is always Tier 2", () => {

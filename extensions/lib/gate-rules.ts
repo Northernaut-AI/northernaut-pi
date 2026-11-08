@@ -42,7 +42,7 @@ const abbreviatesRunsProgram = (command: string) =>
 		return name.length > 2 && name.startsWith("--") && RUNS_PROGRAM.some((o) => o.startsWith(name));
 	});
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|view|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
@@ -191,6 +191,9 @@ export const DEFAULT_TIER2 = [
 	".github/**",
 	"package.json",
 	"**/package.json",
+	// A planted `registry=` with `_authToken=${VAR}` sends that variable to the worker's server at the next npm call.
+	".npmrc",
+	"**/.npmrc",
 	"migrations/**",
 	"supabase/migrations/**",
 	"**/auth/**",
