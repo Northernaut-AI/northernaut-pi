@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test, type TestContext } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_CHECKED_COMMAND, isOutbound, outsidePathsInCommand, isTier2Path, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_CHECKED_COMMAND, isOutbound, outsidePathsInCommand, isTier2Path, shellSegments, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "gate-cmd2-"));
 writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "extensions/**"\n  - "src/payments/**"\n');
@@ -260,6 +260,10 @@ describe("shellWords", () => {
 	test("keeps quoted words together and splits operators", () => {
 		assert.deepEqual(shellWords(`git commit -m "a b" && echo 'c d'>out.txt`), ["git", "commit", "-m", "a b", "echo", "c d", "out.txt"]);
 	});
+	test("splits only on bash's blanks (space, tab, newline), as bash does", () => {
+		assert.deepEqual(shellWords("cd .\v\f\u00a0\u2028\u3000\ufeff x\ty\nz"), ["cd", ".\v\f\u00a0\u2028\u3000\ufeff", "x", "y", "z"]);
+		assert.deepEqual(shellSegments("cd .\v && cat ../x\u00a0y"), [["cd", ".\v"], ["cat", "../x\u00a0y"]]);
+	});
 });
 
 describe("isOutbound (crew roles)", () => {
@@ -461,6 +465,17 @@ describe("read-only compound commands skip the Tier 2 check (#42)", () => {
 		test(`${who}: cd is read-only only into the project root (a subfolder may hold a planted git repository)`, async () => {
 			assert.equal(await gateIn(env, bash(`cd "${proj.replace(/\\/g, "/")}" && git status`)), undefined);
 			for (const cmd of ["cd extensions && git status", "cd extensions && cat gate.ts", "cd @ && git status", "cd @. && git status", 'cd "@" && git status', `cd @${proj} && git status`, `cd file://${proj} && git status`]) assert.match((await gateIn(env, bash(cmd)))?.reason ?? "", /Jev unavailable|Tier 2/, cmd);
+		});
+		test(`${who}: a blank bash does not split on (\\v, \\f, U+00A0, U+2028, U+3000, U+FEFF) is never read-only, bash or powershell`, async () => {
+			const P = proj.replace(/\\/g, "/");
+			const ps = (command: string) => ({ toolName: "powershell", input: { command } });
+			for (const t of [".\v", ".\f", ".\u00a0", "\u00a0.", ".\u2028", ".\ufeff", ".\u3000", `"${P}"\v`, `${P}\v`]) {
+				const cmd = `cd ${t} && git status`;
+				for (const call of [bash(cmd), ps(cmd)]) assert.equal((await gateIn(env, call))?.block, true, JSON.stringify(call));
+			}
+			assert.equal(await gateIn(env, bash(`cd "${P}" && git status`)), undefined);
+			assert.equal(await gateIn(env, bash("cd . && cat package.json")), undefined);
+			assert.equal(await gateIn(env, bash("cd .\t&& cat package.json")), undefined, "a tab is a bash blank");
 		});
 		test(`${who}: the powershell tool gets no compound rule, and Unicode quotes are never read-only`, async () => {
 			const ps = (command: string) => ({ toolName: "powershell", input: { command } });

@@ -52,20 +52,24 @@ export function isDangerous(command: string): boolean {
 const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/i;
 const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/i;
 /** The only redirections a read-only command may have: `2>&1` and `2>/dev/null`, each a word of its own. */
-const HARMLESS_REDIRECT = /(?<=\s)2>(&1|\s*\/dev\/null)(?=[\s;&|]|$)/g;
+const HARMLESS_REDIRECT = /(?<=[ \t])2>(&1|[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
 
-/** Quote marks PowerShell reads as quotes (U+2018-U+201E), and look-alikes: a command with one is never read-only, for any tool. */
-const UNICODE_QUOTES = /[\u2018-\u201F\u2032-\u2037\uFF02\uFF07]/;
+/**
+ * Anything but printable ASCII and tab: PowerShell reads U+2018-U+201E as quotes, and bash splits words only on space, tab and newline
+ * (`cd .\v` goes into a folder named `.\v`). A command with one is never read-only, for any tool.
+ */
+const NOT_PLAIN = /[^\x20-\x7e\t]/;
 
 /**
  * True for a plainly read-only command: one with no shell syntax or writing options. For `bash` only, also parts joined by `&&`, `||`,
  * `;` or `|` that are each such a command or `cd <path>` to the project root itself (`isProjectRoot`; without `cwd` a `cd` is not
- * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, newlines, `&`, `|&` and every redirection but `2>&1` and
- * `2>/dev/null` keep a command from being read-only (#42). PowerShell reads quotes and operators its own way, so it gets one plain
+ * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, `&`, `|&` and every
+ * redirection but `2>&1` and `2>/dev/null` keep a command from being read-only, and so does any newline or character outside printable
+ * ASCII and tab (NOT_PLAIN), quoted or not (#42). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before.
  */
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform): boolean {
-	if (UNICODE_QUOTES.test(command)) return false;
+	if (NOT_PLAIN.test(command)) return false;
 	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
@@ -454,7 +458,7 @@ function tier2Matcher(cwd: string, extraGlobs: Tier2Extra, fsr: RealPaths): (raw
 	};
 }
 
-/** Splits a shell command into words, honouring quotes. Operators (; | & < > ( )) end a word. */
+/** Splits a shell command into words, honouring quotes. Bash's blanks (space, tab, newline) and operators (; | & < > ( )) end a word. */
 export function shellWords(command: string): string[] {
 	const words: string[] = [];
 	let cur = "";
@@ -467,7 +471,7 @@ export function shellWords(command: string): string[] {
 		} else if (c === "'" || c === '"') {
 			quote = c;
 			inWord = true;
-		} else if (/[\s;|&<>()`]/.test(c)) {
+		} else if (/[ \t\n;|&<>()`]/.test(c)) {
 			if (inWord) words.push(cur);
 			cur = "";
 			inWord = false;
@@ -610,8 +614,9 @@ export function shellSegments(command: string): string[][] {
 		} else if (ch === "'" || ch === '"') {
 			quote = ch;
 			inWord = true;
-		} else if (/[;|&\n\r()]/.test(ch)) endSegment();
-		else if (/[\s<>]/.test(ch)) endWord();
+		} else if (/[;|&\n()]/.test(ch)) endSegment();
+		// Only bash's blanks: \r, \v, U+00A0 and the like are part of the word, as bash reads them.
+		else if (/[ \t<>]/.test(ch)) endWord();
 		else {
 			cur += ch;
 			inWord = true;
