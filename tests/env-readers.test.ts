@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, isReadOnly, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, environFileLink, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -258,6 +258,42 @@ describe("a recursive read from /, /proc or below is an environment reader and n
 			assert.deepEqual([verdict?.block, asked], [true, []]);
 		} finally {
 			rmSync(d, { recursive: true, force: true });
+		}
+	});
+});
+
+/** Review round 2: a `..` after a link goes to the parent of the link's target, as the kernel walks it, never by text. Links only. */
+describe("a `..` after a link is walked as the kernel walks it (#43)", { skip: process.platform !== "linux" && "/proc/self/fd exists on Linux only" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-env-dotdot-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	mkdirSync(join(d, "src"));
+	writeFileSync(join(d, "environ"), "a plain project file\n");
+	symlinkSync("/proc/self/fd", join(d, "fd")); // a folder inside /proc/self: `fd/..` is /proc/self, not the project
+	const FILES = ["cat fd/../environ", "head -c 10 fd/../environ", "tail fd/../environ", "wc fd/../environ", "grep -f fd/../environ x", "grep --file=fd/../environ x", "rg -f fd/../environ x"];
+	const STARTS = ["grep -r KEY fd/..", "grep -rn KEY fd/../", "rg KEY fd/..", "git grep --no-index KEY fd/.."];
+	test("file readers: the link's parent is read, not the project's environ file", () => {
+		for (const c of FILES) {
+			assert.equal(isReadOnly(c, d, true), false, c);
+			assert.equal(environFileLink(d, shellWords(c).slice(1)), "environ", c);
+		}
+		assert.equal(isReadOnly("cat environ", d, true), true, "the project's own file named environ");
+		assert.equal(isReadOnly("cat src/../environ", d, true), true, "a `..` with no link before it");
+	});
+	test("recursive readers, git grep --no-index included: the start is /proc/self", () => {
+		for (const c of STARTS) assert.equal(recursiveEnvironReader(d, shellWords(c)), "environ", c);
+		for (const c of STARTS.filter((c) => !c.startsWith("git"))) assert.equal(isReadOnly(c, d, true), false, c);
+	});
+	test("the crew outside check (candidatePaths) walks it too", () => {
+		for (const c of [...FILES, ...STARTS]) assert.match(outsidePathsInCommand(d, c).join(), /proc\/\d+.*outside the project/, c);
+		assert.deepEqual(outsidePathsInCommand(d, "cat src/../environ"), []);
+	});
+	test("the gate: asked or refused, never Jev, in both session types", async () => {
+		for (const c of [...FILES, ...STARTS]) {
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env, {}, d);
+				assert.equal(verdict?.block, true, c);
+				assert.deepEqual(asked, [], c);
+			}
 		}
 	});
 });

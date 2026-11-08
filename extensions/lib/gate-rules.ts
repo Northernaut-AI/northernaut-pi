@@ -139,7 +139,7 @@ export function recursiveEnvironReader(cwd: string | undefined, words: string[],
 			if (!cwd && !isAbsolute(v)) continue;
 			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd ?? "/", v, fsr) : [v]) {
 				const abs = resolve(cwd ?? "/", p);
-				const real = fsr.real(abs);
+				const real = physicalTarget(cwd ?? "/", p, fsr); // a `..` after a link goes to the parent of the link's target
 				for (const t of [abs, real].map((x) => x.replace(/\\/g, "/"))) if (/^([a-z]:)?\/$|^\/proc(\/|$)/i.test(t)) return "environ";
 				if ([...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep))) result = "unchecked";
 			}
@@ -160,7 +160,7 @@ export function environFileLink(cwd: string, words: string[], fsr = new RealPath
 	try {
 		for (const v of words.flatMap(wordValues)) {
 			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
-				const real = fsr.real(resolve(cwd, p));
+				const real = physicalTarget(cwd, p, fsr); // a `..` after a link goes to the parent of the link's target
 				if (mayBeEnvironFile(real.replace(/\\/g, "/"))) return "environ";
 				if ([...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep))) found = "unresolved";
 			}
@@ -524,7 +524,9 @@ export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths()):
 	const target = piPath(raw);
 	const abs = resolve(isAbsolute(target) ? target : join(cwd, target));
 	const root = fsr.real(resolve(cwd));
-	return [abs, fsr.real(abs)].map((p) => {
+	// Also as the kernel walks a `..` after a link: to the parent of the link's target (physicalTarget).
+	const walked = /(^|[\\/])\.\.([\\/]|$)/.test(target) ? [physicalTarget(cwd, target, fsr)] : [];
+	return [abs, fsr.real(abs), ...walked].map((p) => {
 		const base = p === abs ? resolve(cwd) : root;
 		const rel = relative(base, p).replace(/\\/g, "/");
 		return { rel, outside: rel.startsWith("../") || rel === ".." || isAbsolute(rel) };
