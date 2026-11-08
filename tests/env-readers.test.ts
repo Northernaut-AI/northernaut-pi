@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -502,5 +502,22 @@ describe("the credential rule: file operands by basename, never a grep or rg pat
 	});
 	test("a credential file operand: not read-only, also after the pattern or through -f", () => {
 		for (const c of ["cat .env", "cat sub/.env.local", "cat .npmrc", "grep x .env", "grep -e x sub/.env.local", "rg -f .npmrc src", "grep -rn x src .env", "cat .ENV", "cat .env."]) assert.equal(isReadOnly(c, d, true), false, c);
+	});
+});
+
+/** crew#221 review round 3: a Windows 8.3 short name (`ENV~1`) expands through realpathSync.native before the basename check. */
+describe("a Windows 8.3 short name of a credential file is a credential file", () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-83-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	writeFileSync(join(d, ".env"), "FAKE=1\n");
+	writeFileSync(join(d, "plain"), "hi\n");
+	test("win32 rules: cat ENV~1 is not read-only, with the resolver the platform argument implies; a plain file still is", (t) => {
+		// Fake the Windows API: realpathSync.native expands ENV~1 to the long name, as GetFinalPathNameByHandle does.
+		const native = fs.realpathSync.native;
+		t.after(() => void (fs.realpathSync.native = native));
+		fs.realpathSync.native = ((p: string) => (p.endsWith("ENV~1") ? join(d, ".env") : native(p))) as typeof native;
+		for (const c of ["cat ENV~1", "od -c ENV~1 | tail -3"]) assert.equal(isReadOnly(c, d, true, "win32"), false, c);
+		assert.equal(isReadOnly("cat ENV~1", d, false, "win32"), false);
+		assert.equal(isReadOnly("cat plain", d, true, "win32"), true);
 	});
 });
