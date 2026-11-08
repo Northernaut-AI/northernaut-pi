@@ -500,6 +500,12 @@ describe("the credential rule: file operands by basename, never a grep or rg pat
 			assert.equal(isReadOnly(c, d, true), true, c);
 		}
 	});
+	test("an env template that is a hard link (to .env) is never exempt; a template with one link is", () => {
+		fs.linkSync(join(d, ".env"), join(d, ".env.example"));
+		writeFileSync(join(d, "sub", ".env.sample"), "FAKE=\n");
+		assert.equal(isReadOnly("cat .env.example", d, true), false);
+		assert.equal(isReadOnly("cat sub/.env.sample", d, true), true);
+	});
 	test("git show and git diff --no-index with a credential file operand: not read-only; with other operands they stay read-only", () => {
 		for (const c of ["git show HEAD:.env", "git show :sub/.env.local", "git show HEAD -- .npmrc", "git diff --no-index src/a.ts .env", "git status && git show main:.env | head"]) assert.equal(isReadOnly(c, d, true), false, c);
 		for (const c of ["git show HEAD:README.md", "git show HEAD", "git diff --no-index src/a.ts src/b.ts", "git diff -- src/a.ts", "git log -p -- src"]) assert.equal(isReadOnly(c, d, true), true, c);

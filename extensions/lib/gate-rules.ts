@@ -133,12 +133,13 @@ function fileOperands(words: string[]): string[] {
 	}
 	return out;
 }
-/** Env templates with no secrets, read-only when they are a regular file on a path with no link (`cat .env.example`). */
+/** Env templates with no secrets, read-only when they are a regular file with one hard link, on a path with no link (`cat .env.example`). */
 const ENV_TEMPLATES = new Set([".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults"]);
 const isEnvTemplate = (cwd: string, rel: string, noLink: boolean) => {
 	if (!noLink || !ENV_TEMPLATES.has(rel.split("/").pop() ?? "")) return false;
 	try {
-		return lstatSync(join(cwd, rel)).isFile();
+		const st = lstatSync(join(cwd, rel));
+		return st.isFile() && st.nlink === 1; // a hard link may be `.env` itself
 	} catch {
 		return false; // missing or unreadable: still a credential name (fails closed)
 	}
