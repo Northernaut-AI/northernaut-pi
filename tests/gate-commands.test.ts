@@ -458,7 +458,8 @@ describe("read-only compound commands skip the Tier 2 check (#42)", () => {
 			assert.match((await gateIn(env, bash("cat a && rm b")))?.reason ?? "", /Jev unavailable/);
 			assert.equal((await gateIn(env, bash("echo $(cat package.json)")))?.block, true);
 		});
-		test(`${who}: a part that sets a variable or shell state is blocked (no UI, no Jev)`, async () => {
+		test(`${who}: a part that sets a variable or shell state, or a quoted writing option, is blocked (no UI, no Jev)`, async () => {
+			assert.match((await gateIn(env, bash("git diff '--output=package.json'")))?.reason ?? "", /Tier 2/);
 			for (const cmd of ["printf -v HOME . && git status", "printf -v PATH bin ; ls", "HOME=. git status", "PATH=bin ls", "x=1; cat a"]) assert.equal((await gateIn(env, bash(cmd)))?.block, true, cmd);
 		});
 	}

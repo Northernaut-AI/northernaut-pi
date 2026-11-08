@@ -89,6 +89,10 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	for (const cmd of ["printf -v HOME . && git status", "printf -v PATH bin ; ls", "printf -vPATH bin; ls", "printf -sv x y && ls", "printf '-v' HOME .", "HOME=. git status", "PATH=bin ls", "x=1; cat a", "ls && X=1 cat a"]) {
 		test(`sets state, not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj), false));
 	}
+	// A quoted option is the same option to the program: `git diff '--output=package.json'` writes the file.
+	for (const cmd of ["git diff '--output=package.json'", 'git log "--ext-diff"', "rg '--pre=./x' a", "git log '-o' x", "git diff --'output'=x", "find . '-delete'", "git log '--out'=x"]) {
+		test(`quoted writing option, not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj), false));
+	}
 	for (const cmd of ["printf '%s\\n' a && cat b", "grep -v x a", "ls -v", "printf -- '%s' x", "cat a | grep -v b"]) {
 		test(`still read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj), true));
 	}
