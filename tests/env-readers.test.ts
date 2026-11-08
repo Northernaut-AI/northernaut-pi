@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -32,7 +32,7 @@ const NOT_READERS = ["npm test", "node --test 2>&1 | tail -15", "node --test 2>&
 	"git commit -m \"Set the timeout\"", "npm test -- --grep \"env check\"", "cat README.md | grep -i set", "go env", "grep -rn env src", "echo set", "git log --grep=printenv", "cat x | node script.js", "timeout 60 npm test", "sudo -n true"];
 
 /** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
-async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}, cwd = proj) {
+async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}, cwd = proj, tool = "bash") {
 	const asked: string[] = [];
 	const jev = {};
 	const ctx = {
@@ -55,7 +55,7 @@ async function gateWith(command: string, env: Record<string, string>, opts: { ra
 	for (const k of keys) delete process.env[k];
 	Object.assign(process.env, env);
 	try {
-		return { verdict: (await h!({ toolName: "bash", input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined, asked };
+		return { verdict: (await h!({ toolName: tool, input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined, asked };
 	} finally {
 		keys.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
 	}
@@ -420,5 +420,26 @@ describe("a reader's file word that leads through a link outside the project, to
 	});
 	test("a plain file, a link to a plain file and a Tier 2 file read directly: still read-only", () => {
 		for (const c of ["cat plain", "od -c plain", "xxd p2", "cat package.json", "tail -c 20 plain | od -c | tail -3"]) assert.equal(isReadOnly(c, d, true), true, c);
+	});
+});
+
+/** crew#221 review: only bash reads `>/dev/null` and `2>/dev/null` as no file; PowerShell writes `<drive>:\\dev\\null` (Out-File). */
+describe("/dev/null redirections are harmless for bash only", () => {
+	test("the scanners: bash drops them; for PowerShell /dev/null is a path outside the project", () => {
+		for (const c of ["Get-Content a > /dev/null", "Get-Content a 2>/dev/null", "npm test >/dev/null"]) {
+			assert.deepEqual(outsidePathsInCommand(proj, c, undefined, true), [], c);
+			assert.match(outsidePathsInCommand(proj, c).join(), /dev\/null \(outside the project\)/, c);
+			assert.deepEqual(tier2PathsInCommand(proj, c, [], false, undefined, true), [], c);
+			assert.match(tier2PathsInCommand(proj, c).join(), /dev\/null/, c);
+		}
+	});
+	test("the gate, crew role: PowerShell asks with the outside note, never Jev; bash goes on to Jev as before", async () => {
+		for (const c of ["Get-Content a > /dev/null", "Get-Content a 2>/dev/null"]) {
+			const ps = await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }, proj, "powershell");
+			assert.match(ps.verdict?.reason ?? "", /dev\/null \(outside the project\)/, c);
+			assert.deepEqual(ps.asked, [], c);
+		}
+		const bash = await gateWith("npm test >/dev/null", { CREW_ROLE: "worker" }, { rating: 0 });
+		assert.deepEqual([bash.verdict, bash.asked], [undefined, ["npm test >/dev/null"]]);
 	});
 });

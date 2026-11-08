@@ -641,12 +641,12 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
  * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
- * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra). `2>&1` and
- * `2>/dev/null` and `>/dev/null` (HARMLESS_REDIRECT) name no path.
+ * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra). `bash`: for the bash tool
+ * only, `2>&1`, `2>/dev/null` and `>/dev/null` (HARMLESS_REDIRECT) name no path; PowerShell writes `<drive>:\dev\null` (crew#221 review).
  */
-export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths()): string[] {
+export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths(), bash = false): string[] {
 	const matcher = tier2Matcher(cwd, extraGlobs, fsr);
-	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, c.replace(HARMLESS_REDIRECT, " "), matcher, false, crew, fsr)))];
+	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, harmlessDropped(c, bash), matcher, false, crew, fsr)))];
 }
 
 /**
@@ -661,11 +661,14 @@ function scannedForms(command: string): string[] {
 /**
  * Paths a command names outside the project (`..`, `/etc/x`, `~`, a symlink that points out, also as an attached option
  * value: `-f/etc/x`), and what cannot be checked (`~user`, `~+`). A `cd` with no target goes to `~`. For crew roles even a
- * read-only command that names one is not allowed outright: it asks. `2>/dev/null` and `>/dev/null` (HARMLESS_REDIRECT) name no path (#42).
+ * read-only command that names one is not allowed outright: it asks. `bash`: for the bash tool only, `2>/dev/null` and `>/dev/null`
+ * (HARMLESS_REDIRECT) name no path (#42).
  */
-export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths()): string[] {
-	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, c.replace(HARMLESS_REDIRECT, " "), fsr)))];
+export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths(), bash = false): string[] {
+	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, harmlessDropped(c, bash), fsr)))];
 }
+
+const harmlessDropped = (command: string, bash: boolean) => (bash ? command.replace(HARMLESS_REDIRECT, " ") : command);
 
 function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): string[] {
 	const outside = (p: string) => {

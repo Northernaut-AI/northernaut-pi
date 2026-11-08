@@ -123,17 +123,17 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 		test(`still read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj, true), true));
 	}
 	test("tier2PathsInCommand: 2>/dev/null, >/dev/null and 2>&1 name no path; a real Tier 2 path next to them still counts", () => {
-		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>/dev/null"), []);
-		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>&1 | tail -5"), []);
-		assert.deepEqual(tier2PathsInCommand(proj, "sed -i s/a/b/ package.json 2>/dev/null"), ["package.json"]);
-		assert.deepEqual(tier2PathsInCommand(proj, "npm test >/dev/null"), [], "crew#221");
-		assert.deepEqual(tier2PathsInCommand(proj, "cat a > /dev/null >package.json"), ["package.json"]);
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>/dev/null", [], false, undefined, true), []);
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>&1 | tail -5", [], false, undefined, true), []);
+		assert.deepEqual(tier2PathsInCommand(proj, "sed -i s/a/b/ package.json 2>/dev/null", [], false, undefined, true), ["package.json"]);
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test >/dev/null", [], false, undefined, true), [], "crew#221");
+		assert.deepEqual(tier2PathsInCommand(proj, "cat a > /dev/null >package.json", [], false, undefined, true), ["package.json"]);
 	});
 	test("2>/dev/null and >/dev/null name no outside path; /dev/null as a word, or after >>, still does", () => {
-		assert.deepEqual(outsidePathsInCommand(proj, "git log 2>/dev/null | head"), []);
+		assert.deepEqual(outsidePathsInCommand(proj, "git log 2>/dev/null | head", undefined, true), []);
 		assert.ok(outsidePathsInCommand(proj, "cat /dev/null").length > 0);
-		assert.deepEqual(outsidePathsInCommand(proj, "git log >/dev/null"), [], "crew#221");
-		assert.ok(outsidePathsInCommand(proj, "git log >>/dev/null").length > 0);
+		assert.deepEqual(outsidePathsInCommand(proj, "git log >/dev/null", undefined, true), [], "crew#221");
+		assert.ok(outsidePathsInCommand(proj, "git log >>/dev/null", undefined, true).length > 0);
 	});
 	test("a word with @, ~, a leading -, file:, a glob, $, non-ASCII, .. or a dot/space segment end is refused even when it equals cwd", () => {
 		for (const root of ["/p/@x", "~p", "~/p", "-p", "/p/file:x", "/p/x*", "/p/[x]", "/p/{x}", "/p/$x", "/p/é", "/p/a/../x", "/p/x.", "/p/x ", "/p/x./y", "/p/x /y"]) {

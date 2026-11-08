@@ -9,7 +9,7 @@
  *   1. crew roles may never send work outside (git push, gh pr create, curl POST, crew merge...): blocked.
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
  *   3. a plainly read-only command (no shell syntax, no writing options), or for bash read-only parts joined by &&, ||, ; or |,
- *      with `cd` to the project root, 2>&1, 2>/dev/null and >/dev/null allowed: allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
+ *      with `cd` to the project root, 2>&1, 2>/dev/null and >/dev/null allowed (bash only, also for the scanners): allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
  *      Never a command that names a process's environment file (`/proc/self/environ` and its spellings), in any session.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable, or a reader's file word
  *      leads through a link outside the project or to Tier 2, or names a credential file (`readerLinkHits`): ask.
@@ -81,11 +81,12 @@ export default function (pi: ExtensionAPI) {
 			let readOnly: boolean;
 			let tier2: string[];
 			try {
-				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
-				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash", process.platform, fsr);
+				const bash = event.toolName === "bash";
+				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
+				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
 				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (READS_FILES.test(w[0] ?? "") ? readerLinkHits(ctx.cwd, w.slice(1), fsr) : []));
-				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr), ...linked])];
+				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
 			}
