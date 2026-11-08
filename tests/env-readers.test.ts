@@ -84,9 +84,12 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 		}
 		assert.equal((await gateWith("env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env");
 	});
-	test("crew role: an exact grant or the product's own command still runs it", async () => {
-		assert.equal((await gateWith("printenv", { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: '["printenv"]' })).verdict, undefined);
-		assert.equal((await gateWith("npm run env", { CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["npm run env"]' })).verdict, undefined);
+	test("crew role: refused even when an exact grant or the product's own commands name it; Jev never asked", async () => {
+		for (const [c, env] of [["printenv", { CREW_GRANTED_COMMANDS: '["printenv"]' }], ["npm run env", { CREW_ALLOWED_COMMANDS: '["npm run env"]' }]] as const) {
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", ...env });
+			assert.equal(verdict?.reason, `Unchecked command (blocked: no UI to confirm): ${c}`);
+			assert.deepEqual(asked, []);
+		}
 	});
 	test("crew's allow cases are no reader: they go to Jev as before", async () => {
 		for (const c of ['git commit -m "Set the timeout"', 'npm test -- --grep "env check"', "cat README.md | grep -i set", "node --test 2>&1 | tail -15"]) {
@@ -441,5 +444,27 @@ describe("/dev/null redirections are harmless for bash only", () => {
 		}
 		const bash = await gateWith("npm test >/dev/null", { CREW_ROLE: "worker" }, { rating: 0 });
 		assert.deepEqual([bash.verdict, bash.asked], [undefined, ["npm test >/dev/null"]]);
+	});
+});
+
+/** crew#221 review: a granted text is no grant for a link the worker makes after the grant. Links only: no real environ file is read. */
+describe("an environment reader is refused before the grants and the allowed list", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-grant-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	mkdirSync(join(d, "src"));
+	test("grant `cat notes`, then make notes a link to environ: refused; so are a reader the link check does not cover and a recursive read", async () => {
+		const grants = ["cat notes", "less notes", "ag KEY p"];
+		const env = { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify(grants), CREW_ALLOWED_COMMANDS: '["strings"]' };
+		writeFileSync(join(d, "notes"), "plain notes\n");
+		assert.deepEqual(await gateWith("cat notes", env, {}, d), { verdict: undefined, asked: [] }, "a plain file: read-only");
+		assert.deepEqual(await gateWith("less notes", env, {}, d), { verdict: undefined, asked: [] }, "granted");
+		rmSync(join(d, "notes"));
+		symlinkSync("/proc/self/environ", join(d, "notes"));
+		symlinkSync("/proc/self", join(d, "p"));
+		for (const c of [...grants, "strings notes"]) {
+			const { verdict, asked } = await gateWith(c, env, { rating: 0 }, d);
+			assert.equal(verdict?.block, true, c);
+			assert.deepEqual(asked, [], c);
+		}
 	});
 });
