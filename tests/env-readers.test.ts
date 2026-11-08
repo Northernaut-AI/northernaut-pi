@@ -225,7 +225,7 @@ describe("a recursive read from /, /proc or below is an environment reader and n
 	});
 	test("one that follows the links below its start cannot be checked: not read-only, and it goes to Jev as before", async () => {
 		for (const c of ["grep -R foo .", "grep --dereference-recursive foo src", "rg -L foo", "rg --follow foo src", "ag -f foo", "ack --follow foo", "find -L . -exec cat {} +", "find . -follow -exec cat {} +"]) {
-			assert.equal(reads(c), "unchecked", c);
+			assert.equal(reads(c), "follows", c);
 		}
 		assert.equal(isReadOnly("grep -R foo .", proj, true), false);
 		const { verdict, asked } = await gateWith("grep -R foo .", {}, { rating: 0 });
@@ -311,5 +311,26 @@ describe("$'...' escapes are decoded as bash decodes them (review round 2)", () 
 			assert.equal(readsEnvironment(c), false, c);
 			assert.equal(isOutbound(c), false, c);
 		}
+	});
+});
+
+describe("the gate: what cannot be checked is asked about, never sent to Jev (review round 2)", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-env-unchecked-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	symlinkSync("/nonexistent/gate-env-unchecked", join(d, "dangling"));
+	symlinkSync("loop2", join(d, "loop1"));
+	symlinkSync("loop1", join(d, "loop2"));
+	test("a word that is a link that cannot be resolved (no . or /, so no path check sees it)", async () => {
+		for (const c of ["less dangling", "node build.js loop1", "rg -L KEY dangling"]) {
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env, { rating: 0 }, d);
+				assert.match(verdict?.reason ?? "", /^Unchecked command/, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+	});
+	test("a reader that follows links goes to Jev, as before", async () => {
+		const { verdict, asked } = await gateWith("grep -R foo src", {}, { rating: 0 }, d);
+		assert.deepEqual([verdict, asked], [undefined, ["grep -R foo src"]]);
 	});
 });

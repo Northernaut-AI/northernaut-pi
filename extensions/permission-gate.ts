@@ -93,7 +93,9 @@ export default function (pi: ExtensionAPI) {
 			// Also a word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text;
 			// and a recursive read that starts at `/`, `/proc` or below it (`grep -r KEY /proc/self`, `rg KEY /`).
 			const segments = shellSegments(command);
-			if (readsEnvironment(command) || environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr) === "environ" || segments.some((w) => recursiveEnvironReader(ctx.cwd, w, fsr) === "environ")) {
+			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
+			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
+			if (readsEnvironment(command) || link !== undefined || segments.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)))) {
 				return ask(ctx, "Unchecked command", command);
 			}
 			let probability: number | undefined;

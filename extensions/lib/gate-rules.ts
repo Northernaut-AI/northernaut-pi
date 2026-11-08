@@ -126,14 +126,15 @@ function recursiveStarts(words: string[]): { starts: string[]; follow: boolean }
 
 /**
  * Whether a recursive reader (`recursiveStarts`) reads below `/proc`: `environ` when a start path, as given or through its links, is `/`
- * (or another root), `/proc` or below it; `unchecked` when it follows links below its starts, a start is a link that cannot be resolved,
- * or a glob or the resolver is over its budget (fails closed). Without `cwd` only absolute start paths are read. The gate treats
- * `environ` as an environment reader; a read-only command with either is not read-only (#43).
+ * (or another root), `/proc` or below it; `unchecked` when a start is a link that cannot be resolved, or a glob or the resolver is over its
+ * budget (fails closed); `follows` when it follows the links below its starts, which cannot be checked. Without `cwd` only absolute
+ * start paths are read. The gate treats `environ` and `unchecked` as an environment reader and sends `follows` to Jev; a read-only
+ * command with any is not read-only (#43).
  */
-export function recursiveEnvironReader(cwd: string | undefined, words: string[], fsr = new RealPaths()): "environ" | "unchecked" | undefined {
+export function recursiveEnvironReader(cwd: string | undefined, words: string[], fsr = new RealPaths()): "environ" | "unchecked" | "follows" | undefined {
 	const found = recursiveStarts(words.slice(commandIndex(words)));
 	if (!found) return undefined;
-	let result: "unchecked" | undefined = found.follow ? "unchecked" : undefined;
+	let result: "unchecked" | "follows" | undefined = found.follow ? "follows" : undefined;
 	try {
 		for (const v of found.starts) {
 			if (!cwd && !isAbsolute(v)) continue;
@@ -153,7 +154,7 @@ export function recursiveEnvironReader(cwd: string | undefined, words: string[],
 /**
  * Where `words` (globs expanded), resolved from `cwd` through every symlink (`fsr`), lead: `environ` when one is a process's environment
  * file (a link in the project, `x -> /proc/self/environ`, is not in the text); `unresolved` for a link that cannot be resolved (dangling,
- * a loop); `unchecked` for a glob too large to expand or a resolver over its budget. The gate treats `environ` as an environment reader (#43).
+ * a loop); `unchecked` for a glob too large to expand or a resolver over its budget. The gate treats any of them as an environment reader (#43).
  */
 export function environFileLink(cwd: string, words: string[], fsr = new RealPaths()): "environ" | "unresolved" | "unchecked" | undefined {
 	let found: "unresolved" | undefined;
