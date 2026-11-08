@@ -500,6 +500,10 @@ describe("the credential rule: file operands by basename, never a grep or rg pat
 			assert.equal(isReadOnly(c, d, true), true, c);
 		}
 	});
+	test("git show and git diff --no-index with a credential file operand: not read-only; with other operands they stay read-only", () => {
+		for (const c of ["git show HEAD:.env", "git show :sub/.env.local", "git show HEAD -- .npmrc", "git diff --no-index src/a.ts .env", "git status && git show main:.env | head"]) assert.equal(isReadOnly(c, d, true), false, c);
+		for (const c of ["git show HEAD:README.md", "git show HEAD", "git diff --no-index src/a.ts src/b.ts", "git diff -- src/a.ts", "git log -p -- src"]) assert.equal(isReadOnly(c, d, true), true, c);
+	});
 	test("a credential file operand: not read-only, also after the pattern or through -f", () => {
 		for (const c of ["cat .env", "cat sub/.env.local", "cat .npmrc", "grep x .env", "grep -e x sub/.env.local", "rg -f .npmrc src", "grep -rn x src .env", "cat .ENV", "cat .env."]) assert.equal(isReadOnly(c, d, true), false, c);
 	});

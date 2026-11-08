@@ -30,7 +30,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, printsEnvironment, READS_FILES, readerLinkHits, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, printsEnvironment, READS_FILES, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -88,7 +88,7 @@ export default function (pi: ExtensionAPI) {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
-				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (READS_FILES.test(w[0] ?? "") ? readerLinkHits(ctx.cwd, w, fsr) : []));
+				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (readsFileOperands(w) ? readerLinkHits(ctx.cwd, w, fsr) : []));
 				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);

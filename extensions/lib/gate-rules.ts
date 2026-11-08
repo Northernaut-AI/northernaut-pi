@@ -97,19 +97,30 @@ export const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/;
 function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
 	const words = shellWords(part);
 	if (recursiveEnvironReader(cwd, words, fsr) !== undefined) return true;
-	return !!cwd && READS_FILES.test(words[0] ?? "") && (environFileLink(cwd, words.slice(1), fsr) !== undefined || readerLinkHits(cwd, words, fsr).length > 0);
+	if (!cwd || !readsFileOperands(words)) return false;
+	return (READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined) || readerLinkHits(cwd, words, fsr).length > 0;
+}
+
+/** `git show` and `git diff --no-index` print the files they name, as a reader does (crew#221 review). */
+const gitPrintsFiles = (words: string[]) => words[0] === "git" && (words[1] === "show" || (words[1] === "diff" && words.includes("--no-index")));
+
+/** Whether `words` (a simple command) read the files they name: a `READS_FILES` reader, `git show` or `git diff --no-index`. */
+export function readsFileOperands(words: string[]): boolean {
+	return READS_FILES.test(words[0] ?? "") || gitPrintsFiles(words);
 }
 
 /** A credential file by its last path segment: `.env`, `.env.<anything>` or `.npmrc`, in any case; not `process.env` or `foo.env`. */
 const isCredentialName = (rel: string) => /^(\.env(\..*)?|\.npmrc)$/i.test((rel.split("/").pop() ?? "").replace(/[. ]+$/, "") || ".");
 
 /**
- * A reader's file operands: every word after the command but, for `grep` and `rg`, the search pattern, which is the first word that is
+ * A reader's file operands: every word after the command (after `git show` or `git diff`) but, for `grep` and `rg`, the search pattern, which is the first word that is
  * not an option unless `-e`, `--regexp`, `-f` or `--file` gives the pattern (as `recursiveStarts` reads it); `-e`/`--regexp` values are
  * patterns too. A `-f` value is a file and stays an operand.
  */
 function fileOperands(words: string[]): string[] {
 	const [name = "", ...rest] = words;
+	// `git show REV:PATH` names PATH in the tree: the part after the first `:` is an operand too.
+	if (gitPrintsFiles(words)) return rest.slice(1).flatMap((w) => (w.includes(":") && !w.startsWith("-") ? [w, w.slice(w.indexOf(":") + 1)] : [w]));
 	if (!/^(grep|rg)$/i.test(name)) return rest;
 	let patternGiven = rest.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
 	const out: string[] = [];
