@@ -651,10 +651,12 @@ const GH_WRITE_VERBS = new Set([
 	"cancel", "rerun", "enable", "disable", "ready", "revert", "update-branch",
 ]);
 const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice"]);
+/** A wrapper's options whose value is the next word. */
+const WRAPPER_VALUE_OPTS: Record<string, string[]> = { env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n"], exec: ["-a"] };
 /** Shell keywords and builtins that come before the real command word (`{ cd; }`, `if :; then cd; fi`, `builtin cd`). */
 const KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "case", "esac", "in", "builtin", "coproc", "time", "exec", "nohup", "env", "command", "function", "select", "[[", "]]"]);
-/** crew commands that act for a person (approve, merge, push, start or spend): a crew step must never run them. */
-const CREW_PERSON_ONLY = new Set(["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel"]);
+/** crew commands that act for a person (approve, merge, push, start, spend, remove their answers): a crew step must never run them. */
+const CREW_PERSON_ONLY = new Set(["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel", "bench", "precedents"]);
 /** Programs that run the crew CLI as an argument: `node .../crew/src/cli.ts merge`, `npx crew merge`. */
 const JS_RUNNERS = new Set(["node", "npx", "bunx", "bun", "tsx", "deno", "npm", "pnpm", "yarn"]);
 /** In the fallback only the rare words, so `cd crew && npm run build` still runs. */
@@ -667,7 +669,12 @@ function commandName(word: string): string {
 /** Index of the real command word, skipping VAR=x assignments, wrappers like env/command and shell keywords. */
 function commandIndex(words: string[]): number {
 	let i = 0;
-	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")))) i++;
+	let wrapper = "";
+	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")))) {
+		if (WRAPPERS.has(commandName(words[i]))) wrapper = commandName(words[i]);
+		else if (WRAPPER_VALUE_OPTS[wrapper]?.includes(words[i])) i++; // `env -u CREW_ROLE crew bench`: CREW_ROLE is no command
+		i++;
+	}
 	return i;
 }
 

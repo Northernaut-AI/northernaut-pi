@@ -96,12 +96,31 @@ describe("gate handler behaviour (review round 2)", () => {
 				assert.equal(r?.block, true, cmd);
 				assert.match(r.reason ?? "", /may not send work outside/, cmd);
 			}
-			for (const cmd of ["crew status", "crew log j1", "crew issues j1", "ls crew", "cd crew && npm run build", "git -C crew status"]) {
+			for (const cmd of ["crew status", "crew log j1", "crew issues j1", "ls crew", "cd crew && npm run build", "git -C crew status", "npm run bench", "env -u CREW_ROLE npm test", "sudo -u x ls"]) {
 				const r = (await handler()(bash(cmd), ctx)) as { block?: boolean; reason?: string } | undefined;
 				assert.doesNotMatch(r?.reason ?? "", /may not send work outside/, cmd);
 			}
 		} finally {
 			delete process.env.CREW_ROLE;
+		}
+	});
+	test("crew role: crew bench and crew precedents are person-only, like crew improve (#45)", async () => {
+		process.env.CREW_ROLE = "worker";
+		try {
+			for (const cmd of ["crew improve", "crew bench", "crew bench --yes", "npx crew bench", "node /home/me/dev/crew/src/cli.ts bench", "crew precedents --remove p1", "npx crew precedents"]) {
+				const r = (await handler()(bash(cmd), ctx)) as { block?: boolean; reason?: string };
+				assert.match(r?.reason ?? "", /may not send work outside/, cmd);
+			}
+		} finally {
+			delete process.env.CREW_ROLE;
+		}
+	});
+	test("crew role: every person-only command is refused after an environment prefix or a wrapper's option value", () => {
+		const subs = ["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel", "bench", "precedents"];
+		for (const sub of subs) {
+			for (const prefix of ["X= ", "X=1 ", "env -u CREW_ROLE ", "env --unset CREW_ROLE ", "env -i ", "env -C /x ", "env -i -u CREW_ROLE X= ", "sudo -u x ", "nice -n 5 ", "exec -a x "]) {
+				assert.equal(isOutbound(`${prefix}crew ${sub}`), true, `${prefix}crew ${sub}`);
+			}
 		}
 	});
 	test("crew role: crew's own state is off limits to every tool", async () => {
