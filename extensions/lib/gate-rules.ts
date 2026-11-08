@@ -886,7 +886,8 @@ const C_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "su", "ru
 
 /**
  * The words of a simple command that a program runs as shell code, wherever it stands (also after `xargs` or `find -exec`): the value of
- * `-c` for sh, bash, zsh, dash, ksh, fish, su, runuser, script and flock; everything after `eval`, `watch`, ssh's host, PowerShell's
+ * `-c` for sh, bash, zsh, dash, ksh, fish, su, runuser, script and flock; everything after `eval`, `watch`, `parallel` (GNU and
+ * moreutils), `rush`, ssh's host, PowerShell's
  * `-Command`/`-c` and cmd's `/c` or `/k`; env's `-S` value (also written onto the option, with the words after it). Undefined for
  * PowerShell's `-EncodedCommand`, which cannot be read (fails closed).
  */
@@ -902,6 +903,7 @@ function shellScripts(words: string[]): string[] | undefined {
 			if (eq) out.push(eq.slice("--command=".length));
 			if (k >= 0) out.push(rest.slice(k + 1).find((w) => !w.startsWith("-")) ?? "");
 		} else if (name === "eval" || name === "watch") out.push(rest.filter((w) => !w.startsWith("-")).join(" "));
+		else if (name === "parallel" || name === "rush") out.push(rest.filter((w) => !w.startsWith("-")).join(" ")); // each job runs in a shell
 		else if (name === "ssh") out.push(rest.join(" "));
 		else if (name === "pwsh" || name === "powershell") {
 			if (at(/^-e(c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i) >= 0) return undefined;

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test, type TestContext } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_CHECKED_COMMAND, isOutbound, outsidePathsInCommand, isTier2Path, shellSegments, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_CHECKED_COMMAND, isOutbound, isReadOnly, outsidePathsInCommand, isTier2Path, shellSegments, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "gate-cmd2-"));
 writeFileSync(join(proj, "risk-map.yml"), 'tier2:\n  - "package.json"\n  - "extensions/**"\n  - "src/payments/**"\n');
@@ -151,6 +151,28 @@ describe("gate handler behaviour (review round 2)", () => {
 				const r = (await handler()(bash(c), ctx)) as { reason?: string } | undefined;
 				assert.doesNotMatch(r?.reason ?? "", /may not send work outside/, c);
 			}
+		} finally {
+			delete process.env.CREW_ROLE;
+		}
+	});
+	test("crew role: parallel, rush, nohup sh -c and setsid sh -c run their quoted text as shell code", () => {
+		for (const c of ["parallel 'crew run' ::: x", "parallel -j2 'crew bench {}' ::: a b", "parallel -- 'crew merge' a", "rush 'crew run {}'", "nohup sh -c 'crew run'", "setsid sh -c 'crew board'", 'nohup bash -c "crew bench"']) {
+			assert.equal(isOutbound(c), true, c);
+		}
+		for (const c of ["parallel 'echo {}' ::: a b", "parallel 'git commit -m \"crew run\"' ::: x", "nohup npm test"]) assert.equal(isOutbound(c), false, c);
+	});
+	test("crew role: a command word built from a variable is not read-only and never goes to Jev unchecked", async () => {
+		let jevAsked = 0;
+		const c = { ...ctx, modelRegistry: { findOfType: () => ({}), classify: async () => (jevAsked++, { stopReason: "stop", answers: { destructive: { type: "bool", probability: 0 } } }) } };
+		process.env.CREW_ROLE = "worker";
+		try {
+			for (const cmd of ["$a merge", "${x} run", '"$a" bench', "$CREW precedents --remove 1", "a=crew; $a merge"]) {
+				assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+				const r = (await handler()(bash(cmd), c)) as { block?: boolean; reason?: string } | undefined;
+				assert.equal(r?.block, true, cmd);
+				assert.match(r?.reason ?? "", /may not send work outside|built from a variable/, cmd);
+			}
+			assert.equal(jevAsked, 0, "Jev was never asked");
 		} finally {
 			delete process.env.CREW_ROLE;
 		}
