@@ -1215,8 +1215,13 @@ function lexShell(command: string): ShellToken[] {
 		const c = command[i];
 		const two = command.slice(i, i + 2);
 		const three = command.slice(i, i + 3);
-		if (c === "'" || (c === "$" && command[i + 1] === "'")) {
-			if (c === "$") i++; // `$'...'` as `'...'`: its escapes are not read, which fails closed only for the plain ones
+		if (c === "$" && command[i + 1] === "'") {
+			const q = ansiQuoted(command, i + 2);
+			word += q.text;
+			raw += q.text;
+			open = true;
+			i = q.end;
+		} else if (c === "'") {
 			const j = command.indexOf("'", i + 1);
 			const part = command.slice(i + 1, j < 0 ? undefined : j);
 			word += part;
@@ -1252,6 +1257,30 @@ function lexShell(command: string): ShellToken[] {
 	}
 	end();
 	return out;
+}
+
+/** Escapes bash decodes in `$'...'` that stand for one named character. */
+const ANSI_NAMED: Record<string, string> = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
+
+/** A `$'...'` word's text from `from` (just after `$'`), with its escapes decoded as bash does (`\x65nv` is `env`), and its closing quote. */
+function ansiQuoted(command: string, from: number): { text: string; end: number } {
+	let text = "";
+	let i = from;
+	for (; i < command.length && command[i] !== "'"; i++) {
+		if (command[i] !== "\\") {
+			text += command[i];
+			continue;
+		}
+		const num = /^(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3})/.exec(command.slice(i + 1, i + 10))?.[0];
+		const c = command[++i] ?? "";
+		if (num) {
+			const code = /^[0-7]/.test(num) ? parseInt(num, 8) : parseInt(num.slice(1), 16);
+			text += code <= 0x10ffff ? String.fromCodePoint(code) : "\ufffd";
+			i += num.length - 1;
+		} else if (c === "c") text += String.fromCharCode((command[++i] ?? "").charCodeAt(0) & 31);
+		else text += ANSI_NAMED[c] ?? `\\${c}`;
+	}
+	return { text, end: i };
 }
 
 const ENV_REDIRECT = /^(<|>|<<|<<<|>>|>&|&>)$/;

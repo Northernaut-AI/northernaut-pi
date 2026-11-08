@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, environFileLink, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -294,6 +294,22 @@ describe("a `..` after a link is walked as the kernel walks it (#43)", { skip: p
 				assert.equal(verdict?.block, true, c);
 				assert.deepEqual(asked, [], c);
 			}
+		}
+	});
+});
+
+describe("$'...' escapes are decoded as bash decodes them (review round 2)", () => {
+	test("an environment reader spelled with escapes", () => {
+		for (const c of ["$'\\x65nv'", "$'\\160rintenv'", "$'pr\\u0069ntenv'", "$'\\U00000065nv'", "$'it\\'s' && env", "cat $'/proc/self/\\x65nviron'"]) assert.equal(readsEnvironment(c), true, c);
+		assert.equal(readsEnvironmentFile("cat $'/proc/self/\\x65nviron'"), true);
+	});
+	test("a person-only crew command spelled with escapes", () => {
+		for (const c of ["$'cr\\x65w' bench", "$'\\x63rew' $'\\x72un'", "echo $'a\\'b'; crew run"]) assert.equal(isOutbound(c), true, c);
+	});
+	test("other escapes stay harmless", () => {
+		for (const c of ["echo $'hello\\n'", "printf $'%s\\t' a", "echo $'\\U11111111'", "echo $'\\X65nv'"]) {
+			assert.equal(readsEnvironment(c), false, c);
+			assert.equal(isOutbound(c), false, c);
 		}
 	});
 });
