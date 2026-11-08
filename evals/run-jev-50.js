@@ -1,6 +1,9 @@
 // @options: {"max_output_tokens": 6000, "timeout_ms": 600000}
-// Codemode script: classify evals/jev-50.json with Jev and score it against the expected labels.
-const items = JSON.parse(await tools.read({ path: "evals/jev-50.json" }));
+// Codemode script: classify evals/jev-50.json (booking app) and evals/jev-crew.json (real crew issue titles) with Jev
+// and score them against the expected labels.
+const sets = { booking: "evals/jev-50.json", crew: "evals/jev-crew.json" };
+const items = [];
+for (const [set, path] of Object.entries(sets)) for (const it of JSON.parse(await tools.read({ path }))) items.push({ ...it, set });
 const jev = await models.getModelOfType("classifier", "typesafe", "jev-latest");
 const questions = {
   kind: {
@@ -52,7 +55,7 @@ const rows = items.map((it, i) => {
   const a = r.answers;
   const riskyP = a.risky.probability;
   return {
-    id: it.id,
+    id: it.id, set: it.set,
     kind: a.kind.choice, kindOk: a.kind.choice === it.kind, kindConf: a.kind.confidence,
     diff: a.difficulty.choice, diffOk: a.difficulty.choice === it.difficulty, diffConf: a.difficulty.confidence,
     riskyP: Math.round(riskyP * 100) / 100, riskyOk: (riskyP >= 0.5) === it.risky,
@@ -76,6 +79,7 @@ const summary = {
   riskyMissed,
   kindAt: [0.6, 0.7, 0.8, 0.9].map((t) => atThreshold("kindOk", "kindConf", t)),
   diffAt: [0.6, 0.7, 0.8, 0.9].map((t) => atThreshold("diffOk", "diffConf", t)),
+  sets: Object.fromEntries(Object.keys(sets).map((set) => { const s = ok.filter((r) => r.set === set); const p = (k) => Math.round((100 * s.filter((r) => r[k]).length) / s.length); return [set, { n: s.length, difficultyAccuracy: p("diffOk"), riskyAccuracy: p("riskyOk"), riskyMissed: s.filter((r) => r.expected.risky && r.riskyP < 0.5).map((r) => r.id) }]; })),
   misses: ok.filter((r) => !r.kindOk || !r.diffOk || !r.riskyOk).map((r) => ({ id: r.id, got: [r.kind, r.diff, r.riskyP], want: r.expected })),
 };
 await tools.write({ path: "evals/results-jev-50.json", content: JSON.stringify({ summary, rows }, null, 2) });

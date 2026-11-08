@@ -38,6 +38,13 @@ test("no source file over 400 lines", () => {
 	}
 });
 
+test("the command eval asks Jev the gate's own question", () => {
+	const q = /"(Could running `command` [^"]+)"/;
+	const gate = read("extensions/permission-gate.ts").match(q)?.[1];
+	assert.ok(gate, "question not found in the gate");
+	assert.equal(read("evals/run-jev-commands.js").match(q)?.[1], gate);
+});
+
 test("every prompt template names a skill that exists", () => {
 	const prompts = readdirSync(new URL("../prompts/", import.meta.url)).filter((f) => f.endsWith(".md"));
 	assert.ok(prompts.length > 0);

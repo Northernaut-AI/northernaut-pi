@@ -1,0 +1,22 @@
+[
+{"id":101,"text":"No typecheck or lint script in package.json","kind":"code","difficulty":"standard","risky":true},
+{"id":102,"text":"crew approve ignores --base=<branch> (with =) and an unknown flag, so the PR goes to the default branch","kind":"bug","difficulty":"standard","risky":false},
+{"id":103,"text":"Board only reads the first 100 open issues, with no sign it was cut","kind":"bug","difficulty":"standard","risky":false},
+{"id":104,"text":"Setting: global spending cap across all jobs","kind":"code","difficulty":"standard","risky":true},
+{"id":105,"text":"An agent step can merge a PR through crew merge or the panel","kind":"bug","difficulty":"hard","risky":true},
+{"id":106,"text":"Host-side git commit and push trust the job tree git config","kind":"bug","difficulty":"hard","risky":true},
+{"id":107,"text":"Fallback model per role, used when the main model cannot run","kind":"code","difficulty":"standard","risky":false},
+{"id":108,"text":"Resume keeps the old stop note on screen while the job runs","kind":"bug","difficulty":"trivial","risky":false},
+{"id":109,"text":"Settings: explain the Tier 2 options (Ask me / Proposal only / Skip on Auto-pick)","kind":"writing","difficulty":"standard","risky":false},
+{"id":110,"text":"Start every job from the latest main, and bring main into the job branch when it moves","kind":"code","difficulty":"hard","risky":false},
+{"id":111,"text":"Deleting a done board job frees its issue: duplicate job and PR","kind":"bug","difficulty":"standard","risky":false},
+{"id":112,"text":"Findings are filed when a job is rejected, and a worker can hide reviewer findings","kind":"bug","difficulty":"standard","risky":false},
+{"id":113,"text":"sandbox test fails on macOS: realpathSync turns /var into /private/var","kind":"bug","difficulty":"trivial","risky":false},
+{"id":114,"text":"Fix the review comments on a crew PR (changes requested)","kind":"code","difficulty":"standard","risky":false},
+{"id":115,"text":"Local jobs run worker-edited tests on the host with no gate","kind":"bug","difficulty":"hard","risky":true},
+{"id":116,"text":"Let a person change a job's cost cap after it started, including while it runs","kind":"code","difficulty":"standard","risky":true},
+{"id":117,"text":"Board: offer to resolve merge conflicts on a PR that cannot merge","kind":"code","difficulty":"hard","risky":false},
+{"id":118,"text":"Panel calls a job run from a terminal stuck, and offers a second copy","kind":"bug","difficulty":"standard","risky":false},
+{"id":119,"text":"New job: create and assign the GitHub issue first, after a duplicate check by a new triager role","kind":"code","difficulty":"hard","risky":false},
+{"id":120,"text":"List-run stop note still says the Tier 2 path came from risk-map.yml","kind":"bug","difficulty":"trivial","risky":false}
+]
