@@ -96,10 +96,31 @@ export const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/;
 function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
 	const words = shellWords(part);
 	if (recursiveEnvironReader(cwd, words, fsr) !== undefined) return true;
-	return !!cwd && READS_FILES.test(words[0] ?? "") && (environFileLink(cwd, words.slice(1), fsr) !== undefined || readerLinkHits(cwd, words.slice(1), fsr).length > 0);
+	return !!cwd && READS_FILES.test(words[0] ?? "") && (environFileLink(cwd, words.slice(1), fsr) !== undefined || readerLinkHits(cwd, words, fsr).length > 0);
 }
 
-const CREDENTIALS = [".env*", "**/.env*", ".npmrc", "**/.npmrc"].map((g) => globMatcher(g));
+/** A credential file by its last path segment: `.env`, `.env.<anything>` or `.npmrc`, in any case; not `process.env` or `foo.env`. */
+const isCredentialName = (rel: string) => /^(\.env(\..*)?|\.npmrc)$/i.test((rel.split("/").pop() ?? "").replace(/[. ]+$/, "") || ".");
+
+/**
+ * A reader's file operands: every word after the command but, for `grep` and `rg`, the search pattern, which is the first word that is
+ * not an option unless `-e`, `--regexp`, `-f` or `--file` gives the pattern (as `recursiveStarts` reads it); `-e`/`--regexp` values are
+ * patterns too. A `-f` value is a file and stays an operand.
+ */
+function fileOperands(words: string[]): string[] {
+	const [name = "", ...rest] = words;
+	if (!/^(grep|rg)$/i.test(name)) return rest;
+	let patternGiven = rest.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
+	const out: string[] = [];
+	for (let i = 0; i < rest.length; i++) {
+		const w = rest[i];
+		if (/^-[^-]*e$/.test(w) || w === "--regexp") i++;
+		else if (/^-[^-]*e./.test(w) || w.startsWith("--regexp=")) continue;
+		else if (!patternGiven && !w.startsWith("-")) patternGiven = true;
+		else out.push(w);
+	}
+	return out;
+}
 /** Env templates with no secrets, read-only when they are a regular file on a path with no link (`cat .env.example`). */
 const ENV_TEMPLATES = new Set([".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults"]);
 const isEnvTemplate = (cwd: string, rel: string, noLink: boolean) => {
@@ -112,19 +133,20 @@ const isEnvTemplate = (cwd: string, rel: string, noLink: boolean) => {
 };
 
 /**
- * A reader's file words (globs expanded, a plain word without `.` or `/` included) resolved through every link: one that names a
- * credential file (`.env*` but a regular-file template such as `.env.example`, `.npmrc`) at all, or leads through a link outside the project or to a Tier 2 path. A word with no link keeps
- * its rules: `cat package.json` stays read-only, and a person may still read `../x` (crew roles get the outside check). A glob or a
- * resolver over its budget counts (crew#221 review).
+ * A reader's file operands (`fileOperands` of `words`, the command word first; globs expanded, a plain word without `.` or `/`
+ * included) resolved through every link: one whose basename, as given or where it leads, is a credential file (`isCredentialName`; a
+ * regular-file template such as `.env.example` is not), or that leads through a link outside the project or to a Tier 2 path. A word
+ * with no link keeps its rules: `cat package.json` stays read-only, and a person may still read `../x` (crew roles get the outside
+ * check). A glob or a resolver over its budget counts (crew#221 review).
  */
 export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths()): string[] {
 	const hits = new Set<string>();
 	try {
-		for (const v of words.flatMap(wordValues)) {
+		for (const v of fileOperands(words).flatMap(wordValues)) {
 			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
 				const [given, ...real] = candidatePaths(cwd, p, fsr);
 				const noLink = real.every((c) => c.rel === given.rel);
-				const credential = [given, ...real].some((c) => !c.outside && CREDENTIALS.some((m) => m.test(c.rel)));
+				const credential = [given, ...real].some((c) => !c.outside && isCredentialName(c.rel));
 				if (credential && !isEnvTemplate(cwd, given.rel, noLink)) hits.add(`${v} (a credential file)`);
 				else if (given.outside || noLink) continue;
 				else if (real.some((c) => c.outside)) hits.add(`${v} (a link that leads outside the project)`);
@@ -132,7 +154,7 @@ export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths
 			}
 		}
 	} catch {
-		hits.add(`${words.join(" ")} (too large to check)`);
+		hits.add(`${words.slice(1).join(" ")} (too large to check)`);
 	}
 	return [...hits];
 }

@@ -86,7 +86,7 @@ export default function (pi: ExtensionAPI) {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
-				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (READS_FILES.test(w[0] ?? "") ? readerLinkHits(ctx.cwd, w.slice(1), fsr) : []));
+				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (READS_FILES.test(w[0] ?? "") ? readerLinkHits(ctx.cwd, w, fsr) : []));
 				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
