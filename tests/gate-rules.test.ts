@@ -134,11 +134,20 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 		assert.ok(outsidePathsInCommand(proj, "git log >/dev/null").length > 0);
 	});
 	test("a word with @, ~, a leading -, file:, a glob, $, non-ASCII, .. or a dot/space segment end is refused even when it equals cwd", () => {
-		for (const root of ["/p/@x", "/p/~x", "-p", "/p/file:x", "/p/x*", "/p/[x]", "/p/{x}", "/p/$x", "/p/é", "/p/a/../x", "/p/x.", "/p/x ", "/p/x./y", "/p/x /y"]) {
+		for (const root of ["/p/@x", "~p", "~/p", "-p", "/p/file:x", "/p/x*", "/p/[x]", "/p/{x}", "/p/$x", "/p/é", "/p/a/../x", "/p/x.", "/p/x ", "/p/x./y", "/p/x /y"]) {
 			assert.equal(isReadOnly(`cd '${root}' && git status`, root, true), false, root);
 			assert.equal(isReadOnly(`cd '${root}' && git status`, root, true, "win32"), false, `win32: ${root}`);
 		}
 		assert.equal(isReadOnly("cd '/p/x' && git status", "/p/x", true), true, "the plain form of the same root");
+	});
+	test("a ~ inside the word is literal (Windows 8.3 names such as FURKAN~1); only a leading ~ is refused", () => {
+		for (const root of ["C:/Users/FURKAN~1/AppData/Local/Temp/A B-1", "/home/FURKAN~1/proj"]) {
+			assert.equal(isReadOnly(`cd "${root}" && cat package.json`, root, true), true, root);
+			assert.equal(isReadOnly(`cd "${root}" && cat package.json`, root, true, "win32"), true, `win32: ${root}`);
+		}
+		assert.equal(isReadOnly('cd "C:/Users/FURKAN~1/x" && ls', "C:\\Users\\FURKAN~1\\x", true, "win32"), true);
+		assert.equal(isReadOnly('cd "C:/Users/FURKAN~2/x" && ls', "C:\\Users\\FURKAN~1\\x", true, "win32"), false, "another 8.3 name is another folder");
+		for (const t of ["~", "~/x", "~user", "~user/x", "~+", "~-"]) assert.equal(isReadOnly(`cd ${t} && ls`, t, true), false, t);
 	});
 	test("the project root as given, case-sensitive off win32", () => {
 		const upper = `cd "${proj.toUpperCase()}" && git status`;

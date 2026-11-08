@@ -82,12 +82,12 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
  * Whether a `cd` target (a shell word, quotes removed) is the project root itself: Claude Code's `cd "<project>" &&`. Not a subfolder,
  * which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`). No path transform: the
  * word is `.`, `./`, or `cwd` as given; on win32 also with `\` and `/` swapped, in any case, or as git-bash's `/c/...`. A word with `@`,
- * `~`, a leading `-`, `file:`, a glob or brace, `$`, a character outside printable ASCII, a `..` segment, or a segment that ends in a
+ * a leading `~` (bash expands it only there; `FURKAN~1` is literal) or `-`, `file:`, a glob or brace, `$`, a character outside printable ASCII, a `..` segment, or a segment that ends in a
  * dot or space never is (bash, Pi and Windows each read those their own way).
  */
 function isProjectRoot(cwd: string, target: string, platform: NodeJS.Platform): boolean {
 	if (target === "." || target === "./") return true;
-	if (/[@~$*?[\]{}]|file:|^-|[^\x20-\x7e]|(^|[\\/])\.\.([\\/]|$)|[. ]([\\/]|$)/i.test(target)) return false;
+	if (/[@$*?[\]{}]|file:|^[-~]|[^\x20-\x7e]|(^|[\\/])\.\.([\\/]|$)|[. ]([\\/]|$)/i.test(target)) return false;
 	const win = (p: string) => p.replace(/\\/g, "/").replace(/^\/([a-z])(?=\/|$)/i, "$1:").toLowerCase();
 	return platform === "win32" ? win(target) === win(cwd) : target === cwd;
 }
