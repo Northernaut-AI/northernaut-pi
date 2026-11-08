@@ -1215,18 +1215,43 @@ export function readsEnvironment(command: string): boolean {
 
 /**
  * Whether a command names a process's environment file (`/proc/<pid>/environ`, `/proc/self/environ`, `/proc/thread-self/environ`), in each
- * spelling the path scanners read: a `/proc/` path naming `env` or a glob, or a word whose last part may be `environ` (`env*`, `e?viron`)
- * with a word that may be a folder under /proc (`/proc/self`, `/pro?`, `/`, `../../proc`, or `/dev/fd/..` through the link). Such a
- * command is never read-only, in every session (#43).
+ * spelling the path scanners read: a `/proc/` path naming `env`, or a path that can lead to one (`mayBeEnvironFile`): as given, after a
+ * `cd` in the same command, or from a leading `../`. So `/pr?c/self/env?ron` counts, and `ls /*` or `ls ../*` do not. Such a command is never
+ * read-only, in every session (#43).
  */
 export function readsEnvironmentFile(command: string): boolean {
-	const environ = (w: string) => globMatcher(w.slice(w.lastIndexOf("/") + 1), true).test("environ");
-	const procDir = (w: string) => {
-		const first = w.split("/").find((s) => s && s !== "." && s !== "..");
-		return /^(\/|\.\.\/)/.test(w) && (first === undefined ? w.startsWith("/") : globMatcher(first, true).test("proc") || (first === "dev" && /\/\.\.(\/|$)/.test(w)));
-	};
 	return scannedForms(command).some((form) => {
-		const words = lexShell(form).flatMap((t) => ("word" in t ? [t.word] : []));
-		return [form, form.replace(/['"\\]/g, "")].some((c) => /\/proc\/\S*(env|[*?[])/i.test(c)) || (words.some(environ) && words.some(procDir));
+		if ([form, form.replace(/['"\\]/g, "")].some((c) => /\/proc\/\S*env/i.test(c))) return true;
+		let dir: string | undefined; // where the last `cd` in the command went, when it started from `/`
+		let prev = "";
+		for (const t of lexShell(form)) {
+			const w = "word" in t ? t.word : "";
+			for (const v of w ? wordValues(w) : []) {
+				const abs = v.startsWith("/") ? [v] : [...(v.startsWith("../") ? [`/${v}`] : []), ...(dir ? [`${dir}/${v}`] : [])];
+				if (abs.some((a) => mayBeEnvironFile(a))) return true;
+			}
+			if (CD_COMMANDS.has(commandName(prev)) && w) dir = w.startsWith("/") ? w : dir && `${dir}/${w}`;
+			prev = w;
+		}
+		return false;
 	});
+}
+
+/**
+ * Whether absolute path `p`, globs and `..` included, can name `/proc/<pid>/environ` or `/proc/<pid>/task/<tid>/environ`. It also follows
+ * the links that lead there, each tried as a plain folder too: `/dev/fd` (to `/proc/self/fd`) and `/proc/<pid>/root` (to `/`); after
+ * `/proc/<pid>/cwd` (anywhere) a last part that may be `environ` counts. Past 5000 steps, all tries together, it counts (fails closed).
+ */
+function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] = [], steps = { left: 5000 }): boolean {
+	const is = (seg: string | undefined, name: string) => seg !== undefined && globMatcher(seg, true).test(name);
+	for (let i = from; i < segs.length; i++) {
+		if (--steps.left < 0) return true;
+		if (segs[i] === "..") s = s.slice(0, -1);
+		else if (segs[i] && segs[i] !== ".") s = [...s, segs[i]];
+		else continue;
+		if (s.length === 2 && is(s[0], "dev") && is(s[1], "fd") && mayBeEnvironFile(p, segs, i + 1, ["proc", "self", "fd"], steps)) return true;
+		if (s.length === 3 && is(s[0], "proc") && is(s[2], "root") && mayBeEnvironFile(p, segs, i + 1, [], steps)) return true;
+		if (s.length === 3 && is(s[0], "proc") && is(s[2], "cwd") && is(segs.at(-1), "environ")) return true;
+	}
+	return is(s[0], "proc") && is(s.at(-1), "environ") && (s.length === 3 || (s.length === 5 && is(s[2], "task")));
 }

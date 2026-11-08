@@ -109,14 +109,15 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 /** #43: reading a process's environment file is never read-only, in every session. Fixture strings only: nothing here reads a real file. */
 const FILE_READERS = ["cat", "head", "tail", "less", "strings", "xxd", "od", "grep -a .", "rg -a .", "awk 1", "sed -n p"];
 const ENVIRON_PATHS = ["/proc/self/environ", "/proc/thread-self/environ", "/proc/1/environ", "/proc/1/task/1/environ", "/proc/self/../self/environ", "/usr/../proc/self/environ", "//proc//self/./environ",
-	"/proc/self/root/proc/self/environ", "/dev/fd/../environ", "/dev/fd/../env*", "/proc/*/environ", "/pro?/self/env?ron", "/[p]roc/self/e*", "../../../../pro?/self/e*", "'/proc/self/environ'", "/proc/self/\"env\"iron", "/proc/self/envir\\on"];
+	"/proc/self/root/proc/self/environ", "/dev/fd/../environ", "/dev/fd/../env*", "/proc/*/environ", "/pro?/self/env?ron", "/[p]roc/self/e*", "../../../../pro?/self/e*", "/*/self/environ", "/pr*c/*/env*", "/d?v/f?/../env*", "/proc/*/task/*/env*",
+	"/proc/self/cwd/x/environ", "/proc/self/cwd/../../pro?/self/e*", "/proc/self/root/pr?c/self/e*", "-f/pr?c/self/env*", "--file=/pr?c/self/env*", "'/proc/self/environ'", "/proc/self/\"env\"iron", "/proc/self/envir\\on"];
 /** The three spellings the path scanners read (ADR 0007): as given; PowerShell's blanks (U+3000, U+0085) as spaces; `\r` dropped (Git Bash's igncr). */
 const spellings = (r: string) => [`${r} /proc/self/environ`, `cd\u3000/proc/self; ${r} env*`, `cd\u0085/proc; ${r} */e*`, `${r} /pro\rc/self/en\rviron`];
 
 describe("a process's environment file is an environment reader and never read-only (#43)", () => {
 	for (const r of FILE_READERS) {
 		test(`${r}: every path spelling and every scanner spelling`, () => {
-			for (const c of [...ENVIRON_PATHS.map((p) => `${r} ${p}`), ...spellings(r), `cd /proc/self && ${r} env*`, `cd / && ${r} proc/self/e*`]) {
+			for (const c of [...ENVIRON_PATHS.map((p) => `${r} ${p}`), ...spellings(r), `cd /proc/self && ${r} env*`, `cd / && ${r} proc/self/e*`, `cd /proc && cd self && ${r} env*`]) {
 				assert.equal(readsEnvironment(c), true, c);
 				assert.equal(readsEnvironmentFile(c), true, c);
 				assert.equal(isReadOnly(c, proj, true), false, c);
@@ -128,13 +129,21 @@ describe("a process's environment file is an environment reader and never read-o
 		for (const c of ["cd\u3000/proc/self; cat env*", "cat /pro\rc/self/en\rviron"]) assert.equal(readsEnvironmentFile(c), true, c);
 		assert.equal(readsEnvironment("x;\u3000printenv"), true, "a reader word after a PowerShell blank");
 	});
-	test("other /proc files, globs and /dev/null stay as they were", () => {
-		for (const c of ["cat /proc/cpuinfo", "ls *", "cat src/*.ts", "ls ./*", "grep -rn foo * 2>/dev/null", "cat environment.md", "cat ../x", "git status"]) {
+	test("other /proc files, globs and /dev/null stay as they were: a glob counts only when it can match an environ file under /proc", () => {
+		for (const c of ["cat /proc/cpuinfo", "ls *", "cat src/*.ts", "ls ./*", "grep -rn foo * 2>/dev/null", "cat environment.md", "cat ../x", "git status",
+			"ls /*", "ls ../*", "cat /proc/cpuinfo && ls *", "ls /proc/*", "ls /*/*", "cat /proc/self/status", "ls /dev/*", "ls /proc/self/root/etc"]) {
 			assert.equal(readsEnvironmentFile(c), false, c);
 			assert.equal(isReadOnly(c, proj, true), true, c);
 		}
 		assert.equal(isReadOnly("cat /proc/cpuinfo", proj, false), true);
 		assert.equal(readsEnvironment("cat /proc/cpuinfo"), false);
+		assert.equal(readsEnvironmentFile("cd /proc && ls *"), false, "a cd into /proc, then a glob that cannot be environ");
+	});
+	test("a path with too many parts to follow counts (fails closed), in time", () => {
+		const started = Date.now();
+		assert.equal(readsEnvironmentFile(`cat ${"/proc/x/root".repeat(4000)}`), true);
+		assert.equal(readsEnvironmentFile(`cat ${"/a/b ".repeat(9000)}`), false);
+		assert.ok(Date.now() - started < 2000, "read in time");
 	});
 	test("the gate: a person session is asked, never Jev; with no UI it is blocked", async () => {
 		for (const c of ["cat /proc/self/environ", "tr '\\0' '\\n' < /proc/self/environ", "head -c 4096 /proc/thread-self/environ", "cat /dev/fd/../env*"]) {
