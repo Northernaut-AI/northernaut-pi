@@ -10,10 +10,12 @@
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
  *   3. a plainly read-only command (no shell syntax, no writing options), or for bash read-only parts joined by &&, ||, ; or |,
  *      with `cd` to the project root, 2>&1 and 2>/dev/null allowed: allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
+ *      Never a command that names a process's environment file (`/proc/self/environ` and its spellings), in any session.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
  *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
- *   6. a command that reads the process environment (`readsEnvironment`: env, printenv, /proc/self/environ, process.env...):
+ *   6. a command that reads the process environment (`readsEnvironment`: env, printenv, /proc/self/environ, process.env..., and a
+ *      word that leads there through a symlink, `environFileLink`, or a recursive read from `/`, `/proc` or below, `recursiveEnvironReader`):
  *      ask, never Jev, which rates printing a secret as safe. With no UI that is the plain unchecked refusal a person may grant.
  *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
@@ -24,7 +26,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, readsEnvironment, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -79,7 +81,7 @@ export default function (pi: ExtensionAPI) {
 			let tier2: string[];
 			try {
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
-				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash");
+				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash", process.platform, fsr);
 				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
@@ -88,7 +90,14 @@ export default function (pi: ExtensionAPI) {
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
-			if (readsEnvironment(command)) return ask(ctx, "Unchecked command", command);
+			// Also a word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text;
+			// and a recursive read that starts at `/`, `/proc` or below it (`grep -r KEY /proc/self`, `rg KEY /`).
+			const segments = shellSegments(command);
+			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
+			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
+			if (readsEnvironment(command) || link !== undefined || segments.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)))) {
+				return ask(ctx, "Unchecked command", command);
+			}
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);

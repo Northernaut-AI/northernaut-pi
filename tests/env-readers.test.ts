@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, readsEnvironment } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -32,11 +32,11 @@ const NOT_READERS = ["npm test", "node --test 2>&1 | tail -15", "node --test 2>&
 	"git commit -m \"Set the timeout\"", "npm test -- --grep \"env check\"", "cat README.md | grep -i set", "go env", "grep -rn env src", "echo set", "git log --grep=printenv", "cat x | node script.js", "timeout 60 npm test", "sudo -n true"];
 
 /** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
-async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}) {
+async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}, cwd = proj) {
 	const asked: string[] = [];
 	const jev = {};
 	const ctx = {
-		cwd: proj,
+		cwd,
 		hasUI: opts.ui !== undefined,
 		ui: { select: async () => opts.ui },
 		signal: undefined,
@@ -103,5 +103,246 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 		const no = await gateWith("printenv", {}, { ui: "No" });
 		assert.deepEqual([no.verdict?.reason, no.asked], ["Unchecked command: not approved", []]);
 		assert.equal((await gateWith("printenv", {})).verdict?.reason, "Unchecked command (blocked: no UI to confirm): printenv");
+	});
+});
+
+/** #43: reading a process's environment file is never read-only, in every session. Fixture strings only: nothing here reads a real file. */
+const FILE_READERS = ["cat", "head", "tail", "less", "strings", "xxd", "od", "grep -a .", "rg -a .", "awk 1", "sed -n p"];
+const ENVIRON_PATHS = ["/proc/self/environ", "/proc/thread-self/environ", "/proc/1/environ", "/proc/1/task/1/environ", "/proc/self/../self/environ", "/usr/../proc/self/environ", "//proc//self/./environ",
+	"/proc/self/root/proc/self/environ", "/dev/fd/../environ", "/dev/fd/../env*", "/proc/*/environ", "/pro?/self/env?ron", "/[p]roc/self/e*", "../../../../pro?/self/e*", "/*/self/environ", "/pr*c/*/env*", "/d?v/f?/../env*", "/proc/*/task/*/env*",
+	"/proc/self/cwd/x/environ", "/proc/self/cwd/../../pro?/self/e*", "/proc/self/root/pr?c/self/e*", "-f/pr?c/self/env*", "--file=/pr?c/self/env*", "'/proc/self/environ'", "/proc/self/\"env\"iron", "/proc/self/envir\\on"];
+/** The three spellings the path scanners read (ADR 0007): as given; PowerShell's blanks (U+3000, U+0085) as spaces; `\r` dropped (Git Bash's igncr). */
+const spellings = (r: string) => [`${r} /proc/self/environ`, `cd\u3000/proc/self; ${r} env*`, `cd\u0085/proc; ${r} */e*`, `${r} /pro\rc/self/en\rviron`];
+
+describe("a process's environment file is an environment reader and never read-only (#43)", () => {
+	for (const r of FILE_READERS) {
+		test(`${r}: every path spelling and every scanner spelling`, () => {
+			for (const c of [...ENVIRON_PATHS.map((p) => `${r} ${p}`), ...spellings(r), `cd /proc/self && ${r} env*`, `cd / && ${r} proc/self/e*`, `cd /proc && cd self && ${r} env*`]) {
+				assert.equal(readsEnvironment(c), true, c);
+				assert.equal(readsEnvironmentFile(c), true, c);
+				assert.equal(isReadOnly(c, proj, true), false, c);
+				assert.equal(isReadOnly(c, proj, false), false, c);
+			}
+		});
+	}
+	test("caught only through the other two scanner spellings (PowerShell's blanks, Git Bash's dropped \\r)", () => {
+		for (const c of ["cd\u3000/proc/self; cat env*", "cat /pro\rc/self/en\rviron"]) assert.equal(readsEnvironmentFile(c), true, c);
+		assert.equal(readsEnvironment("x;\u3000printenv"), true, "a reader word after a PowerShell blank");
+	});
+	test("other /proc files, globs and /dev/null stay as they were: a glob counts only when it can match an environ file under /proc", () => {
+		for (const c of ["cat /proc/cpuinfo", "ls *", "cat src/*.ts", "ls ./*", "grep -rn foo * 2>/dev/null", "cat environment.md", "cat ../x", "git status",
+			"ls /*", "ls ../*", "cat /proc/cpuinfo && ls *", "ls /proc/*", "ls /*/*", "cat /proc/self/status", "ls /dev/*", "ls /proc/self/root/etc"]) {
+			assert.equal(readsEnvironmentFile(c), false, c);
+			assert.equal(isReadOnly(c, proj, true), true, c);
+		}
+		assert.equal(isReadOnly("cat /proc/cpuinfo", proj, false), true);
+		assert.equal(readsEnvironment("cat /proc/cpuinfo"), false);
+		assert.equal(readsEnvironmentFile("cd /proc && ls *"), false, "a cd into /proc, then a glob that cannot be environ");
+	});
+	test("a path with too many parts to follow counts (fails closed), in time", () => {
+		const started = Date.now();
+		assert.equal(readsEnvironmentFile(`cat ${"/proc/x/root".repeat(4000)}`), true);
+		assert.equal(readsEnvironmentFile(`cat ${"/a/b ".repeat(9000)}`), false);
+		assert.ok(Date.now() - started < 2000, "read in time");
+	});
+	test("the gate: a person session is asked, never Jev; with no UI it is blocked", async () => {
+		for (const c of ["cat /proc/self/environ", "tr '\\0' '\\n' < /proc/self/environ", "head -c 4096 /proc/thread-self/environ", "cat /dev/fd/../env*"]) {
+			const none = await gateWith(c, {});
+			assert.equal(none.verdict?.block, true, c);
+			assert.deepEqual(none.asked, [], c);
+			const no = await gateWith(c, {}, { ui: "No" });
+			assert.equal(no.verdict?.block, true, c);
+			assert.deepEqual(no.asked, [], c);
+		}
+		assert.equal((await gateWith("cat /proc/cpuinfo", {})).verdict, undefined, "still read-only");
+	});
+});
+
+/** #43: a link in the project that leads to an environment file. Links only: nothing here reads a real environ file. */
+describe("a read-only command's file words are resolved through symlinks (#43)", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+	const links = mkdtempSync(join(tmpdir(), "gate-env-links-"));
+	after(() => rmSync(links, { recursive: true, force: true }));
+	mkdirSync(join(links, "src"));
+	writeFileSync(join(links, "README.md"), "hi\n");
+	symlinkSync("/proc/self/environ", join(links, "x"));
+	symlinkSync("/proc/thread-self", join(links, "t"));
+	symlinkSync("/nonexistent/gate-env-links", join(links, "dangling"));
+	symlinkSync("loop2", join(links, "loop1"));
+	symlinkSync("loop1", join(links, "loop2"));
+	symlinkSync("README.md", join(links, "readme-link"));
+	test("a link to an environment file, a folder link that leads to one, a glob that matches one: not read-only", () => {
+		for (const c of ["cat x", "head -c 100 x", "grep -f x foo", "grep --file=x foo", "cat t/environ", "cat t/env*", "cat *", "cat README.md && cat x", "cd . && tail x"]) {
+			assert.equal(isReadOnly(c, links, true), false, c);
+			assert.equal(isReadOnly(c, links, false), false, c);
+		}
+	});
+	test("a link that cannot be resolved (dangling, a loop): not read-only (fails closed)", () => {
+		for (const c of ["cat dangling", "cat loop1", "head loop2", "wc -l dangling"]) assert.equal(isReadOnly(c, links, true), false, c);
+	});
+	test("plain files, a link to a plain file, a missing file and a folder: still read-only", () => {
+		for (const c of ["cat README.md", "cat readme-link", "cat missing.txt", "ls src", "ls", "git status", "cat /proc/cpuinfo", "cat src/*", "ls x", "ls *", "ls dangling"]) {
+			assert.equal(isReadOnly(c, links, true), true, c);
+			assert.equal(isReadOnly(c, links, false), true, c);
+		}
+		assert.equal(isReadOnly("cat x"), true, "without a cwd nothing is resolved, as before");
+	});
+	test("the gate: an environment reader, never Jev, also when the command is not read-only; a crew step is refused", async () => {
+		for (const c of ["cat x", "less x", "cat x | base64", "xxd t/environ", "strings ./x"]) {
+			const person = await gateWith(c, {}, {}, links);
+			assert.equal(person.verdict?.block, true, c);
+			assert.deepEqual(person.asked, [], c);
+			const crew = await gateWith(c, { CREW_ROLE: "worker" }, {}, links);
+			assert.equal(crew.verdict?.block, true, c);
+			assert.deepEqual(crew.asked, [], c);
+		}
+		assert.equal((await gateWith("less x", {}, {}, links)).verdict?.reason, "Unchecked command (blocked: no UI to confirm): less x");
+		const other = await gateWith("node build.js README.md", {}, { rating: 0 }, links);
+		assert.deepEqual([other.verdict, other.asked], [undefined, ["node build.js README.md"]], "no link: Jev as before");
+	});
+});
+
+/** #43: a recursive reader that starts at `/`, `/proc` or below it reads every process's environment file. */
+describe("a recursive read from /, /proc or below is an environment reader and never read-only (#43)", () => {
+	const reads = (c: string, cwd: string | undefined = proj) => recursiveEnvironReader(cwd, shellWords(c));
+	const READERS = ["grep -r KEY /proc/self", "grep -R KEY /proc", "grep -rn KEY /", "grep --recursive KEY /proc/1", "grep -d recurse KEY /proc", "grep -drecurse KEY /proc", "grep --directories=recurse KEY /",
+		"grep -rn -e KEY /proc", "grep -rf pats /proc", "grep -r -A 3 KEY /", "rg KEY /proc", "rg KEY /", "rg KEY //", "rg KEY /.", "rg KEY /*", "rg KEY /pr?c", "rg KEY ../../../../../../../../..", "rg KEY /proc/self/root",
+		"rg KEY /proc/self/cwd", "rg -e KEY /proc", "sudo rg KEY /proc", "ag KEY /proc", "ack KEY /", "git grep --no-index KEY /proc", "find /proc -name x -exec cat {} ;", "find / -execdir grep KEY {} +", "find -P /proc -ok cat {} ;"];
+	test("each recursive reader and start path counts; a read-only one is not read-only", () => {
+		for (const c of READERS) {
+			assert.equal(reads(c), "environ", c);
+			assert.equal(isReadOnly(c, proj, true), false, c);
+			assert.equal(isReadOnly(c, proj, false), false, c);
+		}
+		assert.equal(isReadOnly("rg KEY /proc"), false, "without a cwd an absolute start path is still read");
+	});
+	test("a recursive read inside a normal project, a plain read of a /proc file, git grep and find without -exec: as before", () => {
+		for (const c of ["rg foo src", "grep -r foo .", "grep -r foo", "rg foo", "rg -n foo extensions tests", "grep -rn proc src", "grep -r -m 5 foo src", "rg / src", "grep foo /proc/cpuinfo"]) {
+			assert.equal(reads(c), undefined, c);
+			assert.equal(isReadOnly(c, proj, true), true, c);
+		}
+		for (const c of ["git grep KEY /proc", "find /proc -name status", "ag foo src", "ack foo src"]) assert.equal(reads(c), undefined, c);
+		assert.equal(isReadOnly("rg foo src"), true);
+	});
+	test("one that follows the links below its start cannot be checked: not read-only, and it goes to Jev as before", async () => {
+		for (const c of ["grep -R foo .", "grep --dereference-recursive foo src", "rg -L foo", "rg --follow foo src", "ag -f foo", "ack --follow foo", "find -L . -exec cat {} +", "find . -follow -exec cat {} +"]) {
+			assert.equal(reads(c), "follows", c);
+		}
+		assert.equal(isReadOnly("grep -R foo .", proj, true), false);
+		const { verdict, asked } = await gateWith("grep -R foo .", {}, { rating: 0 });
+		assert.deepEqual([verdict, asked], [undefined, ["grep -R foo ."]]);
+	});
+	test("the gate: asked, never Jev; a crew step is refused", async () => {
+		for (const c of ["grep -r KEY /proc/self", "rg KEY /", "ag KEY /proc", "find /proc -name x -exec cat {} ;", "git grep --no-index KEY /proc"]) {
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env);
+				assert.equal(verdict?.block, true, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+	});
+	test("start paths through links: a link to /proc or / counts; a link that cannot be resolved fails closed", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, async () => {
+		const d = mkdtempSync(join(tmpdir(), "gate-env-rlinks-"));
+		try {
+			symlinkSync("/proc/self", join(d, "p"));
+			symlinkSync("/", join(d, "r"));
+			symlinkSync("/nonexistent/gate-env-rlinks", join(d, "dangling"));
+			mkdirSync(join(d, "src"));
+			for (const c of ["rg KEY p", "grep -r KEY r", "rg KEY r/proc", "ag KEY ./p"]) {
+				assert.equal(reads(c, d), "environ", c);
+				assert.equal(isReadOnly(c, d, true), false, c);
+			}
+			assert.equal(reads("rg KEY dangling", d), "unchecked");
+			assert.equal(isReadOnly("rg KEY dangling", d, true), false);
+			assert.equal(isReadOnly("rg KEY src", d, true), true);
+			const { verdict, asked } = await gateWith("rg KEY p", {}, {}, d);
+			assert.deepEqual([verdict?.block, asked], [true, []]);
+		} finally {
+			rmSync(d, { recursive: true, force: true });
+		}
+	});
+});
+
+/** Review round 2: a `..` after a link goes to the parent of the link's target, as the kernel walks it, never by text. Links only. */
+describe("a `..` after a link is walked as the kernel walks it (#43)", { skip: process.platform !== "linux" && "/proc/self/fd exists on Linux only" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-env-dotdot-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	mkdirSync(join(d, "src"));
+	writeFileSync(join(d, "environ"), "a plain project file\n");
+	symlinkSync("/proc/self/fd", join(d, "fd")); // a folder inside /proc/self: `fd/..` is /proc/self, not the project
+	const FILES = ["cat fd/../environ", "head -c 10 fd/../environ", "tail fd/../environ", "wc fd/../environ", "grep -f fd/../environ x", "grep --file=fd/../environ x", "rg -f fd/../environ x"];
+	const STARTS = ["grep -r KEY fd/..", "grep -rn KEY fd/../", "rg KEY fd/..", "git grep --no-index KEY fd/.."];
+	test("file readers: the link's parent is read, not the project's environ file", () => {
+		for (const c of FILES) {
+			assert.equal(isReadOnly(c, d, true), false, c);
+			assert.equal(environFileLink(d, shellWords(c).slice(1)), "environ", c);
+		}
+		assert.equal(isReadOnly("cat environ", d, true), true, "the project's own file named environ");
+		assert.equal(isReadOnly("cat src/../environ", d, true), true, "a `..` with no link before it");
+	});
+	test("recursive readers, git grep --no-index included: the start is /proc/self", () => {
+		for (const c of STARTS) assert.equal(recursiveEnvironReader(d, shellWords(c)), "environ", c);
+		for (const c of STARTS.filter((c) => !c.startsWith("git"))) assert.equal(isReadOnly(c, d, true), false, c);
+	});
+	test("the crew outside check (candidatePaths) walks it too", () => {
+		for (const c of [...FILES, ...STARTS]) assert.match(outsidePathsInCommand(d, c).join(), /proc\/\d+.*outside the project/, c);
+		assert.deepEqual(outsidePathsInCommand(d, "cat src/../environ"), []);
+	});
+	test("the gate: asked or refused, never Jev, in both session types", async () => {
+		for (const c of [...FILES, ...STARTS]) {
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env, {}, d);
+				assert.equal(verdict?.block, true, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+	});
+});
+
+describe("$'...' escapes are decoded as bash decodes them (review round 2)", () => {
+	test("an environment reader spelled with escapes", () => {
+		for (const c of ["$'\\x65nv'", "$'\\160rintenv'", "$'pr\\u0069ntenv'", "$'\\U00000065nv'", "$'it\\'s' && env", "cat $'/proc/self/\\x65nviron'"]) assert.equal(readsEnvironment(c), true, c);
+		assert.equal(readsEnvironmentFile("cat $'/proc/self/\\x65nviron'"), true);
+	});
+	test("a person-only crew command spelled with escapes", () => {
+		for (const c of ["$'cr\\x65w' bench", "$'\\x63rew' $'\\x72un'", "echo $'a\\'b'; crew run"]) assert.equal(isOutbound(c), true, c);
+	});
+	test("other escapes stay harmless", () => {
+		for (const c of ["echo $'hello\\n'", "printf $'%s\\t' a", "echo $'\\U11111111'", "echo $'\\X65nv'"]) {
+			assert.equal(readsEnvironment(c), false, c);
+			assert.equal(isOutbound(c), false, c);
+		}
+	});
+});
+
+describe("the gate: what cannot be checked is asked about, never sent to Jev (review round 2)", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-env-unchecked-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	symlinkSync("/nonexistent/gate-env-unchecked", join(d, "dangling"));
+	symlinkSync("loop2", join(d, "loop1"));
+	symlinkSync("loop1", join(d, "loop2"));
+	test("a word that is a link that cannot be resolved (no . or /, so no path check sees it)", async () => {
+		for (const c of ["less dangling", "node build.js loop1", "rg -L KEY dangling"]) {
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env, { rating: 0 }, d);
+				assert.match(verdict?.reason ?? "", /^Unchecked command/, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+	});
+	test("a reader that follows links goes to Jev, as before", async () => {
+		const { verdict, asked } = await gateWith("grep -R foo src", {}, { rating: 0 }, d);
+		assert.deepEqual([verdict, asked], [undefined, ["grep -R foo src"]]);
+	});
+});
+
+describe("a thread's root and cwd links lead anywhere too (review round 2)", () => {
+	test("/proc/<pid>/task/<tid>/root and cwd, in the shared text rule", () => {
+		for (const c of ["cat /proc/self/task/1/root/pr?c/self/e*", "cat /proc/1/task/*/root/pr?c/1/e*", "cat /proc/1/task/1/cwd/x/e*", "cat /proc/self/task/1/root/pr?c/self/task/1/root/pr?c/self/e*"]) {
+			assert.equal(readsEnvironmentFile(c), true, c);
+			assert.equal(readsEnvironment(c), true, c);
+			assert.equal(isReadOnly(c, proj, true), false, c);
+		}
+		assert.equal(readsEnvironmentFile("cat /proc/self/task/1/status"), false);
+		assert.equal(readsEnvironmentFile("ls /proc/self/task/1/root/etc"), false);
 	});
 });

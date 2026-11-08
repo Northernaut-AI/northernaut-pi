@@ -66,11 +66,11 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
  * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, `&`, `|&` and every
  * redirection but `2>&1` and `2>/dev/null` keep a command from being read-only, and so does any newline or character outside printable
  * ASCII and tab (NOT_PLAIN), quoted or not (#42). PowerShell reads quotes and operators its own way, so it gets one plain
- * command only, as before.
+ * command only, as before. For every tool, a command that names a process's environment file never is (`readsEnvironmentFile`, #43).
  */
-export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform): boolean {
-	if (NOT_PLAIN.test(command)) return false;
-	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command);
+export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths()): boolean {
+	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command)) return false;
+	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !readsLinkedEnviron(cwd, command, fsr);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
 	for (const part of parts) {
@@ -79,7 +79,97 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 			if (!isSingleReadOnly(part)) return false;
 		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], platform)) return false;
 	}
-	return true;
+	return !parts.some((part) => readsLinkedEnviron(cwd, part, fsr));
+}
+
+/** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not). */
+const READS_FILES = /^(cat|type|head|tail|grep|rg|wc)$/i;
+
+/**
+ * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
+ * below it (`recursiveEnvironReader`); what cannot be followed counts (fails closed). Without `cwd` only absolute start paths are read.
+ */
+function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
+	const words = shellWords(part);
+	if (recursiveEnvironReader(cwd, words, fsr) !== undefined) return true;
+	return !!cwd && READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined;
+}
+
+/**
+ * A recursive reader's start paths: always for `rg`, `ag` and `ack`; with `-r`, `-R`, `--recursive` or `-d recurse` for `grep`; with
+ * `--no-index` for `git grep`; with `-exec`, `-execdir`, `-ok` or `-okdir` for `find`. The first other word is the pattern unless `-e` or
+ * `-f` gives it; no start path is `.`. `follow`: it also follows the links it meets below a start (`grep -R`, `rg -L`, `find -L`...).
+ */
+function recursiveStarts(words: string[]): { starts: string[]; follow: boolean } | undefined {
+	const name = commandName(words[0] ?? "");
+	const git = name === "git" && words[1] === "grep" && words.includes("--no-index");
+	const rest = words.slice(git ? 2 : 1);
+	const opts = rest.filter((w) => w.startsWith("-"));
+	const short = (re: RegExp) => opts.some((o) => /^-[^-]/.test(o) && re.test(o.slice(1)));
+	if (name === "find") {
+		if (!rest.some((w) => /^-(exec|execdir|ok|okdir)$/.test(w))) return undefined;
+		let k = 0;
+		while (k < rest.length && /^-([HLP]|D|O\d*)$/.test(rest[k])) k += rest[k] === "-D" ? 2 : 1;
+		const starts: string[] = [];
+		for (; k < rest.length && !/^[-(!]/.test(rest[k]); k++) starts.push(rest[k]);
+		return { starts: starts.length ? starts : ["."], follow: rest.includes("-L") || rest.includes("-follow") };
+	}
+	const grep = name === "grep" && (short(/[rR]/) || opts.some((o) => /^--(recursive|dereference-recursive|directories=recurse)$|^-d ?recurse$/.test(o)) || /(^|\s)-d\s+recurse(\s|$)/.test(words.join(" ")));
+	if (!grep && !git && !["rg", "ag", "ack"].includes(name)) return undefined;
+	const args = rest.filter((w) => !w.startsWith("-") && w !== "recurse");
+	const given = opts.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
+	const starts = args.slice(given ? 0 : 1);
+	const follow = (name === "grep" && (short(/R/) || opts.includes("--dereference-recursive"))) || (name === "rg" && (short(/L/) || opts.includes("--follow")))
+		|| (name === "ag" && (short(/f/) || opts.includes("--follow"))) || (name === "ack" && opts.includes("--follow"));
+	return { starts: starts.length ? starts : ["."], follow };
+}
+
+/**
+ * Whether a recursive reader (`recursiveStarts`) reads below `/proc`: `environ` when a start path, as given or through its links, is `/`
+ * (or another root), `/proc` or below it; `unchecked` when a start is a link that cannot be resolved, or a glob or the resolver is over its
+ * budget (fails closed); `follows` when it follows the links below its starts, which cannot be checked. Without `cwd` only absolute
+ * start paths are read. The gate treats `environ` and `unchecked` as an environment reader and sends `follows` to Jev; a read-only
+ * command with any is not read-only (#43).
+ */
+export function recursiveEnvironReader(cwd: string | undefined, words: string[], fsr = new RealPaths()): "environ" | "unchecked" | "follows" | undefined {
+	const found = recursiveStarts(words.slice(commandIndex(words)));
+	if (!found) return undefined;
+	let result: "unchecked" | "follows" | undefined = found.follow ? "follows" : undefined;
+	try {
+		for (const v of found.starts) {
+			if (!cwd && !isAbsolute(v)) continue;
+			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd ?? "/", v, fsr) : [v]) {
+				const abs = resolve(cwd ?? "/", p);
+				const real = physicalTarget(cwd ?? "/", p, fsr); // a `..` after a link goes to the parent of the link's target
+				for (const t of [abs, real].map((x) => x.replace(/\\/g, "/"))) if (/^([a-z]:)?\/$|^\/proc(\/|$)/i.test(t)) return "environ";
+				if ([...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep))) result = "unchecked";
+			}
+		}
+	} catch {
+		return "unchecked"; // too many matches, or over the resolver's budget
+	}
+	return result;
+}
+
+/**
+ * Where `words` (globs expanded), resolved from `cwd` through every symlink (`fsr`), lead: `environ` when one is a process's environment
+ * file (a link in the project, `x -> /proc/self/environ`, is not in the text); `unresolved` for a link that cannot be resolved (dangling,
+ * a loop); `unchecked` for a glob too large to expand or a resolver over its budget. The gate treats any of them as an environment reader (#43).
+ */
+export function environFileLink(cwd: string, words: string[], fsr = new RealPaths()): "environ" | "unresolved" | "unchecked" | undefined {
+	let found: "unresolved" | undefined;
+	try {
+		for (const v of words.flatMap(wordValues)) {
+			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
+				const real = physicalTarget(cwd, p, fsr); // a `..` after a link goes to the parent of the link's target
+				if (mayBeEnvironFile(real.replace(/\\/g, "/"))) return "environ";
+				if ([...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep))) found = "unresolved";
+			}
+		}
+	} catch {
+		return "unchecked"; // too many matches, or over the resolver's budget
+	}
+	return found;
 }
 
 /**
@@ -324,6 +414,8 @@ export const FS_BUDGET = 500;
  */
 export class RealPaths {
 	calls = 0;
+	/** Links that could not be resolved (dangling, a loop): `real()` stops at them. */
+	readonly unresolved = new Set<string>();
 	private lists = new Map<string, { byName: Map<string, Dirent>; folded: Set<string> } | undefined>();
 	private steps = new Map<string, string | undefined>();
 	readonly budget: number;
@@ -388,6 +480,11 @@ export class RealPaths {
 		if (!list) return this.realpath(key);
 		const entry = list.byName.get(name);
 		// A link, a junction (listed as a link on Windows) or anything unusual: ask where it really points.
+		if (entry?.isSymbolicLink()) {
+			const real = this.realpath(key);
+			if (real === undefined) this.unresolved.add(key);
+			return real;
+		}
 		if (entry) return entry.isDirectory() || entry.isFile() ? key : this.realpath(key);
 		if (this.platform === "linux") return undefined;
 		// Elsewhere the OS may open a name the folder lists differently: another case, another Unicode normalization (APFS),
@@ -428,7 +525,9 @@ export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths()):
 	const target = piPath(raw);
 	const abs = resolve(isAbsolute(target) ? target : join(cwd, target));
 	const root = fsr.real(resolve(cwd));
-	return [abs, fsr.real(abs)].map((p) => {
+	// Also as the kernel walks a `..` after a link: to the parent of the link's target (physicalTarget).
+	const walked = /(^|[\\/])\.\.([\\/]|$)/.test(target) ? [physicalTarget(cwd, target, fsr)] : [];
+	return [abs, fsr.real(abs), ...walked].map((p) => {
 		const base = p === abs ? resolve(cwd) : root;
 		const rel = relative(base, p).replace(/\\/g, "/");
 		return { rel, outside: rel.startsWith("../") || rel === ".." || isAbsolute(rel) };
@@ -651,23 +750,35 @@ const GH_WRITE_VERBS = new Set([
 	"cancel", "rerun", "enable", "disable", "ready", "revert", "update-branch",
 ]);
 const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice"]);
+/** A wrapper's options whose value is the next word. env's `-S` is not one: its value is the command line (isOutbound splits it). */
+const WRAPPER_VALUE_OPTS: Record<string, string[]> = {
+	env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n"], exec: ["-a"], time: ["-o", "-f", "--output", "--format"],
+	xargs: ["-I", "-n", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"],
+};
 /** Shell keywords and builtins that come before the real command word (`{ cd; }`, `if :; then cd; fi`, `builtin cd`). */
 const KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "case", "esac", "in", "builtin", "coproc", "time", "exec", "nohup", "env", "command", "function", "select", "[[", "]]"]);
-/** crew commands that act for a person (approve, merge, push, start or spend): a crew step must never run them. */
-const CREW_PERSON_ONLY = new Set(["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel"]);
+/** crew commands that act for a person (approve, merge, push, start, spend, remove their answers): a crew step must never run them. */
+const CREW_PERSON_ONLY = new Set(["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel", "bench", "precedents"]);
 /** Programs that run the crew CLI as an argument: `node .../crew/src/cli.ts merge`, `npx crew merge`. */
 const JS_RUNNERS = new Set(["node", "npx", "bunx", "bun", "tsx", "deno", "npm", "pnpm", "yarn"]);
+/** Nested scripts deeper than this (`sh -c "sh -c '...'"`) are not followed: the command counts as outbound (fails closed). */
+const MAX_OUTBOUND_DEPTH = 4;
 /** In the fallback only the rare words, so `cd crew && npm run build` still runs. */
 const CREW_PERSON_RARE = ["merge", "pr-ready", "approve", "fix-pr", "publish"];
 
 function commandName(word: string): string {
-	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.exe$/i, "").toLowerCase();
+	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
 }
 
 /** Index of the real command word, skipping VAR=x assignments, wrappers like env/command and shell keywords. */
 function commandIndex(words: string[]): number {
 	let i = 0;
-	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")))) i++;
+	let wrapper = "";
+	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")))) {
+		if (WRAPPERS.has(commandName(words[i]))) wrapper = commandName(words[i]);
+		else if (WRAPPER_VALUE_OPTS[wrapper]?.includes(words[i])) i++; // `env -u CREW_ROLE crew bench`: CREW_ROLE is no command
+		i++;
+	}
 	return i;
 }
 
@@ -684,12 +795,6 @@ function subcommand(words: string[], from: number, valueOpts: Set<string>): numb
 function segmentIsOutbound(words: string[]): boolean {
 	const ci = commandIndex(words);
 	const name = words[ci] ? commandName(words[ci]) : "";
-	// `crew merge`, and the CLI run directly: `node /x/crew/src/cli.ts approve`, `npx crew merge`.
-	const crewAt = name === "crew" ? ci : JS_RUNNERS.has(name) ? words.findIndex((w, k) => k > ci && (commandName(w) === "crew" || /(^|\/)crew\/src\/cli\.ts$/.test(w.replace(/\\/g, "/")))) : -1;
-	if (crewAt >= 0) {
-		const sub = words.slice(crewAt + 1).find((w) => !w.startsWith("-"));
-		if (sub && (CREW_PERSON_ONLY.has(sub) || (sub === "issues" && words.includes("--file")))) return true;
-	}
 	if (name === "git") {
 		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
 		return GIT_OUTBOUND.has(words[si] ?? "");
@@ -731,26 +836,145 @@ export const OUTBOUND: RegExp[] = [
  * Fail-closed fallback for crew roles: strip quotes and backslashes, then treat any command that
  * mentions git together with an outbound verb, or gh together with a write verb, as outbound.
  * Catches forms the parser cannot follow (`g\it p\ush`, `env -u HOME git push`, aliases in eval...).
- * The price: a crew step cannot put the word "push" in a git command, e.g. a commit message.
+ * The price: a crew step cannot put the word "push" in a git command, e.g. a commit message. The crew rare words count only outside quotes.
  */
 function mentionsOutbound(command: string): boolean {
 	const flat = command.replace(/["'`\\]/g, "").toLowerCase();
 	const words = new Set(flat.split(/[^a-z0-9._-]+/).filter(Boolean));
 	if ((words.has("git") || words.has("git.exe")) && [...GIT_OUTBOUND].some((v) => words.has(v))) return true;
 	if ((words.has("gh") || words.has("gh.exe")) && (words.has("api") ? /\b(post|put|patch|delete)\b|\s-[ff]|--(raw-)?field|--input/i.test(flat) : [...GH_WRITE_VERBS].some((v) => words.has(v)))) return true;
-	if ((words.has("crew") || /crew[/]src[/]cli\.ts/.test(flat.replace(/\\/g, "/"))) && CREW_PERSON_RARE.some((v) => words.has(v))) return true;
+	// A quoted argument is data (`git commit -m "fix crew merge"`); where a shell runs one, isOutbound reads it (`shellScripts`).
+	const bare = new Set(unquoted(command).replace(/[`\\]/g, "").toLowerCase().split(/[^a-z0-9._-]+/).filter(Boolean));
+	if ((bare.has("crew") || /crew[/]src[/]cli\.ts/.test(unquoted(command).replace(/\\/g, "/"))) && CREW_PERSON_RARE.some((v) => bare.has(v))) return true;
 	return false;
 }
 
+/** `command` with the text inside quotes (`'...'`, `"..."`, `$'...'`) as spaces. */
+function unquoted(command: string): string {
+	let out = "";
+	let quote = "";
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		if (!quote && c === "\\") (out += c + (command[i + 1] ?? "")), i++;
+		else if (quote) {
+			if (c === "\\" && quote !== "'") i++;
+			else if (c === quote) quote = "";
+			out += " ";
+		} else if (c === "'" || c === '"') (quote = c), (out += " ");
+		else out += c;
+	}
+	return out;
+}
+
 export function isOutbound(command: string, depth = 0): boolean {
-	if (OUTBOUND.some((p) => p.test(command))) return true;
-	if (mentionsOutbound(command)) return true;
+	// Too deep or too long to follow: fails closed (a crew role is refused, never sent to Jev unchecked).
+	if (depth > MAX_OUTBOUND_DEPTH || command.length > MAX_CHECKED_COMMAND) return true;
+	if (OUTBOUND.some((p) => p.test(command)) || mentionsOutbound(command) || runsPersonOnlyCrew(command)) return true;
+	// Command substitutions inside double quotes run too (`echo "$(crew run)"`); unquoted ones are already segments of their own.
+	if (substitutions(command).some((sub) => isOutbound(sub, depth + 1))) return true;
 	for (const words of shellSegments(command)) {
 		if (segmentIsOutbound(words)) return true;
-		// A quoted script passed to another shell (bash -c "git push"): check it too.
-		if (depth < 2 && words.some((w) => /\s/.test(w) && isOutbound(w, depth + 1))) return true;
+		// Quoted text is data, except where a program runs it as shell code (`bash -c "git push"`, `eval "crew run"`).
+		const scripts = shellScripts(words);
+		if (!scripts || scripts.some((sc) => sc !== command && isOutbound(sc, depth + 1))) return true;
 	}
 	return false;
+}
+
+/** Programs that run a `-c` (or `--command`) value as shell code. */
+const C_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "su", "runuser", "script", "flock"]);
+
+/**
+ * The words of a simple command that a program runs as shell code, wherever it stands (also after `xargs` or `find -exec`): the value of
+ * `-c` for sh, bash, zsh, dash, ksh, fish, su, runuser, script and flock; everything after `eval`, `watch`, `parallel` (GNU and
+ * moreutils), `rush`, ssh's host, PowerShell's
+ * `-Command`/`-c` and cmd's `/c` or `/k`; env's `-S` value (also written onto the option, with the words after it). Undefined for
+ * PowerShell's `-EncodedCommand`, which cannot be read (fails closed).
+ */
+function shellScripts(words: string[]): string[] | undefined {
+	const out: string[] = [];
+	for (let i = 0; i < words.length; i++) {
+		const name = commandName(words[i]);
+		const rest = words.slice(i + 1);
+		const at = (re: RegExp) => rest.findIndex((w) => re.test(w));
+		if (C_RUNNERS.has(name)) {
+			const k = at(/^(-[A-Za-z]*c[A-Za-z]*|--command)$/);
+			const eq = rest.find((w) => w.startsWith("--command="));
+			if (eq) out.push(eq.slice("--command=".length));
+			if (k >= 0) out.push(rest.slice(k + 1).find((w) => !w.startsWith("-")) ?? "");
+		} else if (name === "eval" || name === "watch") out.push(rest.filter((w) => !w.startsWith("-")).join(" "));
+		else if (name === "parallel" || name === "rush") out.push(rest.filter((w) => !w.startsWith("-")).join(" ")); // each job runs in a shell
+		else if (name === "ssh") out.push(rest.join(" "));
+		else if (name === "pwsh" || name === "powershell") {
+			if (at(/^-e(c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i) >= 0) return undefined;
+			const k = at(/^-c(o|om|omm|omma|omman|ommand)?$/i);
+			if (k >= 0) out.push(rest.slice(k + 1).join(" "));
+		} else if (name === "cmd") {
+			const k = at(/^\/[ck]$/i);
+			if (k >= 0) out.push(rest.slice(k + 1).join(" "));
+		} else if (name === "env") {
+			const k = at(/^(-[A-Za-z]*S|--split-string(=|$))/);
+			const opt = rest[k] ?? "";
+			const value = opt.replace(/^(-[A-Za-z]*S|--split-string=?)/, "");
+			if (k >= 0) out.push([value || (rest[k + 1] ?? ""), ...rest.slice(k + (value ? 1 : 2))].join(" "));
+		}
+	}
+	return out;
+}
+
+/** The text of each `$(...)`, backtick and `<(...)` substitution outside single quotes (inside double quotes too, where it still runs). */
+function substitutions(command: string): string[] {
+	const out: string[] = [];
+	let quote = "";
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		if (quote === "'") {
+			if (c === "'") quote = "";
+		} else if (c === "\\") i++;
+		else if (c === "'" && !quote) quote = "'";
+		else if (c === '"') quote = quote ? "" : '"';
+		else if (c === "`") {
+			const end = command.indexOf("`", i + 1);
+			out.push(command.slice(i + 1, end < 0 ? undefined : end));
+			i = end < 0 ? command.length : end;
+		} else if ((c === "$" || (c === "<" && !quote)) && command[i + 1] === "(") {
+			let depth = 0;
+			let j = i + 1;
+			for (; j < command.length; j++) if (command[j] === "(") depth++; else if (command[j] === ")" && --depth === 0) break;
+			out.push(command.slice(i + 2, j));
+			i = j;
+		}
+	}
+	return out;
+}
+
+/**
+ * Whether a command runs one of crew's person-only commands anywhere, whatever wraps it (#45): in each simple command as the shell reads
+ * it (`lexShell`: also inside backticks, `$(...)`, `<(...)`, after `find -exec` or `xargs`), a word that is the crew CLI (`isCrewCli`)
+ * with a person-only subcommand, or `issues` and `--file`, anywhere after it. Wider than needed on purpose (`echo crew run` counts).
+ */
+function runsPersonOnlyCrew(command: string): boolean {
+	let words: string[] = [];
+	let raws: string[] = []; // with backslashes, for a Windows path (`C:\\bin\\crew.cmd`)
+	for (const t of [...lexShell(command), { op: ";" }]) {
+		if ("word" in t) {
+			words.push(t.word);
+			raws.push(t.raw);
+			continue;
+		}
+		const at = words.findIndex((w, k) => isCrewCli(w, words[k - 1] ?? "") || isCrewCli(raws[k], words[k - 1] ?? ""));
+		const after = at < 0 ? [] : words.slice(at + 1);
+		if (after.some((w) => CREW_PERSON_ONLY.has(w)) || (after.includes("issues") && after.includes("--file"))) return true;
+		words = [];
+		raws = [];
+	}
+	return false;
+}
+
+/** The crew CLI: `crew`, a path ending in `/crew`, `crew.cmd` (`.exe`, `.bat`, `.ps1`), crew's own `crew/src/cli.ts` or `crew/dist/cli.js`, or a `cli.ts` a JS runner starts. */
+function isCrewCli(word: string, before: string): boolean {
+	const w = word.replace(/\\/g, "/");
+	return commandName(w) === "crew" || /(^|\/)crew\/(src|dist)\/cli\.[cm]?[jt]s$/i.test(w) || (JS_RUNNERS.has(commandName(before)) && /(^|\/)cli\.[cm]?[jt]s$/i.test(w));
 }
 
 /**
@@ -1077,8 +1301,13 @@ function lexShell(command: string): ShellToken[] {
 		const c = command[i];
 		const two = command.slice(i, i + 2);
 		const three = command.slice(i, i + 3);
-		if (c === "'" || (c === "$" && command[i + 1] === "'")) {
-			if (c === "$") i++; // `$'...'` as `'...'`: its escapes are not read, which fails closed only for the plain ones
+		if (c === "$" && command[i + 1] === "'") {
+			const q = ansiQuoted(command, i + 2);
+			word += q.text;
+			raw += q.text;
+			open = true;
+			i = q.end;
+		} else if (c === "'") {
 			const j = command.indexOf("'", i + 1);
 			const part = command.slice(i + 1, j < 0 ? undefined : j);
 			word += part;
@@ -1114,6 +1343,30 @@ function lexShell(command: string): ShellToken[] {
 	}
 	end();
 	return out;
+}
+
+/** Escapes bash decodes in `$'...'` that stand for one named character. */
+const ANSI_NAMED: Record<string, string> = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
+
+/** A `$'...'` word's text from `from` (just after `$'`), with its escapes decoded as bash does (`\x65nv` is `env`), and its closing quote. */
+function ansiQuoted(command: string, from: number): { text: string; end: number } {
+	let text = "";
+	let i = from;
+	for (; i < command.length && command[i] !== "'"; i++) {
+		if (command[i] !== "\\") {
+			text += command[i];
+			continue;
+		}
+		const num = /^(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3})/.exec(command.slice(i + 1, i + 10))?.[0];
+		const c = command[++i] ?? "";
+		if (num) {
+			const code = /^[0-7]/.test(num) ? parseInt(num, 8) : parseInt(num.slice(1), 16);
+			text += code <= 0x10ffff ? String.fromCodePoint(code) : "\ufffd";
+			i += num.length - 1;
+		} else if (c === "c") text += String.fromCharCode((command[++i] ?? "").charCodeAt(0) & 31);
+		else text += ANSI_NAMED[c] ?? `\\${c}`;
+	}
+	return { text, end: i };
 }
 
 const ENV_REDIRECT = /^(<|>|<<|<<<|>>|>&|&>)$/;
@@ -1187,22 +1440,66 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
  * - `env`, `printenv`, `compgen`; `set` not followed by an option; `export`, `declare` and `typeset` not followed by a name;
  * - `ps` with any word that has an `e` or `E`; `jq` with `env` or `$ENV`; `cmake -E environment`; `npm run env`;
  * - a shell fed on stdin (`| sh`, `|& sudo bash`, `sh -s`, `<<<` or `<<`), and an interpreter with no script fed so;
- * - anywhere, in the command and with its quotes and backslashes dropped: PowerShell's `env:`; a `/proc/` path naming `env` or a glob;
+ * - a process's environment file in any spelling (`readsEnvironmentFile`);
+ * - anywhere, in the command and with its quotes and backslashes dropped: PowerShell's `env:`;
  *   `process.env` (also `process["env"]`, `require("process").env`, `{ env } = process`), `environ` as a word (`os.environ`, awk's
  *   `ENVIRON`), `getenv`, `ENV` (Perl, Ruby, jq), `$_ENV`, `$_SERVER`, `Deno.env`.
  * So `git commit -m "Set the timeout"` and `cat README.md | grep -i set` still go to Jev. Wider than needed on purpose elsewhere: such a
  * command is refused, and a person may grant it. Ported from crew `src/engines/env-readers.ts` (`readsEnv`); a command it throws on
- * counts as a reader (fails closed).
+ * counts as a reader (fails closed). Each spelling the path scanners read (`scannedForms`) is checked.
  */
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		const plain = command.replace(/['"\\]/g, "");
-		return readsEnvironmentWords(lexShell(command)) || [command, plain].some((c) => /\benv:/i.test(c)
-			|| /\/proc\/\S*(env|[*?[])/i.test(c)
+		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || [form, form.replace(/['"\\]/g, "")].some((c) => /\benv:/i.test(c)
 			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env/i.test(c)
-			|| /\bENV\b/.test(c));
+			|| /\bENV\b/.test(c)));
 	} catch {
 		return true;
 	}
+}
+
+/**
+ * Whether a command names a process's environment file (`/proc/<pid>/environ`, `/proc/self/environ`, `/proc/thread-self/environ`), in each
+ * spelling the path scanners read: a `/proc/` path naming `env`, or a path that can lead to one (`mayBeEnvironFile`): as given, after a
+ * `cd` in the same command, or from a leading `../`. So `/pr?c/self/env?ron` counts, and `ls /*` or `ls ../*` do not. Such a command is never
+ * read-only, in every session (#43).
+ */
+export function readsEnvironmentFile(command: string): boolean {
+	return scannedForms(command).some((form) => {
+		if ([form, form.replace(/['"\\]/g, "")].some((c) => /\/proc\/\S*env/i.test(c))) return true;
+		let dir: string | undefined; // where the last `cd` in the command went, when it started from `/`
+		let prev = "";
+		for (const t of lexShell(form)) {
+			const w = "word" in t ? t.word : "";
+			for (const v of w ? wordValues(w) : []) {
+				const abs = v.startsWith("/") ? [v] : [...(v.startsWith("../") ? [`/${v}`] : []), ...(dir ? [`${dir}/${v}`] : [])];
+				if (abs.some((a) => mayBeEnvironFile(a))) return true;
+			}
+			if (CD_COMMANDS.has(commandName(prev)) && w) dir = w.startsWith("/") ? w : dir && `${dir}/${w}`;
+			prev = w;
+		}
+		return false;
+	});
+}
+
+/**
+ * Whether absolute path `p`, globs and `..` included, can name `/proc/<pid>/environ` or `/proc/<pid>/task/<tid>/environ`. It also follows
+ * the links that lead there, each tried as a plain folder too: `/dev/fd` (to `/proc/self/fd`) and `/proc/<pid>/root` (to `/`); after
+ * `/proc/<pid>/cwd` (anywhere) a last part that may be `environ` counts. A thread's `root` and `cwd` (`/proc/<pid>/task/<tid>/root`) too. Past 5000 steps, all tries together, it counts (fails closed).
+ */
+function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] = [], steps = { left: 5000 }): boolean {
+	const is = (seg: string | undefined, name: string) => seg !== undefined && globMatcher(seg, true).test(name);
+	for (let i = from; i < segs.length; i++) {
+		if (--steps.left < 0) return true;
+		if (segs[i] === "..") s = s.slice(0, -1);
+		else if (segs[i] && segs[i] !== ".") s = [...s, segs[i]];
+		else continue;
+		if (s.length === 2 && is(s[0], "dev") && is(s[1], "fd") && mayBeEnvironFile(p, segs, i + 1, ["proc", "self", "fd"], steps)) return true;
+		// `/proc/<pid>/root` and `cwd`, also a thread's (`/proc/<pid>/task/<tid>/root`).
+		const link = is(s[0], "proc") && (s.length === 3 || (s.length === 5 && is(s[2], "task"))) ? s.at(-1) : undefined;
+		if (is(link, "root") && mayBeEnvironFile(p, segs, i + 1, [], steps)) return true;
+		if (is(link, "cwd") && is(segs.at(-1), "environ")) return true;
+	}
+	return is(s[0], "proc") && is(s.at(-1), "environ") && (s.length === 3 || (s.length === 5 && is(s[2], "task")));
 }
