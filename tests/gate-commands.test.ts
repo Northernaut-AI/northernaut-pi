@@ -458,6 +458,15 @@ describe("read-only compound commands skip the Tier 2 check (#42)", () => {
 			assert.match((await gateIn(env, bash("cat a && rm b")))?.reason ?? "", /Jev unavailable/);
 			assert.equal((await gateIn(env, bash("echo $(cat package.json)")))?.block, true);
 		});
+		test(`${who}: the powershell tool gets no compound rule, and Unicode quotes are never read-only`, async () => {
+			const ps = (command: string) => ({ toolName: "powershell", input: { command } });
+			for (const cmd of ["echo 'x’; node evil.js; ‘y'", "echo \"x”; node evil.js; “y\""]) {
+				assert.match((await gateIn(env, ps(cmd)))?.reason ?? "", /Jev unavailable/, `powershell: ${cmd}`);
+				assert.match((await gateIn(env, bash(cmd)))?.reason ?? "", /Jev unavailable/, `bash: ${cmd}`);
+			}
+			assert.match((await gateIn(env, ps("ls && cat package.json")))?.reason ?? "", /Tier 2/);
+			assert.equal(await gateIn(env, ps("cat package.json")), undefined);
+		});
 		test(`${who}: npm test 2>/dev/null goes to Jev; a Tier 2 path next to it still asks`, async () => {
 			assert.match((await gateIn(env, bash("npm test 2>/dev/null")))?.reason ?? "", /Jev unavailable/);
 			assert.match((await gateIn(env, bash("sed -i s/a/b/ package.json 2>/dev/null")))?.reason ?? "", /Tier 2 or unchecked path\(s\): package\.json \(/);

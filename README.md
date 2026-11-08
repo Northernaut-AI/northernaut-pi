@@ -41,7 +41,7 @@ What the gate cannot follow, it blocks:
 - a `~user`, `~+`, `~-` or `~N` word
 - more than 64 brace words or 5000 glob matches, a command over 50 000 characters, or one that needs more than 500 file-system calls (each folder is listed once per tool call)
 
-Read-only commands run with no Tier 2 check and no Jev: `ls`, `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `echo`, listing `git` commands and the like, with no shell syntax or writing option. Read-only parts joined by `&&`, `||`, `;` or `|` count too, and so does `cd <path>` into a folder inside the project, so `cd "<project>" && ls && cat package.json` runs. Only `2>&1` and `2>/dev/null` may redirect; `$`, backticks, subshells, `&` and here-documents make a command not read-only. See `docs/adr/0007-env-readers-and-compound-reads.md`.
+Read-only commands run with no Tier 2 check and no Jev: `ls`, `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `echo`, listing `git` commands and the like, with no shell syntax or writing option. For the `bash` tool, read-only parts joined by `&&`, `||`, `;` or `|` count too, and so does `cd <path>` into a folder inside the project, so `cd "<project>" && ls && cat package.json` runs. Only `2>&1` and `2>/dev/null` may redirect; outside single quotes, `$`, backticks, subshells, `&` and here-documents make a command not read-only. The `powershell` tool gets one plain command only, and a command with a Unicode quote mark (`‘ ’ “ ”` and look-alikes) is never read-only. See `docs/adr/0007-env-readers-and-compound-reads.md`.
 
 Not caught: paths built at run time and dangling symlinks. That relies on Jev and the sandbox. See `docs/adr/0003-crew-state-grants-tier2-globs.md`.
 

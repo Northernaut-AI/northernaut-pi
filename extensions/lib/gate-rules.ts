@@ -54,13 +54,20 @@ const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|g
 /** The only redirections a read-only command may have: `2>&1` and `2>/dev/null`, each a word of its own. */
 const HARMLESS_REDIRECT = /(?<=\s)2>(&1|\s*\/dev\/null)(?=[\s;&|]|$)/g;
 
+/** Quote marks PowerShell reads as quotes (U+2018-U+201E), and look-alikes: a command with one is never read-only, for any tool. */
+const UNICODE_QUOTES = /[\u2018-\u201F\u2032-\u2037\uFF02\uFF07]/;
+
 /**
- * True for a plainly read-only command: one with no shell syntax or writing options, or parts joined by `&&`, `||`, `;` or `|` that are
- * each such a command or `cd <path>` into a folder inside the project (`cwd`, through symlinks; without `cwd` a `cd` is not read-only).
- * After a `cd`, the later parts may name no path outside the folder it went to. `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, newlines,
- * `&`, `|&` and every other redirection keep a command from being read-only (#42).
+ * True for a plainly read-only command: one with no shell syntax or writing options. For `bash` only, also parts joined by `&&`, `||`,
+ * `;` or `|` that are each such a command or `cd <path>` into a folder inside the project (`cwd`, through symlinks; without `cwd` a `cd`
+ * is not read-only), with single-quoted text literal. After a `cd`, the later parts may name no path outside the folder it went to.
+ * Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, newlines, `&`, `|&` and every redirection but `2>&1` and
+ * `2>/dev/null` keep a command from being read-only (#42). PowerShell reads quotes and operators its own way, so it gets one plain
+ * command only, as before.
  */
-export function isReadOnly(command: string, cwd?: string, fsr = new RealPaths()): boolean {
+export function isReadOnly(command: string, cwd?: string, fsr = new RealPaths(), bash = false): boolean {
+	if (UNICODE_QUOTES.test(command)) return false;
+	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
 	let dir = cwd;
