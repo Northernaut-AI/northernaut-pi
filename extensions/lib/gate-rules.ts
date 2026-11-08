@@ -836,31 +836,114 @@ export const OUTBOUND: RegExp[] = [
  * Fail-closed fallback for crew roles: strip quotes and backslashes, then treat any command that
  * mentions git together with an outbound verb, or gh together with a write verb, as outbound.
  * Catches forms the parser cannot follow (`g\it p\ush`, `env -u HOME git push`, aliases in eval...).
- * The price: a crew step cannot put the word "push" in a git command, e.g. a commit message.
+ * The price: a crew step cannot put the word "push" in a git command, e.g. a commit message. The crew rare words count only outside quotes.
  */
 function mentionsOutbound(command: string): boolean {
 	const flat = command.replace(/["'`\\]/g, "").toLowerCase();
 	const words = new Set(flat.split(/[^a-z0-9._-]+/).filter(Boolean));
 	if ((words.has("git") || words.has("git.exe")) && [...GIT_OUTBOUND].some((v) => words.has(v))) return true;
 	if ((words.has("gh") || words.has("gh.exe")) && (words.has("api") ? /\b(post|put|patch|delete)\b|\s-[ff]|--(raw-)?field|--input/i.test(flat) : [...GH_WRITE_VERBS].some((v) => words.has(v)))) return true;
-	if ((words.has("crew") || /crew[/]src[/]cli\.ts/.test(flat.replace(/\\/g, "/"))) && CREW_PERSON_RARE.some((v) => words.has(v))) return true;
+	// A quoted argument is data (`git commit -m "fix crew merge"`); where a shell runs one, isOutbound reads it (`shellScripts`).
+	const bare = new Set(unquoted(command).replace(/[`\\]/g, "").toLowerCase().split(/[^a-z0-9._-]+/).filter(Boolean));
+	if ((bare.has("crew") || /crew[/]src[/]cli\.ts/.test(unquoted(command).replace(/\\/g, "/"))) && CREW_PERSON_RARE.some((v) => bare.has(v))) return true;
 	return false;
+}
+
+/** `command` with the text inside quotes (`'...'`, `"..."`, `$'...'`) as spaces. */
+function unquoted(command: string): string {
+	let out = "";
+	let quote = "";
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		if (!quote && c === "\\") (out += c + (command[i + 1] ?? "")), i++;
+		else if (quote) {
+			if (c === "\\" && quote !== "'") i++;
+			else if (c === quote) quote = "";
+			out += " ";
+		} else if (c === "'" || c === '"') (quote = c), (out += " ");
+		else out += c;
+	}
+	return out;
 }
 
 export function isOutbound(command: string, depth = 0): boolean {
 	// Too deep or too long to follow: fails closed (a crew role is refused, never sent to Jev unchecked).
 	if (depth > MAX_OUTBOUND_DEPTH || command.length > MAX_CHECKED_COMMAND) return true;
 	if (OUTBOUND.some((p) => p.test(command)) || mentionsOutbound(command) || runsPersonOnlyCrew(command)) return true;
+	// Command substitutions inside double quotes run too (`echo "$(crew run)"`); unquoted ones are already segments of their own.
+	if (substitutions(command).some((sub) => isOutbound(sub, depth + 1))) return true;
 	for (const words of shellSegments(command)) {
 		if (segmentIsOutbound(words)) return true;
-		// A quoted script passed to another shell (bash -c "git push"), or any quoted text the shell would split: check it too.
-		if (words.some((w) => /[ \t\n;|&<>()`]/.test(w) && w !== command && isOutbound(w, depth + 1))) return true;
-		// env's split string written onto its option (`env -S'crew bench'`, `env -iScrew bench`, `--split-string=...`) is the command line.
-		const e = words.findIndex((w) => commandName(w) === "env");
-		const k = e < 0 ? -1 : words.findIndex((w, j) => j > e && /^(-[A-Za-z]*S|--split-string=)./.test(w));
-		if (k >= 0 && isOutbound([words[k].replace(/^(-[A-Za-z]*S|--split-string=)/, ""), ...words.slice(k + 1)].join(" "), depth + 1)) return true;
+		// Quoted text is data, except where a program runs it as shell code (`bash -c "git push"`, `eval "crew run"`).
+		const scripts = shellScripts(words);
+		if (!scripts || scripts.some((sc) => sc !== command && isOutbound(sc, depth + 1))) return true;
 	}
 	return false;
+}
+
+/** Programs that run a `-c` (or `--command`) value as shell code. */
+const C_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "su", "runuser", "script", "flock"]);
+
+/**
+ * The words of a simple command that a program runs as shell code, wherever it stands (also after `xargs` or `find -exec`): the value of
+ * `-c` for sh, bash, zsh, dash, ksh, fish, su, runuser, script and flock; everything after `eval`, `watch`, ssh's host, PowerShell's
+ * `-Command`/`-c` and cmd's `/c` or `/k`; env's `-S` value (also written onto the option, with the words after it). Undefined for
+ * PowerShell's `-EncodedCommand`, which cannot be read (fails closed).
+ */
+function shellScripts(words: string[]): string[] | undefined {
+	const out: string[] = [];
+	for (let i = 0; i < words.length; i++) {
+		const name = commandName(words[i]);
+		const rest = words.slice(i + 1);
+		const at = (re: RegExp) => rest.findIndex((w) => re.test(w));
+		if (C_RUNNERS.has(name)) {
+			const k = at(/^(-[A-Za-z]*c[A-Za-z]*|--command)$/);
+			const eq = rest.find((w) => w.startsWith("--command="));
+			if (eq) out.push(eq.slice("--command=".length));
+			if (k >= 0) out.push(rest.slice(k + 1).find((w) => !w.startsWith("-")) ?? "");
+		} else if (name === "eval" || name === "watch") out.push(rest.filter((w) => !w.startsWith("-")).join(" "));
+		else if (name === "ssh") out.push(rest.join(" "));
+		else if (name === "pwsh" || name === "powershell") {
+			if (at(/^-e(c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i) >= 0) return undefined;
+			const k = at(/^-c(o|om|omm|omma|omman|ommand)?$/i);
+			if (k >= 0) out.push(rest.slice(k + 1).join(" "));
+		} else if (name === "cmd") {
+			const k = at(/^\/[ck]$/i);
+			if (k >= 0) out.push(rest.slice(k + 1).join(" "));
+		} else if (name === "env") {
+			const k = at(/^(-[A-Za-z]*S|--split-string(=|$))/);
+			const opt = rest[k] ?? "";
+			const value = opt.replace(/^(-[A-Za-z]*S|--split-string=?)/, "");
+			if (k >= 0) out.push([value || (rest[k + 1] ?? ""), ...rest.slice(k + (value ? 1 : 2))].join(" "));
+		}
+	}
+	return out;
+}
+
+/** The text of each `$(...)`, backtick and `<(...)` substitution outside single quotes (inside double quotes too, where it still runs). */
+function substitutions(command: string): string[] {
+	const out: string[] = [];
+	let quote = "";
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		if (quote === "'") {
+			if (c === "'") quote = "";
+		} else if (c === "\\") i++;
+		else if (c === "'" && !quote) quote = "'";
+		else if (c === '"') quote = quote ? "" : '"';
+		else if (c === "`") {
+			const end = command.indexOf("`", i + 1);
+			out.push(command.slice(i + 1, end < 0 ? undefined : end));
+			i = end < 0 ? command.length : end;
+		} else if ((c === "$" || (c === "<" && !quote)) && command[i + 1] === "(") {
+			let depth = 0;
+			let j = i + 1;
+			for (; j < command.length; j++) if (command[j] === "(") depth++; else if (command[j] === ")" && --depth === 0) break;
+			out.push(command.slice(i + 2, j));
+			i = j;
+		}
+	}
+	return out;
 }
 
 /**

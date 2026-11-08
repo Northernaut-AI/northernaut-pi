@@ -137,6 +137,24 @@ describe("gate handler behaviour (review round 2)", () => {
 		assert.equal(isOutbound("echo crew run"), true, "wider than needed on purpose (ADR 0007)");
 		for (const c of ["crew status", "crew log j1", "crew issues j1", "ls crew", "grep crew README.md", "grep -rn crew docs", "cd crew && npm run build", "npm run bench", "node scripts/x.ts run", "timeout 60 npm test"]) assert.equal(isOutbound(c), false, c);
 	});
+	test("crew role: a quoted argument is data; only quoted text a program runs as shell code is read (review round 3)", async () => {
+		const data = ['git commit -m "crew run x"', 'git log --grep "crew run"', "printf '%s' \"crew approve\"", 'git commit -m "fix crew merge flags"', "echo 'crew panel'", "git commit -m '$(crew run)'", 'rg "crew bench" docs'];
+		for (const c of data) assert.equal(isOutbound(c), false, c);
+		const code = ['sh -c "crew run"', "bash -c 'timeout 5 crew bench'", 'eval "crew precedents --remove 1"', "zsh -c 'crew run'", "dash -c 'crew run'", "ksh -c 'crew run'", "fish -c 'crew run'", "bash -lc 'crew run'",
+			"su -c 'crew run' me", "su --command='crew run' me", "runuser -u me -c 'crew merge'", "script -c 'crew board' /dev/null", "flock /tmp/l -c 'crew panel'", "watch -n 1 'crew improve'", "ssh host 'crew run'",
+			"xargs sh -c 'crew bench'", "find . -exec sh -c 'crew run' \\;", "pwsh -Command 'crew run'", 'powershell -c "crew run"', 'cmd /c "crew run"', "env -S 'crew bench'", 'echo "$(crew run)"', 'echo "`crew run`"',
+			'sh -c "echo \\"$(crew run)\\""', "pwsh -EncodedCommand ZQBjAGgAbwA=", "a=crew; $a merge"];
+		for (const c of code) assert.equal(isOutbound(c), true, c);
+		process.env.CREW_ROLE = "worker";
+		try {
+			for (const c of data.slice(0, 3)) {
+				const r = (await handler()(bash(c), ctx)) as { reason?: string } | undefined;
+				assert.doesNotMatch(r?.reason ?? "", /may not send work outside/, c);
+			}
+		} finally {
+			delete process.env.CREW_ROLE;
+		}
+	});
 	test("crew role: past the depth or size cap a command is refused, never sent to Jev unchecked", async () => {
 		let c = "true";
 		for (let i = 0; i < 6; i++) c = `sh -c '${c.replace(/'/g, "'\\''")}'`;
