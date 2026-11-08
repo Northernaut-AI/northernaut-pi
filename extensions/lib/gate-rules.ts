@@ -79,6 +79,23 @@ export function isReadOnly(command: string, cwd?: string, fsr = new RealPaths())
 	return true;
 }
 
+/** `command` with the text inside single quotes, which the shell keeps literal, as `_`. */
+function blankSingleQuoted(command: string): string {
+	let out = "";
+	let quote = "";
+	for (const c of command) {
+		if (quote === "'" && c !== "'") {
+			out += "_";
+			continue;
+		}
+		if (quote) {
+			if (c === quote) quote = "";
+		} else if (c === "'" || c === '"') quote = c;
+		out += c;
+	}
+	return out;
+}
+
 /** A command's parts at `&&`, `||`, `;` and `|` outside quotes; undefined for an empty part, `&`, `|&`, an open quote or other syntax. */
 function readOnlyParts(command: string): string[] | undefined {
 	const parts: string[] = [];
@@ -86,8 +103,8 @@ function readOnlyParts(command: string): string[] | undefined {
 	let quote = "";
 	for (let i = 0; i < command.length; i++) {
 		const c = command[i];
-		// Rejected even inside quotes, as before: `$` and backticks still run inside double quotes.
-		if (/[\r\n<>`$(){}\\]/.test(c)) return undefined;
+		// Rejected inside double quotes too, where `$` and backticks still run; single quotes keep everything literal.
+		if (quote !== "'" && /[\r\n<>`$(){}\\]/.test(c)) return undefined;
 		if (quote) {
 			if (c === quote) quote = "";
 		} else if (c === "'" || c === '"') quote = c;
@@ -107,7 +124,10 @@ function readOnlyParts(command: string): string[] | undefined {
 
 /** True only for a single, plainly read-only command with no shell syntax or writing options. */
 function isSingleReadOnly(command: string): boolean {
-	if (SHELL_SYNTAX.test(command)) return false;
+	if (SHELL_SYNTAX.test(blankSingleQuoted(command))) return false;
+	// `printf -v NAME` sets a shell variable that later parts use (`printf -v PATH bin; ls` runs ./bin/ls). The other READ_ONLY
+	// commands change no shell state, and a part that starts with `NAME=value` or a builtin such as `export` never matches READ_ONLY.
+	if (/^\s*printf\s/i.test(command) && shellWords(command).some((w) => /^-[^-]*v/.test(w))) return false;
 	if (WRITING_OPTIONS.test(command) || abbreviatesRunsProgram(command)) return false;
 	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/i.test(command)) return GIT_REMOTE_LIST.test(command);

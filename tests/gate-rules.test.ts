@@ -73,17 +73,24 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	symlinkSync(out, join(proj, "sub", "inner"), "junction");
 	const slash = proj.replace(/\\/g, "/");
 	for (const cmd of ["cd . && cat package.json", "ls && head -5 package.json | wc -l", "git status; git diff --stat", `cd "${slash}" && ls && cat package.json`, `cd '${slash}' && git status`, "cd sub && ls", "cd sub && cd .. && cat package.json",
-		"node --version 2>&1 | head -1", "git log 2>/dev/null | head", "git log 2> /dev/null", "cat README.md | grep -i set", "git status || git log", "ls ; ls"]) {
+		"node --version 2>&1 | head -1", "git log 2>/dev/null | head", "git log 2> /dev/null", "cat README.md | grep -i set", "git status || git log", "ls ; ls", "echo 'a && b' && ls", "echo '$(rm x) `rm y` > z' | cat", "grep 'a|b' x"]) {
 		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd, proj), true));
 	}
 	test('read-only: cd "C:/Users/A B/dev/x" && ls && cat package.json, with that folder as the project (Windows forward-slash form)', () => {
 		assert.equal(isReadOnly('cd "C:/Users/A B/dev/x" && ls && cat package.json', "C:/Users/A B/dev/x"), true);
 	});
-	// An operator inside quotes is literal, but each part still meets the single-command rule, which refuses it: fails closed.
-	for (const cmd of ["echo 'a && b' && ls", "cat package.json > x", "cd .. && cat y", "cat a && rm b", "echo $(cat package.json)", "echo \"$(cat x)\" && ls", "cat a & ls", "ls &", "ls |& cat", "cat < /etc/passwd", "cat a 2> err.txt", "cat a 2>&2", "cat a >> b", "cat a >/dev/null", "cat <<EOF", "(cd . && ls)", "{ ls; }",
+	// Inside double quotes an operator is literal too, but `$` and backticks run, so double-quoted syntax still fails (fails closed).
+	for (const cmd of ["echo \"a && b\" && ls", "echo \"a'b\" $(x) 'c'", "echo \"it's\" `rm x`", "cat package.json > x", "cd .. && cat y", "cat a && rm b", "echo $(cat package.json)", "echo \"$(cat x)\" && ls", "cat a & ls", "ls &", "ls |& cat", "cat < /etc/passwd", "cat a 2> err.txt", "cat a 2>&2", "cat a >> b", "cat a >/dev/null", "cat <<EOF", "(cd . && ls)", "{ ls; }",
 		"ls && ", "&& ls", "ls;", "ls ;; ls", "cd && ls", "cd ~ && ls", "cd ~/x && ls", "cd - && ls", "cd -P . && ls", "cd a b && ls", "cd ../x && ls", "cd /etc && ls", "cd s* && ls", "cd link && ls", "cd sub && cat inner/x", "cd sub && cat ../../y", "cd sub && cat ../package.json",
 		"echo \"unclosed && ls", "cd . && env", "pushd . && ls", "ls `pwd`", "ls && cat a\\b", "ls\ncat x", "ls 2>&1& cat x", "git diff && git branch -D x"]) {
 		test(`not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj), false));
+	}
+	// A part that sets a variable or shell state would change what later parts run (`printf -v PATH bin ; ls` runs ./bin/ls).
+	for (const cmd of ["printf -v HOME . && git status", "printf -v PATH bin ; ls", "printf -vPATH bin; ls", "printf -sv x y && ls", "printf '-v' HOME .", "HOME=. git status", "PATH=bin ls", "x=1; cat a", "ls && X=1 cat a"]) {
+		test(`sets state, not read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj), false));
+	}
+	for (const cmd of ["printf '%s\\n' a && cat b", "grep -v x a", "ls -v", "printf -- '%s' x", "cat a | grep -v b"]) {
+		test(`still read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj), true));
 	}
 	test("2>/dev/null names no outside path; /dev/null as a word still does", () => {
 		assert.deepEqual(outsidePathsInCommand(proj, "git log 2>/dev/null | head"), []);
