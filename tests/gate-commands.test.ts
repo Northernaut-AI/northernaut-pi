@@ -126,6 +126,32 @@ describe("gate handler behaviour (review round 2)", () => {
 		}
 		for (const c of ["xargs -I {} ls", "time -o f npm test", "env -S 'npm test'", "env -Snpm test", "sort -S 50% x", "git log -Screw", "xargs -n 1 echo bench"]) assert.equal(isOutbound(c), false, c);
 	});
+	test("crew role: a person-only crew command is found anywhere, whatever wraps it, at any depth (review round 2)", () => {
+		const subs = ["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel", "bench", "precedents"];
+		for (const sub of subs) {
+			const wrapped = ["timeout 5", "setsid", "stdbuf -o0", "flock /tmp/l", "chronic", "doas", "ionice -c3", "chrt 1", "taskset 1", "watch", "strace", "busybox", "runuser -u me", "env -u CREW_ROLE timeout 5", "env -iu CREW_ROLE"].map((w) => `${w} crew ${sub}`);
+			const nested = ["echo `crew " + sub + "`", `echo $(crew ${sub})`, `cat <(crew ${sub})`, `find . -exec crew ${sub} \\;`, `xargs crew ${sub}`, `su -c 'crew ${sub}' me`, `sh -c "bash -c 'crew ${sub}'"`, `sh -c "x; crew ${sub}"`];
+			const spelled = [`crew --home x ${sub}`, `crew.cmd ${sub}`, `C:\\bin\\crew.cmd ${sub}`, `crew.ps1 ${sub}`, `/opt/bin/crew ${sub}`, `node /x/crew/dist/cli.js ${sub}`, `node ../tools/cli.ts ${sub}`, `npx -p crew crew ${sub}`, `cr\\ew ${sub}`];
+			for (const c of [...wrapped, ...nested, ...spelled]) assert.equal(isOutbound(c), true, c);
+		}
+		assert.equal(isOutbound("echo crew run"), true, "wider than needed on purpose (ADR 0007)");
+		for (const c of ["crew status", "crew log j1", "crew issues j1", "ls crew", "grep crew README.md", "grep -rn crew docs", "cd crew && npm run build", "npm run bench", "node scripts/x.ts run", "timeout 60 npm test"]) assert.equal(isOutbound(c), false, c);
+	});
+	test("crew role: past the depth or size cap a command is refused, never sent to Jev unchecked", async () => {
+		let c = "true";
+		for (let i = 0; i < 6; i++) c = `sh -c '${c.replace(/'/g, "'\\''")}'`;
+		assert.equal(isOutbound(c), true, "six shells deep");
+		assert.equal(isOutbound("sh -c 'sh -c true'"), false, "two shells deep is followed");
+		assert.equal(isOutbound(`echo ${"a ".repeat(MAX_CHECKED_COMMAND)}`), true, "over the size cap");
+		process.env.CREW_ROLE = "worker";
+		try {
+			const r = (await handler()(bash(c), ctx)) as { block?: boolean; reason?: string };
+			assert.match(r?.reason ?? "", /may not send work outside/);
+			assert.equal(await handler()(bash("grep crew README.md"), ctx), undefined, "a read of the word crew stays read-only");
+		} finally {
+			delete process.env.CREW_ROLE;
+		}
+	});
 	test("crew role: crew's own state is off limits to every tool", async () => {
 		process.env.CREW_ROLE = "worker";
 		process.env.CREW_HOME = "/srv/crewhome";

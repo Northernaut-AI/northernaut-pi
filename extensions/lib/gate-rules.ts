@@ -760,11 +760,13 @@ const KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "fi", "wh
 const CREW_PERSON_ONLY = new Set(["run", "approve", "reject", "resume", "delete", "publish", "merge", "pr-ready", "board", "fix-pr", "improve", "panel", "bench", "precedents"]);
 /** Programs that run the crew CLI as an argument: `node .../crew/src/cli.ts merge`, `npx crew merge`. */
 const JS_RUNNERS = new Set(["node", "npx", "bunx", "bun", "tsx", "deno", "npm", "pnpm", "yarn"]);
+/** Nested scripts deeper than this (`sh -c "sh -c '...'"`) are not followed: the command counts as outbound (fails closed). */
+const MAX_OUTBOUND_DEPTH = 4;
 /** In the fallback only the rare words, so `cd crew && npm run build` still runs. */
 const CREW_PERSON_RARE = ["merge", "pr-ready", "approve", "fix-pr", "publish"];
 
 function commandName(word: string): string {
-	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.exe$/i, "").toLowerCase();
+	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
 }
 
 /** Index of the real command word, skipping VAR=x assignments, wrappers like env/command and shell keywords. */
@@ -792,12 +794,6 @@ function subcommand(words: string[], from: number, valueOpts: Set<string>): numb
 function segmentIsOutbound(words: string[]): boolean {
 	const ci = commandIndex(words);
 	const name = words[ci] ? commandName(words[ci]) : "";
-	// `crew merge`, and the CLI run directly: `node /x/crew/src/cli.ts approve`, `npx crew merge`.
-	const crewAt = name === "crew" ? ci : JS_RUNNERS.has(name) ? words.findIndex((w, k) => k > ci && (commandName(w) === "crew" || /(^|\/)crew\/src\/cli\.ts$/.test(w.replace(/\\/g, "/")))) : -1;
-	if (crewAt >= 0) {
-		const sub = words.slice(crewAt + 1).find((w) => !w.startsWith("-"));
-		if (sub && (CREW_PERSON_ONLY.has(sub) || (sub === "issues" && words.includes("--file")))) return true;
-	}
 	if (name === "git") {
 		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
 		return GIT_OUTBOUND.has(words[si] ?? "");
@@ -851,18 +847,48 @@ function mentionsOutbound(command: string): boolean {
 }
 
 export function isOutbound(command: string, depth = 0): boolean {
-	if (OUTBOUND.some((p) => p.test(command))) return true;
-	if (mentionsOutbound(command)) return true;
+	// Too deep or too long to follow: fails closed (a crew role is refused, never sent to Jev unchecked).
+	if (depth > MAX_OUTBOUND_DEPTH || command.length > MAX_CHECKED_COMMAND) return true;
+	if (OUTBOUND.some((p) => p.test(command)) || mentionsOutbound(command) || runsPersonOnlyCrew(command)) return true;
 	for (const words of shellSegments(command)) {
 		if (segmentIsOutbound(words)) return true;
-		// A quoted script passed to another shell (bash -c "git push"): check it too.
-		if (depth < 2 && words.some((w) => /\s/.test(w) && isOutbound(w, depth + 1))) return true;
+		// A quoted script passed to another shell (bash -c "git push"), or any quoted text the shell would split: check it too.
+		if (words.some((w) => /[ \t\n;|&<>()`]/.test(w) && w !== command && isOutbound(w, depth + 1))) return true;
 		// env's split string written onto its option (`env -S'crew bench'`, `env -iScrew bench`, `--split-string=...`) is the command line.
 		const e = words.findIndex((w) => commandName(w) === "env");
 		const k = e < 0 ? -1 : words.findIndex((w, j) => j > e && /^(-[A-Za-z]*S|--split-string=)./.test(w));
-		if (depth < 2 && k >= 0 && isOutbound([words[k].replace(/^(-[A-Za-z]*S|--split-string=)/, ""), ...words.slice(k + 1)].join(" "), depth + 1)) return true;
+		if (k >= 0 && isOutbound([words[k].replace(/^(-[A-Za-z]*S|--split-string=)/, ""), ...words.slice(k + 1)].join(" "), depth + 1)) return true;
 	}
 	return false;
+}
+
+/**
+ * Whether a command runs one of crew's person-only commands anywhere, whatever wraps it (#45): in each simple command as the shell reads
+ * it (`lexShell`: also inside backticks, `$(...)`, `<(...)`, after `find -exec` or `xargs`), a word that is the crew CLI (`isCrewCli`)
+ * with a person-only subcommand, or `issues` and `--file`, anywhere after it. Wider than needed on purpose (`echo crew run` counts).
+ */
+function runsPersonOnlyCrew(command: string): boolean {
+	let words: string[] = [];
+	let raws: string[] = []; // with backslashes, for a Windows path (`C:\\bin\\crew.cmd`)
+	for (const t of [...lexShell(command), { op: ";" }]) {
+		if ("word" in t) {
+			words.push(t.word);
+			raws.push(t.raw);
+			continue;
+		}
+		const at = words.findIndex((w, k) => isCrewCli(w, words[k - 1] ?? "") || isCrewCli(raws[k], words[k - 1] ?? ""));
+		const after = at < 0 ? [] : words.slice(at + 1);
+		if (after.some((w) => CREW_PERSON_ONLY.has(w)) || (after.includes("issues") && after.includes("--file"))) return true;
+		words = [];
+		raws = [];
+	}
+	return false;
+}
+
+/** The crew CLI: `crew`, a path ending in `/crew`, `crew.cmd` (`.exe`, `.bat`, `.ps1`), crew's own `crew/src/cli.ts` or `crew/dist/cli.js`, or a `cli.ts` a JS runner starts. */
+function isCrewCli(word: string, before: string): boolean {
+	const w = word.replace(/\\/g, "/");
+	return commandName(w) === "crew" || /(^|\/)crew\/(src|dist)\/cli\.[cm]?[jt]s$/i.test(w) || (JS_RUNNERS.has(commandName(before)) && /(^|\/)cli\.[cm]?[jt]s$/i.test(w));
 }
 
 /**
