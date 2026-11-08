@@ -1548,6 +1548,25 @@ export function readsEnvironment(command: string): boolean {
 }
 
 /**
+ * A command that only prints the environment (crew#221 review): `printenv`; `env` with no command after it; `set` with no word after
+ * it; `export` or `declare -x`/`-p` with options only; or one that names a process's environment file. The gate refuses these before any
+ * grant. The wider `readsEnvironment` (`env CI=1 npm test` counts) runs after the grants, so a person can still grant such a command.
+ */
+export function printsEnvironment(command: string): boolean {
+	if (readsEnvironmentFile(command)) return true;
+	return shellSegments(command).some((words) => {
+		const ci = commandIndex(words);
+		if (ci >= words.length) return words.some((w) => commandName(w) === "env");
+		const [name, rest] = [commandName(words[ci]), words.slice(ci + 1)];
+		const optionsOnly = rest.every((w) => w.startsWith("-"));
+		if (name === "printenv") return true;
+		if (name === "set") return rest.length === 0;
+		if (name === "export") return optionsOnly;
+		return (name === "declare" || name === "typeset") && optionsOnly && rest.some((w) => /^-[^-]*[xp]/.test(w));
+	});
+}
+
+/**
  * Whether a command names a process's environment file (`/proc/<pid>/environ`, `/proc/self/environ`, `/proc/thread-self/environ`), in each
  * spelling the path scanners read: a `/proc/` path naming `env`, or a path that can lead to one (`mayBeEnvironFile`): as given, after a
  * `cd` in the same command, or from a leading `../`. So `/pr?c/self/env?ron` counts, and `ls /*` or `ls ../*` do not. Such a command is never

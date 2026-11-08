@@ -84,12 +84,17 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 		}
 		assert.equal((await gateWith("env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env");
 	});
-	test("crew role: refused even when an exact grant or the product's own commands name it; Jev never asked", async () => {
-		for (const [c, env] of [["printenv", { CREW_GRANTED_COMMANDS: '["printenv"]' }], ["npm run env", { CREW_ALLOWED_COMMANDS: '["npm run env"]' }]] as const) {
-			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", ...env });
-			assert.equal(verdict?.reason, `Unchecked command (blocked: no UI to confirm): ${c}`);
-			assert.deepEqual(asked, []);
+	test("crew role: a true reader is refused even when granted; a wider reader such as `env VAR=x cmd` runs when granted or listed", async () => {
+		for (const c of ["printenv", "printenv HOME", "env", "env -0", "set", "export", "export -p", "declare -x", "cat /proc/self/environ", "npm test && printenv"]) {
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify([c]) });
+			assert.equal(verdict?.block, true, c);
+			assert.deepEqual(asked, [], c);
 		}
+		for (const c of ["env CI=1 npm test", "env NODE_ENV=test node --test", "npm run env"]) {
+			assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify([c]) }), { verdict: undefined, asked: [] }, `granted: ${c}`);
+		}
+		assert.deepEqual(await gateWith("npm run env", { CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["npm run env"]' }), { verdict: undefined, asked: [] });
+		assert.equal((await gateWith("env CI=1 npm test", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env CI=1 npm test", "not granted: still a reader");
 	});
 	test("crew's allow cases are no reader: they go to Jev as before", async () => {
 		for (const c of ['git commit -m "Set the timeout"', 'npm test -- --grep "env check"', "cat README.md | grep -i set", "node --test 2>&1 | tail -15"]) {
@@ -474,6 +479,12 @@ describe("an environment reader is refused before the grants and the allowed lis
 			assert.equal(verdict?.block, true, c);
 			assert.deepEqual(asked, [], c);
 		}
+	});
+	test("a dangling link that is no reader's file operand does not block a grant; one that is, does", async () => {
+		symlinkSync("/nonexistent/gate-221-grant", join(d, "dangling"));
+		const env = { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: '["node build.js dangling", "cat dangling"]' };
+		assert.deepEqual(await gateWith("node build.js dangling", env, {}, d), { verdict: undefined, asked: [] });
+		assert.equal((await gateWith("cat dangling", env, {}, d)).verdict?.block, true);
 	});
 });
 
