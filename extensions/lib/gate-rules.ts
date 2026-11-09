@@ -186,7 +186,7 @@ export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths
  */
 function recursiveStarts(words: string[]): { starts: string[]; follow: boolean } | undefined {
 	const name = commandName(words[0] ?? "");
-	const git = name === "git" && words[1] === "grep" && words.includes("--no-index");
+	const git = name === "git" && words[1] === "grep" && hasLong("git", words.slice(2), "--no-index");
 	const rest = words.slice(git ? 2 : 1);
 	const opts = rest.filter((w) => w.startsWith("-"));
 	const short = (re: RegExp) => opts.some((o) => /^-[^-]/.test(o) && re.test(o.slice(1)));
@@ -198,13 +198,13 @@ function recursiveStarts(words: string[]): { starts: string[]; follow: boolean }
 		for (; k < rest.length && !/^[-(!]/.test(rest[k]); k++) starts.push(rest[k]);
 		return { starts: starts.length ? starts : ["."], follow: rest.includes("-L") || rest.includes("-follow") };
 	}
-	const grep = name === "grep" && (short(/[rR]/) || opts.some((o) => /^--(recursive|dereference-recursive|directories=recurse)$|^-d ?recurse$/.test(o)) || /(^|\s)-d\s+recurse(\s|$)/.test(words.join(" ")));
+	const grep = name === "grep" && (short(/[rR]/) || opts.some((o) => /^-d ?recurse$/.test(o)) || /(^|\s)-d\s+recurse(\s|$)/.test(words.join(" ")) || grepRecurses(rest));
 	if (!grep && !git && !["rg", "ag", "ack"].includes(name)) return undefined;
 	const args = rest.filter((w) => !w.startsWith("-") && w !== "recurse");
 	const given = opts.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
 	const starts = args.slice(given ? 0 : 1);
-	const follow = (name === "grep" && (short(/R/) || opts.includes("--dereference-recursive"))) || (name === "rg" && (short(/L/) || opts.includes("--follow")))
-		|| (name === "ag" && (short(/f/) || opts.includes("--follow"))) || (name === "ack" && opts.includes("--follow"));
+	const follow = (name === "grep" && (short(/R/) || hasLong("grep", opts, "--dereference-recursive"))) || (name === "rg" && (short(/L/) || hasLong("rg", opts, "--follow")))
+		|| (name === "ag" && (short(/f/) || hasLong("ag", opts, "--follow"))) || (name === "ack" && hasLong("ack", opts, "--follow"));
 	return { starts: starts.length ? starts : ["."], follow };
 }
 
@@ -277,13 +277,28 @@ const fnmatch = (glob: string, name: string) => new RegExp(`^${glob.replace(/[.+
 const WALK_SKIP = new Set(["node_modules", ".git", "vendor", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", ".turbo", "coverage", ".cache"]);
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
-const longPrefix = (w: string, full: string) => w.length > 4 && full.startsWith(w.split("=")[0]); // getopt_long takes a start (`--recur`)
+/**
+ * Whether one of `words` may be long option `full` of `tool` as getopt_long (and git's parse-options) reads it: `full` itself, a value
+ * after `=` allowed, or a start of it that is not exactly another option of the tool (`SEARCH_OPTS`). An ambiguous start counts (fails
+ * closed): `--recur` and `--re` are grep's `--recursive` here, `--hid` is `--hidden`, `--no-ind` is git grep's `--no-index`.
+ */
+function hasLong(tool: string, words: string[], full: string): boolean {
+	const o = SEARCH_OPTS[tool];
+	const known = o ? [...o.long, ...o.bools, ...o.programs] : [];
+	return words.some((w) => {
+		const n = w.split("=")[0];
+		return n.length > 2 && full.startsWith(n) && (n === full || !known.includes(n));
+	});
+}
+/** Whether grep's words (after its name) recurse by a long option, in any start getopt takes: `--recursive`, `--dereference-recursive`, `--directories=recurse`. */
+const grepRecurses = (rest: string[]) => hasLong("grep", rest, "--recursive") || hasLong("grep", rest, "--dereference-recursive")
+	|| rest.some((w, i) => hasLong("grep", [w], "--directories") && (w.endsWith("=recurse") || rest[i + 1] === "recurse"));
 
 /**
  * For crew roles (#48): the first credential file (`isCredentialName`; not a regular-file `.env.example` and the other templates) that a
  * recursive read which does not skip dotfiles reaches below its start folders, at any depth, as a path from `cwd`; `unchecked` when the
  * walk cannot finish (a glob, the resolver's budget or GLOB_BUDGET names exceeded). The readers: `grep -r`/`-R` (also `--recursive`,
- * `-d recurse` and a long-option start), less the files its `--include`/`--exclude` leave out (GNU's rule: the last matching one wins) and
+ * `-d recurse`, each long option by any start getopt takes, `hasLong`), less the files its `--include`/`--exclude` leave out (GNU's rule: the last matching one wins) and
  * the folders `--exclude-dir` skips; `rg` with `--hidden`, `-.`, `-u` (`--no-ignore`), `-uu`/`-uuu` or `--no-ignore*`, and plain `rg` for the files a positive
  * `-g`/`--glob`/`--iglob` names (a glob overrides rg's hidden-file rule); `ag -u`/`--unrestricted`/`--hidden`; plain `rg` and `ag` for a file a
  * `!` line in a `.gitignore`, `.ignore` or `.rgignore` below a start lets in (`!.env`, `!*.env*`; an unreadable one counts); `ack`; `git grep
@@ -304,7 +319,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	let skipDir = (base: string) => WALK_SKIP.has(base);
 	if (name === "grep") {
 		if (!has("-r", "-R", "--recursive", "--dereference-recursive") && !args.opts.some(([n, v]) => (n === "-d" || n === "--directories") && v === "recurse")
-			&& !raw.some((w) => longPrefix(w, "--recursive") || longPrefix(w, "--dereference-recursive"))) return undefined;
+			&& !grepRecurses(raw)) return undefined;
 		const filters = args.opts.filter(([n]) => n === "--include" || n === "--exclude");
 		reads = (_rel, base) => {
 			let last: boolean | undefined;
@@ -314,17 +329,17 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 		const dirs = args.opts.filter(([n]) => n === "--exclude-dir").map(([, g]) => g);
 		skipDir = (base) => WALK_SKIP.has(base) || dirs.some((g) => fnmatch(g, base));
 	} else if (name === "rg") {
-		const all = has("--hidden", "-.", "-u", "--unrestricted") || raw.some((w) => w.startsWith("--no-ignore")); // `-u` is `--no-ignore`, `-uu` adds `--hidden`
+		const all = has("-.", "-u") || raw.some((w) => w.startsWith("--no-ignore")) || ["--hidden", "--unrestricted", "--no-ignore"].some((f) => hasLong("rg", raw, f)); // `-u` is `--no-ignore`, `-uu` adds `--hidden`
 		const globs = args.opts.filter(([n, v]) => ["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!")).map(([, v]) => globMatcher(v, true));
 		plain = !all && !globs.length;
 		if (!all) reads = (rel, base) => globs.some((g) => g.test(base) || g.test(rel));
 	} else if (name === "ag") {
-		plain = !has("-u", "--unrestricted", "--hidden") && !raw.some((w) => longPrefix(w, "--hidden") || longPrefix(w, "--unrestricted"));
+		plain = !has("-u") && !hasLong("ag", raw, "--hidden") && !hasLong("ag", raw, "--unrestricted");
 	} else if (name === "git") {
-		if (!raw.some((w) => /^--(no-index|untracked|no-exclude-standard)$/.test(w))) return undefined;
+		if (!["--no-index", "--untracked", "--no-exclude-standard"].some((f) => hasLong("git", raw, f))) return undefined;
 		if (gi !== ci + 1) return "unchecked"; // `git -C dir grep`: the folder it searches is not the start the words give
 	}
-	const follow = name === "grep" ? has("-R", "--dereference-recursive") : has("--follow", name === "rg" ? "-L" : name === "ag" ? "-f" : "--follow");
+	const follow = name === "grep" ? has("-R") || hasLong("grep", raw, "--dereference-recursive") : has(name === "rg" ? "-L" : name === "ag" ? "-f" : "--follow") || hasLong(name, raw, "--follow");
 	const starts = args.unknown ? [...args.operands, "."] : args.given ? args.operands : args.operands.slice(1);
 	const budget = { left: GLOB_BUDGET };
 	const passed: [string, string, string][] = []; // plain: [rel, base, found] of each credential file it skips unless an ignore file lets it in

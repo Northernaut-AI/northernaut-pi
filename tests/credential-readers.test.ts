@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, isReadOnly, printsCredentials, printsEnvironment, readsEnvironment, recursiveCredentialRead, shellWords } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, isReadOnly, printsCredentials, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -269,5 +269,32 @@ describe("plain rg and ag reach a credential file an ignore-file negation lets i
 	});
 	test("rg with a positive glob keeps its own rule: the glob decides", () => {
 		withFile(".gitignore", "!.env\n", () => assert.equal(reach("rg -g *.ts foo"), undefined));
+	});
+});
+
+/** Fix round: long options are read as getopt_long reads them, by any start; an ambiguous start counts (fails closed). */
+describe("long-option starts count as getopt reads them (#43, #48)", () => {
+	const a = mkdtempSync(join(tmpdir(), "gate-cred-abbr-"));
+	after(() => rmSync(a, { recursive: true, force: true }));
+	mkdirSync(join(a, "src"));
+	writeFileSync(join(a, "src/x.ts"), "foo\n");
+	writeFileSync(join(a, ".env"), "FAKE=1\n");
+	const reach = (c: string) => recursiveCredentialRead(a, shellWords(c), new RealPaths(500));
+	for (const c of ["grep --recur KEY .", "grep --rec KEY .", "grep --re KEY .", "grep --deref KEY .", "grep --dir=recurse KEY .", "grep --direc recurse KEY .", "rg --hid KEY", "rg --h KEY", "rg --unr KEY", "rg --no-ig KEY",
+		"ag --hi KEY", "ag --unre KEY", "git grep --no-ind KEY", "git grep --untr KEY", "git grep --no-exc KEY", "git grep --no KEY"]) {
+		test(`credential walk: ${c}`, () => assert.equal(reach(c), ".env"));
+	}
+	for (const c of ["grep --regexp=KEY .", "grep --color KEY .", "rg --heading foo .", "rg --no-heading foo .", "rg --no-filename foo .", "ag --nocolor foo", "git grep --cached KEY", "git grep --count KEY"]) {
+		test(`not recursive or hidden: ${c}`, () => assert.equal(reach(c), undefined));
+	}
+	for (const c of ["grep --recur KEY /proc", "grep --re KEY /", "grep --dir=recurse KEY /proc", "grep --deref KEY /proc", "git grep --no-ind KEY /proc"]) {
+		test(`/proc check: ${c}`, () => assert.equal(recursiveEnvironReader(a, shellWords(c)), "environ"));
+	}
+	for (const c of ["rg --fol foo src", "grep --deref foo src", "ag --foll foo src"]) {
+		test(`follows links: ${c}`, () => assert.equal(recursiveEnvironReader(a, shellWords(c)), "follows"));
+	}
+	test("a person session: an abbreviated recursive read of /proc is asked about, never Jev", async () => {
+		const { verdict, asked } = await gateWith("grep --recur KEY /proc", {}, { rating: 0 }, a);
+		assert.deepEqual([verdict?.block, asked], [true, []]);
 	});
 });
