@@ -458,7 +458,8 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 					if (!at[i]) continue;
 					const t = toks[i];
 					if ("any" in t) next[i] = 1;
-					else if ("star" in t) next[i] = c === "/" ? 0 : 1;
+					// Never clear a position another token set: `**\/*.sql` reaches `*` through the `/` that `db/` just matched.
+					else if ("star" in t) next[i] ||= c === "/" ? 0 : 1;
 					else if ("one" in t) next[i + 1] ||= c === "/" ? 0 : 1;
 					else if ("cls" in t) next[i + 1] ||= t.cls.test(raw) ? 1 : 0;
 					else if ("ch" in t && t.ch === c) next[i + 1] = 1;

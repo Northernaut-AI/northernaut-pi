@@ -546,3 +546,31 @@ describe("Tier 2 scan reads only the words a known command uses as paths (#49)",
 		assert.equal(isTier2Path(dir, "src/.env.local"), "src/.env.local");
 	});
 });
+
+describe("Tier 2 globs with ** match at depth 0, 1 and 2, in edit/write and in bash (#49 review)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-depth-"));
+	writeFileSync(join(dir, "risk-map.yml"), 'tier2:\n  - "**/*.sql"\n  - "src/**/*.ts"\n  - "**/.env*"\n  - "**/auth/**"\n  - "**/package.json"\n');
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const cases: [string, string[]][] = [
+		["**/*.sql", ["x.sql", "db/001.sql", "a/db/001.sql"]],
+		["src/**/*.ts", ["src/a.ts", "src/b/a.ts", "src/b/c/a.ts"]],
+		["**/.env*", [".env", "a/.env.local", "a/b/.env"]],
+		["**/auth/**", ["auth/x", "a/auth/x", "a/b/auth/x"]],
+		["**/package.json", ["package.json", "a/package.json", "a/b/package.json"]],
+	];
+	for (const [glob, paths] of cases) {
+		for (const p of paths) {
+			test(`${glob}: ${p}`, () => {
+				assert.ok(globMatcher(glob).test(p), "globMatcher");
+				assert.equal(isTier2Path(dir, p), p, "edit/write");
+				assert.deepEqual(tier2PathsInCommand(dir, `cp x ${p}`, [], false, undefined, true), [p], "bash");
+			});
+		}
+	}
+	test("whole folders still: process.env and src/oauth/x are not Tier 2", () => {
+		for (const p of ["process.env", "src/process.env", "src/oauth/x", "mypackage.json", "src/a.js"]) {
+			assert.equal(isTier2Path(dir, p), undefined, p);
+			assert.deepEqual(tier2PathsInCommand(dir, `cp x ${p}`, [], false, undefined, true), [], p);
+		}
+	});
+});
