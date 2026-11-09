@@ -574,3 +574,30 @@ describe("Tier 2 globs with ** match at depth 0, 1 and 2, in edit/write and in b
 		}
 	});
 });
+
+describe("Tier 2 scan reads a writer's target in every form (#49 review 2)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-targets-")); // the default Tier 2 list
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const scan = (cmd: string) => tier2PathsInCommand(dir, cmd, [], false, undefined, true);
+	for (const [cmd, hit] of [
+		// An attached short-option value.
+		["cp -t.github/workflows x.yml", ".github/workflows"],
+		["install -Dt.github/workflows x.yml", ".github/workflows"],
+		["tar -cf.env x", ".env"],
+		["sort -o.env x", ".env"],
+		['git grep -O"cp x .env" K', ".env"],
+		// `-t` is cp's, mv's, install's and ln's target folder.
+		["cp -t .github/workflows x.yml", ".github/workflows"],
+		["mv -t .github x", ".github"],
+		// A Tier 2 folder itself as the target.
+		["cp x .github", ".github"],
+		["mv a .github/", ".github"],
+		["cp x migrations/", "migrations"],
+	]) {
+		test(`Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), [hit]));
+	}
+	for (const cmd of ['gh pr create -t "edit .github/workflows" -b x', 'git tag -a v1 -t "see package.json"', "grep -rnI --exclude-dir=node_modules process.env src", "rg -C2 -i import.meta.env src", "cp -rn src/a.ts src/b.ts"]) {
+		test(`not Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), []));
+	}
+	test("the edit tool: a Tier 2 folder itself is Tier 2", () => assert.equal(isTier2Path(dir, ".github"), ".github"));
+});

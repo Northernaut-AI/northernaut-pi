@@ -670,7 +670,8 @@ function tier2Matcher(cwd: string, extraGlobs: Tier2Extra, fsr: RealPaths): (raw
 	return (raw) => {
 		for (const { rel, outside } of candidatePaths(cwd, raw, fsr)) {
 			if (outside) return `${rel} (outside the project)`;
-			if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel))) return rel;
+			// A folder target counts as its contents: `cp x .github` matches `.github/**`.
+			if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel) || (rel !== "" && g.test(`${rel}/`)))) return rel;
 		}
 		return undefined;
 	};
@@ -704,6 +705,8 @@ export function shellWords(command: string): string[] {
 
 /** Options whose value is free text, not a path (`git commit -m "update package.json"`). */
 const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--subject", "--description"]);
+/** For the Tier 2 scan `-t` is text only after git and gh (`notPathsOf`): it is the target folder of cp, mv, install and ln. */
+const TIER2_TEXT_OPTIONS = new Set([...TEXT_OPTIONS].filter((o) => o !== "-t"));
 
 /**
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
@@ -730,7 +733,7 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Ti
 	};
 	return [...new Set(scannedForms(command).flatMap((c) => {
 		const form = harmlessDropped(c, bash);
-		return pathsInCommand(cwd, form, check, false, crew, fsr, notPathWords(form));
+		return pathsInCommand(cwd, form, check, true, crew, fsr, notPathWords(form), TIER2_TEXT_OPTIONS);
 	}))];
 }
 
@@ -749,6 +752,7 @@ function innerWords(word: string, depth = 0): string[] {
 
 /** Search-pattern options of `git log` and its kin (`GIT_SEARCHES`), and test runners' filters: their values are text, not paths (#49). */
 const GIT_PATTERN_OPTS = new Set(["--grep", "-S", "-G", "--author", "--committer"]);
+const GIT_TEXT_T = new Set(["-t"]); // git's and gh's `-t` value is text for the Tier 2 scan (`TIER2_TEXT_OPTIONS`)
 const GIT_SEARCHES = new Set(["log", "shortlog", "rev-list", "whatchanged", "show", "diff"]);
 const TEST_FILTER_OPTS = new Set(["--grep", "--fgrep", "-t", "--testNamePattern", "--test-name-pattern"]);
 const TEST_RUNNERS = new Set(["jest", "vitest", "mocha", "playwright"]);
@@ -872,8 +876,9 @@ function notPathsOf(words: string[]): string[] {
 		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
 		const end = words.indexOf("--", si) < 0 ? words.length : words.indexOf("--", si);
 		if (words[si] === "grep") return searchPatterns(words.slice(si, end), "git");
-		return GIT_SEARCHES.has(words[si] ?? "") ? optionValues(si + 1, end, GIT_PATTERN_OPTS) : [];
+		return [...optionValues(si + 1, end, GIT_TEXT_T), ...(GIT_SEARCHES.has(words[si] ?? "") ? optionValues(si + 1, end, GIT_PATTERN_OPTS) : [])];
 	}
+	if (name === "gh") return optionValues(ci + 1, words.length, GIT_TEXT_T);
 	if (Object.hasOwn(SEARCH_OPTS, name) && name !== "git") return searchPatterns(words.slice(ci), name);
 	const sub = words.slice(ci + 1).filter((w) => !w.startsWith("-"));
 	const tests = TEST_RUNNERS.has(name) || (name === "node" && words.includes("--test"))
@@ -928,7 +933,7 @@ function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): strin
  * word with more than 64 expansions is reported instead of left as it is, and globs are matched through `fsr` (folders listed
  * once, within its budget) as bash matches them; for a person they go to node's globSync, as before.
  */
-function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths(), notPaths = new Set<string>()): string[] {
+function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths(), notPaths = new Set<string>(), text = TEXT_OPTIONS): string[] {
 	// Over the brace limit a crew role is refused; a person's word stays as it is, as before brace expansion was added.
 	// A word that is no path (`notPaths`) becomes empty rather than dropped, so an option before it does not take the next word as its value.
 	const words = shellWords(command).map((w) => (notPaths.has(w) ? "" : w)).flatMap((w) => expandBraces(w) ?? [crew ? `${w} (brace expansion too large to check)` : w]);
@@ -936,28 +941,13 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 	const seen = new Map<string, string | undefined>();
 	const check = (p: string) => (seen.has(p) ? seen.get(p) : seen.set(p, checkPath(p)).get(p));
 	const hits = new Set<string>();
-	for (let i = 0; i < words.length; i++) {
-		let w = words[i];
-		if (TEXT_OPTIONS.has(w)) {
-			i++;
-			continue;
-		}
-		if (w.endsWith(" (brace expansion too large to check)")) {
-			hits.add(w);
-			continue;
-		}
-		const eq = w.match(/^(--?[\w-]+)=(.*)$/);
-		const short = attached ? w.match(/^(-[A-Za-z])(.+)$/) : null;
-		if ((eq && TEXT_OPTIONS.has(eq[1])) || (short && TEXT_OPTIONS.has(short[1]))) continue;
-		if (eq) w = eq[2];
-		else if (short) w = short[2];
-		else if (w.startsWith("-")) continue;
-		if (!w || /^[a-z][\w+.-]*:\/\//i.test(w) || /^[\w.+-]+@[\w.-]+$/.test(w)) continue;
+	const scan = (w: string) => {
+		if (!w || /^[a-z][\w+.-]*:\/\//i.test(w) || /^[\w.+-]+@[\w.-]+$/.test(w)) return;
 		if (w.includes("$")) {
 			hits.add(`${w} (built from a variable, cannot be checked)`);
-			continue;
+			return;
 		}
-		if (!/[./\\]/.test(w)) continue;
+		if (!/[./\\]/.test(w)) return;
 		if (/[*?[]/.test(w)) {
 			let matches: string[] = [];
 			try {
@@ -971,10 +961,28 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 				const hit = check(m);
 				if (hit) hits.add(hit);
 			}
-			continue;
+			return;
 		}
 		const hit = check(w);
 		if (hit) hits.add(hit);
+	};
+	for (let i = 0; i < words.length; i++) {
+		const w = words[i];
+		if (text.has(w)) {
+			i++;
+			continue;
+		}
+		if (w.endsWith(" (brace expansion too large to check)")) {
+			hits.add(w);
+			continue;
+		}
+		const eq = w.match(/^(--?[\w-]+)=(.*)$/);
+		const short = attached ? w.match(/^(-[A-Za-z])(.+)$/) : null;
+		if ((eq && text.has(eq[1])) || (short && text.has(short[1]))) continue;
+		if (eq) scan(eq[2]);
+		// Flags may come first in a cluster: `-cf.env` and `-Dt.github/x` give every value after a leading letter (`f.env`, `.env`).
+		else if (short) for (let k = 2; k < w.length && (k === 2 || /[A-Za-z]/.test(w[k - 1])); k++) scan(w.slice(k));
+		else if (!w.startsWith("-")) scan(w);
 	}
 	return [...hits];
 }
