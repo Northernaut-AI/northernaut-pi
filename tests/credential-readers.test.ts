@@ -234,3 +234,40 @@ describe("the credential walk skips node_modules, .git and other tool folders (#
 		}
 	});
 });
+
+/** #48 fix round: a `!` line in an ignore file makes plain rg and ag read a dotfile; only such a negation makes them count. */
+describe("plain rg and ag reach a credential file an ignore-file negation lets in (#48)", () => {
+	const n = mkdtempSync(join(tmpdir(), "gate-cred-neg-"));
+	after(() => rmSync(n, { recursive: true, force: true }));
+	for (const f of ["src", "sub/deep", "npm"]) mkdirSync(join(n, f), { recursive: true });
+	for (const f of [".env", "sub/deep/.env.local", "npm/.npmrc"]) writeFileSync(join(n, f), "FAKE=1\n");
+	writeFileSync(join(n, "src/a.ts"), "foo\n");
+	const reach = (c: string) => recursiveCredentialRead(n, shellWords(c), new RealPaths(500));
+	const withFile = (f: string, text: string, fn: () => void) => {
+		writeFileSync(join(n, f), text);
+		try {
+			fn();
+		} finally {
+			rmSync(join(n, f));
+		}
+	};
+	test("no negation: plain rg and ag reach none and stay as before", () => {
+		withFile(".gitignore", "node_modules\n.env\n!src\n# !.env in a comment\n", () => {
+			for (const c of ["rg foo .", "rg foo", "ag foo", "rg foo sub"]) assert.equal(reach(c), undefined, c);
+			assert.equal(isReadOnly("rg foo .", n, true, process.platform, undefined, true), true);
+		});
+	});
+	test("a negation that names a credential file: plain rg and ag reach it, and it is not read-only for a crew role", () => {
+		withFile(".gitignore", ".env\n!.env\n", () => {
+			for (const c of ["rg foo .", "ag foo", "rg foo"]) assert.equal(reach(c), ".env", c);
+			assert.equal(isReadOnly("rg foo .", n, true, process.platform, undefined, true), false);
+			assert.equal(isReadOnly("rg foo .", n, true), true, "a person keeps today's rule");
+		});
+		withFile("sub/.ignore", "!*.env*\n", () => assert.equal(reach("rg foo sub"), "sub/deep/.env.local"));
+		withFile("npm/.rgignore", "!/.npmrc\n", () => assert.equal(reach("rg foo npm"), "npm/.npmrc"));
+		withFile(".rgignore", "!**/.env.local\n", () => assert.equal(reach("rg foo"), "sub/deep/.env.local"));
+	});
+	test("rg with a positive glob keeps its own rule: the glob decides", () => {
+		withFile(".gitignore", "!.env\n", () => assert.equal(reach("rg -g *.ts foo"), undefined));
+	});
+});
