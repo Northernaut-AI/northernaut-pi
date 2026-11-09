@@ -90,15 +90,16 @@ describe("permission gate inside real Pi 1.5.0", () => {
 		}
 	});
 
-	test("crew role: a command that reads the environment is refused before Jev, unless granted (#41)", (t) => {
+	test("crew role: a command that reads the environment is refused before Jev, also when granted (#41, crew#221 review)", (t) => {
 		if (!needPi(t)) return;
 		const { end, text } = runBash("printenv", { NPI_E2E_MARK: "MARK-VALUE" });
 		assert.equal(end.isError, true);
 		assert.match(text, /Unchecked command \(blocked: no UI to confirm\): printenv/);
 		assert.doesNotMatch(text, /MARK-VALUE/);
 		const granted = runBash("printenv NPI_E2E_MARK", { NPI_E2E_MARK: "MARK-VALUE", CREW_GRANTED_COMMANDS: '["printenv NPI_E2E_MARK"]' });
-		assert.equal(granted.end.isError, false, granted.text);
-		assert.match(granted.text, /MARK-VALUE/);
+		assert.equal(granted.end.isError, true, granted.text);
+		assert.match(granted.text, /Unchecked command \(blocked: no UI to confirm\): printenv NPI_E2E_MARK/);
+		assert.doesNotMatch(granted.text, /MARK-VALUE/);
 	});
 
 	test("crew role: a read-only compound command runs without Jev (#42)", (t) => {

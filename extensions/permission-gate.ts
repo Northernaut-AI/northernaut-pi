@@ -9,14 +9,18 @@
  *   1. crew roles may never send work outside (git push, gh pr create, curl POST, crew merge...): blocked.
  *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
  *   3. a plainly read-only command (no shell syntax, no writing options), or for bash read-only parts joined by &&, ||, ; or |,
- *      with `cd` to the project root, 2>&1 and 2>/dev/null allowed: allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
+ *      with `cd` to the project root, 2>&1, 2>/dev/null and >/dev/null allowed (bash only, also for the scanners): allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project.
  *      Never a command that names a process's environment file (`/proc/self/environ` and its spellings), in any session.
- *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable: ask.
- *   5. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
+ *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable, or a reader's file word
+ *      leads through a link outside the project or to Tier 2, or names a credential file (`readerLinkHits`): ask.
+ *   5. before any grant, what is on disk now and what only prints the environment: a word that leads to an environment file
+ *      through a symlink (`environFileLink`), a reader's file operand that is a link that cannot be resolved, a recursive read from
+ *      `/`, `/proc` or below (`recursiveEnvironReader`), or `printsEnvironment` (printenv, a bare env/set/export/declare -x,
+ *      /proc/self/environ): ask, never Jev. A granted text is no grant for a link made after it.
+ *   6. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
- *   6. a command that reads the process environment (`readsEnvironment`: env, printenv, /proc/self/environ, process.env..., and a
- *      word that leads there through a symlink, `environFileLink`, or a recursive read from `/`, `/proc` or below, `recursiveEnvironReader`):
- *      ask, never Jev, which rates printing a secret as safe. With no UI that is the plain unchecked refusal a person may grant.
+ *   6b. any other environment reader (`readsEnvironment`: `env VAR=x cmd`, process.env..., any link that cannot be resolved):
+ *      ask, never Jev, which rates printing a secret as safe. With no UI (crew steps) that is the plain unchecked refusal.
  *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
@@ -26,7 +30,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, printsEnvironment, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -80,24 +84,30 @@ export default function (pi: ExtensionAPI) {
 			let readOnly: boolean;
 			let tier2: string[];
 			try {
-				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr) : [];
-				readOnly = !outside.length && isReadOnly(command, ctx.cwd, event.toolName === "bash", process.platform, fsr);
-				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr)])];
+				const bash = event.toolName === "bash";
+				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
+				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr);
+				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
+				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (readsFileOperands(w, process.platform) ? readerLinkHits(ctx.cwd, w, fsr) : []));
+				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
 			}
 			if (readOnly) return undefined;
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
-			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
-			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
-			// Also a word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text;
+			// A word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text;
 			// and a recursive read that starts at `/`, `/proc` or below it (`grep -r KEY /proc/self`, `rg KEY /`).
 			const segments = shellSegments(command);
-			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
 			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
-			if (readsEnvironment(command) || link !== undefined || segments.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)))) {
-				return ask(ctx, "Unchecked command", command);
-			}
+			const recursive = segments.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
+			// Before the grants: what is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a
+			// command that only prints the environment. A dangling link counts here only as a reader's file operand.
+			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => readsFileOperands(w, process.platform)).flatMap((w) => w.slice(1)), fsr);
+			if (link === "environ" || readerLink !== undefined || recursive || printsEnvironment(command)) return ask(ctx, "Unchecked command", command);
+			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
+			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
+			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
+			if (readsEnvironment(command) || link !== undefined) return ask(ctx, "Unchecked command", command);
 			let probability: number | undefined;
 			try {
 				probability = await jevDestructiveProbability(command, ctx);

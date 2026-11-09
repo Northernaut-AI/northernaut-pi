@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, readsFileOperands, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -32,7 +32,7 @@ const NOT_READERS = ["npm test", "node --test 2>&1 | tail -15", "node --test 2>&
 	"git commit -m \"Set the timeout\"", "npm test -- --grep \"env check\"", "cat README.md | grep -i set", "go env", "grep -rn env src", "echo set", "git log --grep=printenv", "cat x | node script.js", "timeout 60 npm test", "sudo -n true"];
 
 /** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
-async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}, cwd = proj) {
+async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}, cwd = proj, tool = "bash") {
 	const asked: string[] = [];
 	const jev = {};
 	const ctx = {
@@ -55,7 +55,7 @@ async function gateWith(command: string, env: Record<string, string>, opts: { ra
 	for (const k of keys) delete process.env[k];
 	Object.assign(process.env, env);
 	try {
-		return { verdict: (await h!({ toolName: "bash", input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined, asked };
+		return { verdict: (await h!({ toolName: tool, input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined, asked };
 	} finally {
 		keys.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
 	}
@@ -84,9 +84,17 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 		}
 		assert.equal((await gateWith("env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env");
 	});
-	test("crew role: an exact grant or the product's own command still runs it", async () => {
-		assert.equal((await gateWith("printenv", { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: '["printenv"]' })).verdict, undefined);
-		assert.equal((await gateWith("npm run env", { CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["npm run env"]' })).verdict, undefined);
+	test("crew role: a true reader is refused even when granted; a wider reader such as `env VAR=x cmd` runs when granted or listed", async () => {
+		for (const c of ["printenv", "printenv HOME", "env", "env -0", "set", "export", "export -p", "declare -x", "cat /proc/self/environ", "npm test && printenv"]) {
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify([c]) });
+			assert.equal(verdict?.block, true, c);
+			assert.deepEqual(asked, [], c);
+		}
+		for (const c of ["env CI=1 npm test", "env NODE_ENV=test node --test", "npm run env"]) {
+			assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify([c]) }), { verdict: undefined, asked: [] }, `granted: ${c}`);
+		}
+		assert.deepEqual(await gateWith("npm run env", { CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["npm run env"]' }), { verdict: undefined, asked: [] });
+		assert.equal((await gateWith("env CI=1 npm test", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env CI=1 npm test", "not granted: still a reader");
 	});
 	test("crew's allow cases are no reader: they go to Jev as before", async () => {
 		for (const c of ['git commit -m "Set the timeout"', 'npm test -- --grep "env check"', "cat README.md | grep -i set", "node --test 2>&1 | tail -15"]) {
@@ -344,5 +352,199 @@ describe("a thread's root and cwd links lead anywhere too (review round 2)", () 
 		}
 		assert.equal(readsEnvironmentFile("cat /proc/self/task/1/status"), false);
 		assert.equal(readsEnvironmentFile("ls /proc/self/task/1/root/etc"), false);
+	});
+});
+
+/** crew#221: every guard still bites inside a pipe of read-only parts. Links only: nothing here reads a real environ file. */
+describe("crew#221: the guards still bite inside a read-only pipe", { skip: process.platform !== "linux" && "links to /proc exist on Linux only" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-pipe-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	writeFileSync(join(d, "README.md"), "hi\n");
+	symlinkSync("/proc/self/environ", join(d, "x"));
+	symlinkSync("/proc/self/fd", join(d, "fd"));
+	const job = `cd "${d}" && git status --short && tail -c 20 README.md | od -c | tail -3`;
+	test("the job's check runs for a crew role and a person with no prompt and no Jev", async () => {
+		for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+			assert.deepEqual(await gateWith(job, env, { rating: 1 }, d), { verdict: undefined, asked: [] });
+		}
+	});
+	test("a link to environ, or a `..` after a link, in any part: not read-only; asked or refused, never Jev", async () => {
+		for (const c of ["cat x | od -c", "od -c x | tail -3", "git status && hexdump -C x | head", "xxd x | head", "od -c fd/../environ | tail -3", "cat /proc/self/environ | od -c", "git status | env", "echo ok | printenv"]) {
+			assert.equal(isReadOnly(c, d, true), false, c);
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env, {}, d);
+				assert.equal(verdict?.block, true, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+	});
+	test("a person-only crew command in a pipe is refused for a crew role", async () => {
+		for (const c of ["git status | crew approve", "echo ok && crew run | od -c", "echo crew run | od -c"]) {
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker" }, {}, d);
+			assert.match(verdict?.reason ?? "", /may not send work outside/, c);
+			assert.deepEqual(asked, [], c);
+		}
+	});
+	test("a Tier 2 write in a pipe, in each scanner spelling, and non-ASCII text: not read-only, and the Tier 2 path is named", async () => {
+		for (const c of ["cat README.md | tee package.json", "od -c README.md > package.json", "cat README.md | tee pack\rage.json", "cat README.md | tee　package.json"]) {
+			assert.equal(isReadOnly(c, d, true), false, c);
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker" }, {}, d);
+			assert.match(verdict?.reason ?? "", /Tier 2 or unchecked path\(s\):.*\bpackage\.json/, c);
+			assert.deepEqual(asked, [], c);
+		}
+		assert.equal(isReadOnly('echo "é" | od -c', d, true), false);
+	});
+});
+
+/** crew#221 review: a reader's plain file word that is a link is resolved too. Fake files only: nothing here reads a real credential. */
+describe("a reader's file word that leads through a link outside the project, to Tier 2 or to a credential file is not read-only", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-links-"));
+	const out = mkdtempSync(join(tmpdir(), "gate-221-out-"));
+	after(() => [d, out].forEach((p) => rmSync(p, { recursive: true, force: true })));
+	writeFileSync(join(out, "fake-credentials"), "not a real secret\n");
+	writeFileSync(join(d, "plain"), "hi\n");
+	writeFileSync(join(d, "package.json"), "{}");
+	writeFileSync(join(d, ".env.local"), "FAKE=1\n");
+	symlinkSync(join(out, "fake-credentials"), join(d, "k"));
+	symlinkSync("package.json", join(d, "pj"));
+	symlinkSync(".env.local", join(d, "e"));
+	symlinkSync("plain", join(d, "p2"));
+	const READERS = ["cat", "head", "tail", "wc", "grep x", "rg x", "od -c", "hexdump -C", "xxd"];
+	test("a plain word k that links outside the project: not read-only for any reader, also in a pipe; the gate never sends it to Jev", async () => {
+		for (const r of READERS) {
+			for (const c of [`${r} k`, `git status && ${r} k | tail -3`]) {
+				assert.equal(isReadOnly(c, d, true), false, c);
+				assert.equal(isReadOnly(`${r} k`, d, false), false, `powershell: ${r} k`);
+			}
+		}
+		for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+			const { verdict, asked } = await gateWith("od -c k", env, { rating: 0 }, d);
+			assert.match(verdict?.reason ?? "", /k \(a link that leads outside the project\)/);
+			assert.deepEqual(asked, []);
+		}
+	});
+	test("on case-insensitive platforms (win32, darwin) a case variant of a reader gets the reader checks, and still is not read-only", () => {
+		for (const words of [["Cat", "k"], ["OD", "-c", "k"], ["Git", "show", "HEAD:.env"], ["cat.EXE", "k"]]) {
+			for (const platform of ["win32", "darwin"] as NodeJS.Platform[]) assert.equal(readsFileOperands(words, platform), true, `${platform}: ${words.join(" ")}`);
+			assert.equal(readsFileOperands(words, "linux"), false, `linux: ${words.join(" ")}`);
+		}
+		for (const platform of ["win32", "darwin", "linux"] as NodeJS.Platform[]) assert.equal(isReadOnly("Cat k", d, true, platform), false, platform);
+	});
+	test("through a link to a Tier 2 file, or to a credential file directly or through a link: not read-only", () => {
+		for (const c of ["cat pj", "od -c e", "cat .env.local", "xxd sub/../.env.local"]) assert.equal(isReadOnly(c, d, true), false, c);
+	});
+	test("an example env file that is a regular file, at any depth: still read-only; a link with that name, or any other .env* or .npmrc: not", () => {
+		mkdirSync(join(d, "cfg"));
+		for (const f of [".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults", "cfg/.env.example"]) writeFileSync(join(d, f), "FAKE=\n");
+		writeFileSync(join(d, ".npmrc"), "fake\n");
+		symlinkSync(".env.local", join(d, "cfg", ".env.sample"));
+		for (const c of ["cat .env.example", "od -c .env.sample", "head .env.template", "tail .env.dist", "wc .env.defaults", "cat cfg/.env.example", "cat ./.env.example | od -c"]) assert.equal(isReadOnly(c, d, true), true, c);
+		for (const c of ["cat cfg/.env.sample", "cat .env", "cat .env.local", "cat .env.example.local", "cat .env.examples", "cat .npmrc", "cat cfg/.env.missing", "cat .env.dist2"]) assert.equal(isReadOnly(c, d, true), false, c);
+	});
+	test("a plain file, a link to a plain file and a Tier 2 file read directly: still read-only", () => {
+		for (const c of ["cat plain", "od -c plain", "xxd p2", "cat package.json", "tail -c 20 plain | od -c | tail -3"]) assert.equal(isReadOnly(c, d, true), true, c);
+	});
+});
+
+/** crew#221 review: only bash reads `>/dev/null` and `2>/dev/null` as no file; PowerShell writes `<drive>:\\dev\\null` (Out-File). */
+describe("/dev/null redirections are harmless for bash only", () => {
+	test("the scanners: bash drops them; for PowerShell /dev/null is a path outside the project", () => {
+		for (const c of ["Get-Content a > /dev/null", "Get-Content a 2>/dev/null", "npm test >/dev/null"]) {
+			assert.deepEqual(outsidePathsInCommand(proj, c, undefined, true), [], c);
+			assert.match(outsidePathsInCommand(proj, c).join(), /dev\/null \(outside the project\)/, c);
+			assert.deepEqual(tier2PathsInCommand(proj, c, [], false, undefined, true), [], c);
+			assert.match(tier2PathsInCommand(proj, c).join(), /dev\/null/, c);
+		}
+	});
+	test("PowerShell's 2>$null and >$null name no path for the PowerShell tool; for bash $null is a variable that cannot be checked", async () => {
+		for (const c of ["Get-Content a 2>$null", "Get-Content a >$null", "Get-Content a > $null", "Get-Content a 2>$NULL"]) {
+			assert.deepEqual(outsidePathsInCommand(proj, c), [], c);
+			assert.deepEqual(tier2PathsInCommand(proj, c), [], c);
+			assert.match(tier2PathsInCommand(proj, c, [], false, undefined, true).join(), /built from a variable/, `bash: ${c}`);
+		}
+		assert.match(tier2PathsInCommand(proj, "Get-Content a 2>$x").join(), /built from a variable/, "another variable still counts");
+		const ps = await gateWith("Get-Content a 2>$null", { CREW_ROLE: "worker" }, { rating: 0 }, proj, "powershell");
+		assert.deepEqual([ps.verdict, ps.asked], [undefined, ["Get-Content a 2>$null"]], "goes on to Jev, as a bash 2>/dev/null does");
+	});
+	test("the gate, crew role: PowerShell asks with the outside note, never Jev; bash goes on to Jev as before", async () => {
+		for (const c of ["Get-Content a > /dev/null", "Get-Content a 2>/dev/null"]) {
+			const ps = await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }, proj, "powershell");
+			assert.match(ps.verdict?.reason ?? "", /dev\/null \(outside the project\)/, c);
+			assert.deepEqual(ps.asked, [], c);
+		}
+		const bash = await gateWith("npm test >/dev/null", { CREW_ROLE: "worker" }, { rating: 0 });
+		assert.deepEqual([bash.verdict, bash.asked], [undefined, ["npm test >/dev/null"]]);
+	});
+});
+
+/** crew#221 review: a granted text is no grant for a link the worker makes after the grant. Links only: no real environ file is read. */
+describe("an environment reader is refused before the grants and the allowed list", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-grant-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	mkdirSync(join(d, "src"));
+	test("grant `cat notes`, then make notes a link to environ: refused; so are a reader the link check does not cover and a recursive read", async () => {
+		const grants = ["cat notes", "less notes", "ag KEY p"];
+		const env = { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify(grants), CREW_ALLOWED_COMMANDS: '["strings"]' };
+		writeFileSync(join(d, "notes"), "plain notes\n");
+		assert.deepEqual(await gateWith("cat notes", env, {}, d), { verdict: undefined, asked: [] }, "a plain file: read-only");
+		assert.deepEqual(await gateWith("less notes", env, {}, d), { verdict: undefined, asked: [] }, "granted");
+		rmSync(join(d, "notes"));
+		symlinkSync("/proc/self/environ", join(d, "notes"));
+		symlinkSync("/proc/self", join(d, "p"));
+		for (const c of [...grants, "strings notes"]) {
+			const { verdict, asked } = await gateWith(c, env, { rating: 0 }, d);
+			assert.equal(verdict?.block, true, c);
+			assert.deepEqual(asked, [], c);
+		}
+	});
+	test("a dangling link that is no reader's file operand does not block a grant; one that is, does", async () => {
+		symlinkSync("/nonexistent/gate-221-grant", join(d, "dangling"));
+		const env = { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: '["node build.js dangling", "cat dangling"]' };
+		assert.deepEqual(await gateWith("node build.js dangling", env, {}, d), { verdict: undefined, asked: [] });
+		assert.equal((await gateWith("cat dangling", env, {}, d)).verdict?.block, true);
+	});
+});
+
+/** crew#221 review round 3: the credential rule reads file operands by their basename, never a search pattern. Fake files only. */
+describe("the credential rule: file operands by basename, never a grep or rg pattern", () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-cred-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	mkdirSync(join(d, "src"));
+	mkdirSync(join(d, "sub"));
+	for (const f of [".env", ".envrc", "sub/.envrc", "sub/.env.local", ".npmrc", "src/a.ts"]) writeFileSync(join(d, f), "FAKE=1\n");
+	test("a pattern that looks like a credential name, and names that only end in .env: read-only", () => {
+		for (const c of ['grep -rn "process.env" src', "rg import.meta.env src", "grep -rn .env src", "grep -e .env.local src", "rg -e .npmrc src", "grep -rn .envrc src", "cat foo.envrc", "grep --regexp=.env src", "cat foo.env", "cat src/process.env"]) {
+			assert.equal(isReadOnly(c, d, true), true, c);
+		}
+	});
+	test("an env template that is a hard link (to .env) is never exempt; a template with one link is", () => {
+		fs.linkSync(join(d, ".env"), join(d, ".env.example"));
+		writeFileSync(join(d, "sub", ".env.sample"), "FAKE=\n");
+		assert.equal(isReadOnly("cat .env.example", d, true), false);
+		assert.equal(isReadOnly("cat sub/.env.sample", d, true), true);
+	});
+	test("git show and git diff --no-index with a credential file operand: not read-only; with other operands they stay read-only", () => {
+		for (const c of ["git show HEAD:.env", "git show :sub/.env.local", "git show HEAD -- .npmrc", "git diff --no-index src/a.ts .env", "git status && git show main:.env | head"]) assert.equal(isReadOnly(c, d, true), false, c);
+		for (const c of ["git show HEAD:README.md", "git show HEAD", "git diff --no-index src/a.ts src/b.ts", "git diff -- src/a.ts", "git log -p -- src"]) assert.equal(isReadOnly(c, d, true), true, c);
+	});
+	test("a credential file operand: not read-only, also after the pattern or through -f", () => {
+		for (const c of ["cat .envrc", "od -c sub/.envrc", "cat .ENVRC", "cat .env", "cat sub/.env.local", "cat .npmrc", "grep x .env", "grep -e x sub/.env.local", "rg -f .npmrc src", "grep -rn x src .env", "cat .ENV", "cat .env."]) assert.equal(isReadOnly(c, d, true), false, c);
+	});
+});
+
+/** crew#221 review round 3: a Windows 8.3 short name (`ENV~1`) expands through realpathSync.native before the basename check. */
+describe("a Windows 8.3 short name of a credential file is a credential file", () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-221-83-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	writeFileSync(join(d, ".env"), "FAKE=1\n");
+	writeFileSync(join(d, "plain"), "hi\n");
+	test("win32 rules: cat ENV~1 is not read-only, with the resolver the platform argument implies; a plain file still is", (t) => {
+		// Fake the Windows API: realpathSync.native expands ENV~1 to the long name, as GetFinalPathNameByHandle does.
+		const native = fs.realpathSync.native;
+		t.after(() => void (fs.realpathSync.native = native));
+		fs.realpathSync.native = ((p: string) => (p.endsWith("ENV~1") ? join(d, ".env") : native(p))) as typeof native;
+		for (const c of ["cat ENV~1", "od -c ENV~1 | tail -3"]) assert.equal(isReadOnly(c, d, true, "win32"), false, c);
+		assert.equal(isReadOnly("cat ENV~1", d, false, "win32"), false);
+		assert.equal(isReadOnly("cat plain", d, true, "win32"), true);
 	});
 });

@@ -3,7 +3,7 @@
  * without Pi. See tests/gate-rules.test.ts. Lives in lib/ so Pi does not load it as an extension.
  */
 
-import { type Dirent, existsSync, globSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { type Dirent, existsSync, globSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +33,10 @@ export const DANGEROUS: RegExp[] = [
 /** Any shell syntax that can chain, substitute, redirect or hide a second command. */
 const SHELL_SYNTAX = /[\r\n;&|<>`$(){}\\]/;
 /** Options that turn a read-only command into a writing or executing one. */
-const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls|--ext-diff|--textconv|-c)(=|\s|$)/i;
+const WRITING_OPTIONS = /(^|\s)(--output|--output-file|-o|--exec|-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls|--ext-diff|--textconv)(=|\s|$)/i;
+/** `-c` runs a program or sets config (`sh -c`, `git -c`), but these read it as a count or a format: `tail -c 20`, `od -c`, `hexdump -C`. */
+const RUNS_C = /(^|\s)-c(=|\s|$)/i;
+const C_IS_FORMAT = /^\s*(head|tail|wc|od|hexdump|xxd)\s/;
 /** Long options that write or run a program. git takes any unambiguous start of one (`--ext` for `--ext-diff`), so a start counts. */
 const RUNS_PROGRAM = ["--output", "--ext-diff", "--textconv", "--exec", "--pre", "--pre-glob", "--hostname-bin"];
 const abbreviatesRunsProgram = (command: string) =>
@@ -41,18 +44,19 @@ const abbreviatesRunsProgram = (command: string) =>
 		const name = w.split("=")[0].toLowerCase();
 		return name.length > 2 && name.startsWith("--") && RUNS_PROGRAM.some((o) => o.startsWith(name));
 	});
+/** Command words match in case on every platform, as on Linux and macOS (`HEAD` is libwww-perl's, not `head`); on Windows a case variant is refused, which fails closed. */
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/i;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
 }
 
 /** `git branch` and `git remote` are read-only only in their listing forms. */
-const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/i;
-const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/i;
-/** The only redirections a read-only command may have: `2>&1` and `2>/dev/null`, each a word of its own. */
-const HARMLESS_REDIRECT = /(?<=[ \t])2>(&1|[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
+const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/;
+const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/;
+/** The only redirections a read-only command may have: `2>&1`, `2>/dev/null` and `>/dev/null`, each a word of its own. */
+const HARMLESS_REDIRECT = /(?<=[ \t])(2>&1|2?>[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
 
 /**
  * Anything but printable ASCII and tab: PowerShell reads U+2018-U+201E as quotes, and bash splits words only on space, tab and newline
@@ -63,12 +67,13 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
 /**
  * True for a plainly read-only command: one with no shell syntax or writing options. For `bash` only, also parts joined by `&&`, `||`,
  * `;` or `|` that are each such a command or `cd <path>` to the project root itself (`isProjectRoot`; without `cwd` a `cd` is not
- * read-only), with single-quoted text literal. Outside single quotes, `$`, backticks, `(`, `)`, `{`, `}`, `<`, `\`, `&`, `|&` and every
- * redirection but `2>&1` and `2>/dev/null` keep a command from being read-only, and so does any newline or character outside printable
- * ASCII and tab (NOT_PLAIN), quoted or not (#42). PowerShell reads quotes and operators its own way, so it gets one plain
+ * read-only), with quoted text literal. Outside single quotes, `$`, backticks and `\`, and outside any quotes `(`, `)`, `{`, `}`, `<`,
+ * `&`, `|&` and every redirection but `2>&1`, `2>/dev/null` and `>/dev/null` keep a command from being read-only, and so does any newline
+ * or character outside printable ASCII and tab (NOT_PLAIN), quoted or not (#42, crew#221). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before. For every tool, a command that names a process's environment file never is (`readsEnvironmentFile`, #43).
  */
-export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths()): boolean {
+// The resolver follows `platform`: on win32 a name the folder does not list (an 8.3 `ENV~1`) goes to realpathSync.native, which expands it.
+export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform)): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command)) return false;
 	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !readsLinkedEnviron(cwd, command, fsr);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
@@ -82,8 +87,8 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 	return !parts.some((part) => readsLinkedEnviron(cwd, part, fsr));
 }
 
-/** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not). */
-const READS_FILES = /^(cat|type|head|tail|grep|rg|wc)$/i;
+/** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
+const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -92,7 +97,84 @@ const READS_FILES = /^(cat|type|head|tail|grep|rg|wc)$/i;
 function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
 	const words = shellWords(part);
 	if (recursiveEnvironReader(cwd, words, fsr) !== undefined) return true;
-	return !!cwd && READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined;
+	if (!cwd || !readsFileOperands(words)) return false;
+	return (READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined) || readerLinkHits(cwd, words, fsr).length > 0;
+}
+
+/** `git show` and `git diff --no-index` print the files they name, as a reader does (crew#221 review). */
+const gitPrintsFiles = (words: string[], name = words[0]) => name === "git" && (words[1] === "show" || (words[1] === "diff" && words.includes("--no-index")));
+
+/**
+ * Whether `words` (a simple command) read the files they name: a `READS_FILES` reader, `git show` or `git diff --no-index`. On win32
+ * and darwin, whose file systems ignore case by default, `Cat` runs `cat`, so the name is matched without case (and `.exe` dropped) for
+ * these checks; it still never counts as read-only (`READ_ONLY` keeps case).
+ */
+export function readsFileOperands(words: string[], platform: NodeJS.Platform = process.platform): boolean {
+	const name = platform === "win32" || platform === "darwin" ? commandName(words[0] ?? "") : (words[0] ?? "");
+	return READS_FILES.test(name) || gitPrintsFiles(words, name);
+}
+
+/** A credential file by its last path segment: `.env`, `.env.<anything>`, `.envrc` (direnv) or `.npmrc`, in any case; not `process.env` or `foo.env`. */
+const isCredentialName = (rel: string) => /^(\.env(\..*)?|\.envrc|\.npmrc)$/i.test((rel.split("/").pop() ?? "").replace(/[. ]+$/, "") || ".");
+
+/**
+ * A reader's file operands: every word after the command (after `git show` or `git diff`) but, for `grep` and `rg`, the search pattern, which is the first word that is
+ * not an option unless `-e`, `--regexp`, `-f` or `--file` gives the pattern (as `recursiveStarts` reads it); `-e`/`--regexp` values are
+ * patterns too. A `-f` value is a file and stays an operand.
+ */
+function fileOperands(words: string[]): string[] {
+	const [name = "", ...rest] = words;
+	// `git show REV:PATH` names PATH in the tree: the part after the first `:` is an operand too.
+	if (gitPrintsFiles(words)) return rest.slice(1).flatMap((w) => (w.includes(":") && !w.startsWith("-") ? [w, w.slice(w.indexOf(":") + 1)] : [w]));
+	if (!/^(grep|rg)$/i.test(name)) return rest;
+	let patternGiven = rest.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
+	const out: string[] = [];
+	for (let i = 0; i < rest.length; i++) {
+		const w = rest[i];
+		if (/^-[^-]*e$/.test(w) || w === "--regexp") i++;
+		else if (/^-[^-]*e./.test(w) || w.startsWith("--regexp=")) continue;
+		else if (!patternGiven && !w.startsWith("-")) patternGiven = true;
+		else out.push(w);
+	}
+	return out;
+}
+/** Env templates with no secrets, read-only when they are a regular file with one hard link, on a path with no link (`cat .env.example`). */
+const ENV_TEMPLATES = new Set([".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults"]);
+const isEnvTemplate = (cwd: string, rel: string, noLink: boolean) => {
+	if (!noLink || !ENV_TEMPLATES.has(rel.split("/").pop() ?? "")) return false;
+	try {
+		const st = lstatSync(join(cwd, rel));
+		return st.isFile() && st.nlink === 1; // a hard link may be `.env` itself
+	} catch {
+		return false; // missing or unreadable: still a credential name (fails closed)
+	}
+};
+
+/**
+ * A reader's file operands (`fileOperands` of `words`, the command word first; globs expanded, a plain word without `.` or `/`
+ * included) resolved through every link: one whose basename, as given or where it leads, is a credential file (`isCredentialName`; a
+ * regular-file template such as `.env.example` is not), or that leads through a link outside the project or to a Tier 2 path. A word
+ * with no link keeps its rules: `cat package.json` stays read-only, and a person may still read `../x` (crew roles get the outside
+ * check). A glob or a resolver over its budget counts (crew#221 review).
+ */
+export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths()): string[] {
+	const hits = new Set<string>();
+	try {
+		for (const v of fileOperands(words).flatMap(wordValues)) {
+			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
+				const [given, ...real] = candidatePaths(cwd, p, fsr);
+				const noLink = real.every((c) => c.rel === given.rel);
+				const credential = [given, ...real].some((c) => !c.outside && isCredentialName(c.rel));
+				if (credential && !isEnvTemplate(cwd, given.rel, noLink)) hits.add(`${v} (a credential file)`);
+				else if (given.outside || noLink) continue;
+				else if (real.some((c) => c.outside)) hits.add(`${v} (a link that leads outside the project)`);
+				else if (isTier2Path(cwd, p, [], fsr)) hits.add(`${v} (a link to a Tier 2 path)`);
+			}
+		}
+	} catch {
+		hits.add(`${words.slice(1).join(" ")} (too large to check)`);
+	}
+	return [...hits];
 }
 
 /**
@@ -187,12 +269,15 @@ function isProjectRoot(cwd: string, target: string, platform: NodeJS.Platform): 
 	return platform === "win32" ? win(target) === win(cwd) : target === cwd;
 }
 
-/** `command` with the text inside single quotes, which the shell keeps literal, as `_`. */
-function blankSingleQuoted(command: string): string {
+/**
+ * `command` with quoted text as `_`: single quotes keep everything literal; inside double quotes only `$`, backticks and `\` are not,
+ * and the callers refuse those first (`readOnlyParts` for bash, SHELL_SYNTAX on the whole command otherwise).
+ */
+function blankQuoted(command: string): string {
 	let out = "";
 	let quote = "";
 	for (const c of command) {
-		if (quote === "'" && c !== "'") {
+		if (quote && c !== quote) {
 			out += "_";
 			continue;
 		}
@@ -211,8 +296,9 @@ function readOnlyParts(command: string): string[] | undefined {
 	let quote = "";
 	for (let i = 0; i < command.length; i++) {
 		const c = command[i];
-		// Rejected inside double quotes too, where `$` and backticks still run; single quotes keep everything literal.
-		if (quote !== "'" && /[\r\n<>`$(){}\\]/.test(c)) return undefined;
+		// `$`, backticks and `\` are rejected inside double quotes too, where they still work; single quotes keep everything literal.
+		if (quote !== "'" && /[\r\n`$\\]/.test(c)) return undefined;
+		if (!quote && /[<>(){}]/.test(c)) return undefined;
 		if (quote) {
 			if (c === quote) quote = "";
 		} else if (c === "'" || c === '"') quote = c;
@@ -232,17 +318,34 @@ function readOnlyParts(command: string): string[] | undefined {
 
 /** True only for a single, plainly read-only command with no shell syntax or writing options. */
 function isSingleReadOnly(command: string): boolean {
-	if (SHELL_SYNTAX.test(blankSingleQuoted(command))) return false;
+	if (SHELL_SYNTAX.test(blankQuoted(command))) return false;
 	// `printf -v NAME` sets a shell variable that later parts use (`printf -v PATH bin; ls` runs ./bin/ls). The other READ_ONLY
 	// commands change no shell state, and a part that starts with `NAME=value` or a builtin such as `export` never matches READ_ONLY.
-	if (/^\s*printf\s/i.test(command) && shellWords(command).some((w) => /^-[^-]*v/.test(w))) return false;
+	if (/^\s*printf\s/.test(command) && shellWords(command).some((w) => /^-[^-]*v/.test(w))) return false;
 	// `rg -z` (`--search-zip`, or `z` among short flags) runs a decompressor program on each file.
-	if (/^\s*rg\s/i.test(command) && shellWords(command).some((w) => w === "--search-zip" || /^-[^-]*z/.test(w))) return false;
+	if (/^\s*rg\s/.test(command) && shellWords(command).some((w) => w === "--search-zip" || /^-[^-]*z/.test(w))) return false;
 	// Also with quotes dropped, as the program gets it: `git diff '--output=package.json'` writes the file.
-	if ([command, shellWords(command).join(" ")].some((c) => WRITING_OPTIONS.test(c) || abbreviatesRunsProgram(c))) return false;
-	if (/^\s*git\s+branch\b/i.test(command)) return GIT_BRANCH_LIST.test(command);
-	if (/^\s*git\s+remote\b/i.test(command)) return GIT_REMOTE_LIST.test(command);
+	const writes = (c: string) => WRITING_OPTIONS.test(c) || (RUNS_C.test(c) && !C_IS_FORMAT.test(command)) || abbreviatesRunsProgram(c);
+	if ([command, shellWords(command).join(" ")].some(writes)) return false;
+	if (/^\s*xxd\s/.test(command) && xxdWrites(shellWords(command).slice(1))) return false;
+	if (/^\s*git\s+branch\b/.test(command)) return GIT_BRANCH_LIST.test(command);
+	if (/^\s*git\s+remote\b/.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
+}
+
+/**
+ * Whether xxd's words revert (`-r`) or name a second file, which xxd writes. xxd reads `--x` as `-x` and an option by its start
+ * (`-revert`), and stops reading options at the first file: every word after it is a file too. A value option's value is skipped.
+ */
+function xxdWrites(args: string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a === "--") return args.length - i - 1 > 1;
+		if (a === "-" || !a.startsWith("-")) return args.length - i > 1;
+		if (/^--?r/i.test(a)) return true; // also `-R` (colour, takes a value): refused rather than parsed
+		if (/^--?(c|cols|g|groupsize|l|len|n|name|s|seek)$/.test(a)) i++; // `-o` never gets here: WRITING_OPTIONS refuses it
+	}
+	return false;
 }
 
 /**
@@ -591,12 +694,12 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
  * `--output=package.json` and wildcards (`extensions/*.ts`, expanded against the project).
  * Paths outside the project count, and a path built from a variable (`$PWD/x`) cannot be checked,
- * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra). `2>&1` and
- * `2>/dev/null` (HARMLESS_REDIRECT) name no path.
+ * so it is reported too: the gate asks rather than guesses. `extraGlobs`: crew's Tier 2 changes (Tier2Extra). `bash`: for the bash tool
+ * only, `2>&1`, `2>/dev/null` and `>/dev/null` (HARMLESS_REDIRECT) name no path; PowerShell writes `<drive>:\dev\null` (crew#221 review).
  */
-export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths()): string[] {
+export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths(), bash = false): string[] {
 	const matcher = tier2Matcher(cwd, extraGlobs, fsr);
-	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, c.replace(HARMLESS_REDIRECT, " "), matcher, false, crew, fsr)))];
+	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, harmlessDropped(c, bash), matcher, false, crew, fsr)))];
 }
 
 /**
@@ -611,11 +714,16 @@ function scannedForms(command: string): string[] {
 /**
  * Paths a command names outside the project (`..`, `/etc/x`, `~`, a symlink that points out, also as an attached option
  * value: `-f/etc/x`), and what cannot be checked (`~user`, `~+`). A `cd` with no target goes to `~`. For crew roles even a
- * read-only command that names one is not allowed outright: it asks. `2>/dev/null` (HARMLESS_REDIRECT) names no path (#42).
+ * read-only command that names one is not allowed outright: it asks. `bash`: for the bash tool only, `2>/dev/null` and `>/dev/null`
+ * (HARMLESS_REDIRECT) name no path (#42).
  */
-export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths()): string[] {
-	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, c.replace(HARMLESS_REDIRECT, " "), fsr)))];
+export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths(), bash = false): string[] {
+	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, harmlessDropped(c, bash), fsr)))];
 }
+
+/** PowerShell's `2>$null` and `>$null` (`$null` in any case): output thrown away, no file. */
+const POWERSHELL_HARMLESS = /(?<=[ \t])2?>[ \t]*\$null(?=[ \t\n;&|]|$)/gi;
+const harmlessDropped = (command: string, bash: boolean) => command.replace(bash ? HARMLESS_REDIRECT : POWERSHELL_HARMLESS, " ");
 
 function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): string[] {
 	const outside = (p: string) => {
@@ -1457,6 +1565,25 @@ export function readsEnvironment(command: string): boolean {
 	} catch {
 		return true;
 	}
+}
+
+/**
+ * A command that only prints the environment (crew#221 review): `printenv`; `env` with no command after it; `set` with no word after
+ * it; `export` or `declare -x`/`-p` with options only; or one that names a process's environment file. The gate refuses these before any
+ * grant. The wider `readsEnvironment` (`env CI=1 npm test` counts) runs after the grants, so a person can still grant such a command.
+ */
+export function printsEnvironment(command: string): boolean {
+	if (readsEnvironmentFile(command)) return true;
+	return shellSegments(command).some((words) => {
+		const ci = commandIndex(words);
+		if (ci >= words.length) return words.some((w) => commandName(w) === "env");
+		const [name, rest] = [commandName(words[ci]), words.slice(ci + 1)];
+		const optionsOnly = rest.every((w) => w.startsWith("-"));
+		if (name === "printenv") return true;
+		if (name === "set") return rest.length === 0;
+		if (name === "export") return optionsOnly;
+		return (name === "declare" || name === "typeset") && optionsOnly && rest.some((w) => /^-[^-]*[xp]/.test(w));
+	});
 }
 
 /**

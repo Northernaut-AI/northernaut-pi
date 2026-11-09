@@ -84,7 +84,7 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	symlinkSync(proj, join(proj, "root-link"), "junction");
 	const slash = proj.replace(/\\/g, "/");
 	for (const cmd of ["cd . && cat package.json", "ls && head -5 package.json | wc -l", "git status; git diff --stat", `cd "${slash}" && ls && cat package.json`, `cd '${slash}' && git status`, `cd '${proj}' && git status`, "cd ./ && ls", "cd '.' && ls",
-		"node --version 2>&1 | head -1", "git log 2>/dev/null | head", "git log 2> /dev/null", "cat README.md | grep -i set", "git status || git log", "ls ; ls", "echo 'a && b' && ls", "echo '$(rm x) `rm y` > z' | cat", "grep 'a|b' x"]) {
+		"node --version 2>&1 | head -1", "git log 2>/dev/null | head", "git log 2> /dev/null", "cat README.md | grep -i set", "git status || git log", "ls ; ls", "echo 'a && b' && ls", "echo '$(rm x) `rm y` > z' | cat", "grep 'a|b' x", "echo \"a && b\" && ls", "echo \"a; b | c > d\" && ls", "cat a >/dev/null", "git log > /dev/null 2>&1"]) {
 		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd, proj, true), true));
 	}
 	test('read-only: cd "C:/Users/A B/dev/x" && ls && cat package.json, with that folder as the project (Windows forward-slash form)', () => {
@@ -104,8 +104,8 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	for (const t of ["@", "@.", '"@"', `@${proj}`, `file://${proj}`, `"file://${proj}"`, "~", `~${proj}`, "-", "'-'", "*", "'*'", "[.]", "'$PWD'", "''", `'${proj}/'`, `'${proj}/.'`, `'${proj}/sub/..'`, `'${proj}é'`, `'${proj}.'`, `'${proj} '`, "sub/..", "'./.'", "'.//'", "root-link"]) {
 		test(`cd ${t} is not the project root`, () => assert.equal(isReadOnly(`cd ${t} && git status`, proj, true), false));
 	}
-	// Inside double quotes an operator is literal too, but `$` and backticks run, so double-quoted syntax still fails (fails closed).
-	for (const cmd of ["echo \"a && b\" && ls", "echo \"a'b\" $(x) 'c'", "echo \"it's\" `rm x`", "cat package.json > x", "cd .. && cat y", "cat a && rm b", "echo $(cat package.json)", "echo \"$(cat x)\" && ls", "cat a & ls", "ls &", "ls |& cat", "cat < /etc/passwd", "cat a 2> err.txt", "cat a 2>&2", "cat a >> b", "cat a >/dev/null", "cat <<EOF", "(cd . && ls)", "{ ls; }",
+	// Inside double quotes an operator is literal, but `$`, backticks and `\` are not, so those still fail (crew#221).
+	for (const cmd of ["echo \"a\\b\" && ls", "echo \"${HOME}\"", "echo \"a'b\" $(x) 'c'", "echo \"it's\" `rm x`", "cat package.json > x", "cd .. && cat y", "cat a && rm b", "echo $(cat package.json)", "echo \"$(cat x)\" && ls", "cat a & ls", "ls &", "ls |& cat", "cat < /etc/passwd", "cat a 2> err.txt", "cat a 2>&2", "cat a >> b", "cat a >/dev/null2", "cat a >>/dev/null", "cat a 1>/dev/null", "cat a&>/dev/null", "cat <<EOF", "(cd . && ls)", "{ ls; }",
 		"ls && ", "&& ls", "ls;", "ls ;; ls", "cd && ls", "cd ~ && ls", "cd ~/x && ls", "cd - && ls", "cd -P . && ls", "cd a b && ls", "cd ../x && ls", "cd /etc && ls", "cd s* && ls", "cd link && ls", "cd sub && cat inner/x", "cd sub && cat ../../y", "cd sub && cat ../package.json",
 		"cd sub && ls", "cd sub && git status", "cd src && cat x", "cd sub && cd .. && cat package.json", "cd sub; git status",
 		"echo \"unclosed && ls", "cd . && env", "pushd . && ls", "ls `pwd`", "ls && cat a\\b", "ls\ncat x", "ls 2>&1& cat x", "git diff && git branch -D x"]) {
@@ -122,16 +122,18 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	for (const cmd of ["printf '%s\\n' a && cat b", "grep -v x a", "ls -v", "printf -- '%s' x", "cat a | grep -v b"]) {
 		test(`still read-only: ${JSON.stringify(cmd)}`, () => assert.equal(isReadOnly(cmd, proj, true), true));
 	}
-	test("tier2PathsInCommand: 2>/dev/null and 2>&1 name no path; a real Tier 2 path next to them still counts", () => {
-		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>/dev/null"), []);
-		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>&1 | tail -5"), []);
-		assert.deepEqual(tier2PathsInCommand(proj, "sed -i s/a/b/ package.json 2>/dev/null"), ["package.json"]);
-		assert.ok(tier2PathsInCommand(proj, "npm test >/dev/null").length > 0, ">/dev/null is not one of them");
+	test("tier2PathsInCommand: 2>/dev/null, >/dev/null and 2>&1 name no path; a real Tier 2 path next to them still counts", () => {
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>/dev/null", [], false, undefined, true), []);
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test 2>&1 | tail -5", [], false, undefined, true), []);
+		assert.deepEqual(tier2PathsInCommand(proj, "sed -i s/a/b/ package.json 2>/dev/null", [], false, undefined, true), ["package.json"]);
+		assert.deepEqual(tier2PathsInCommand(proj, "npm test >/dev/null", [], false, undefined, true), [], "crew#221");
+		assert.deepEqual(tier2PathsInCommand(proj, "cat a > /dev/null >package.json", [], false, undefined, true), ["package.json"]);
 	});
-	test("2>/dev/null names no outside path; /dev/null as a word still does", () => {
-		assert.deepEqual(outsidePathsInCommand(proj, "git log 2>/dev/null | head"), []);
+	test("2>/dev/null and >/dev/null name no outside path; /dev/null as a word, or after >>, still does", () => {
+		assert.deepEqual(outsidePathsInCommand(proj, "git log 2>/dev/null | head", undefined, true), []);
 		assert.ok(outsidePathsInCommand(proj, "cat /dev/null").length > 0);
-		assert.ok(outsidePathsInCommand(proj, "git log >/dev/null").length > 0);
+		assert.deepEqual(outsidePathsInCommand(proj, "git log >/dev/null", undefined, true), [], "crew#221");
+		assert.ok(outsidePathsInCommand(proj, "git log >>/dev/null", undefined, true).length > 0);
 	});
 	test("a word with @, ~, a leading -, file:, a glob, $, non-ASCII, .. or a dot/space segment end is refused even when it equals cwd", () => {
 		for (const root of ["/p/@x", "~p", "~/p", "-p", "/p/file:x", "/p/x*", "/p/[x]", "/p/{x}", "/p/$x", "/p/é", "/p/a/../x", "/p/x.", "/p/x ", "/p/x./y", "/p/x /y"]) {
@@ -170,6 +172,57 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 			assert.equal(isReadOnly(`cat 'a${q}b' && ls`, proj, true), false);
 		});
 	}
+});
+
+describe("isReadOnly: common read-only checks (crew#221)", () => {
+	const proj = mkdtempSync(join(tmpdir(), "gate-221-"));
+	after(() => rmSync(proj, { recursive: true, force: true }));
+	writeFileSync(join(proj, "README.md"), "hi\n");
+	// The two checks a real crew job (j202611081954g293) parked on.
+	const JOB = [`cd "${proj}" && git status --short && tail -c 20 README.md | od -c | tail -3`,
+		`cd "${proj}" && git status --short && echo "--- diff:" && git diff -- README.md && echo "--- tail:" && tail -n 1 README.md && od -c README.md | tail -n 3 && git log --oneline -3 -- README.md`];
+	test("the job's two checks, run in the project: read-only, and they name no outside path; PowerShell stays strict", () => {
+		for (const cmd of JOB) {
+			assert.equal(isReadOnly(cmd, proj, true), true, cmd);
+			assert.deepEqual(outsidePathsInCommand(proj, cmd), [], cmd);
+			assert.equal(isReadOnly(cmd, proj), false, `powershell: ${cmd}`);
+		}
+		assert.equal(isReadOnly("od -c README.md", proj), true, "one plain command in PowerShell, as cat");
+	});
+	test("od, hexdump and xxd read; -c is a count or a format for head, tail, wc, od, hexdump and xxd only", () => {
+		for (const cmd of ["od -c README.md", "od -An -tx1 README.md", "hexdump -C README.md", "hexdump -c README.md | head", "xxd README.md", "xxd -l 16 README.md", "xxd -c 8 -g 1 README.md", "xxd -s 4 -len 8 README.md", "xxd -p README.md",
+			"cat README.md | xxd", "cat README.md | xxd -","head -c 5 README.md", "tail -c 20 README.md", "wc -c README.md"]) {
+			assert.equal(isReadOnly(cmd, proj, true), true, cmd);
+		}
+		for (const cmd of ["git -c core.pager=x log", "sh -c ls", "ls -c && od -c README.md"]) assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+	});
+	test("xxd that reverts or names a second file (which it writes): not read-only", () => {
+		for (const cmd of ["xxd -r a b", "xxd -r a", "xxd -revert a", "xxd --revert a", "xxd -rp a", "xxd '-r' a", "xxd -R always a", "xxd a b", "xxd -l 16 a b", "xxd a -r", "xxd -- a b", "xxd -o 4 a", "cat a | xxd -r - b", "xxd -seekX 5 a", "xxd - b", "cat a | xxd - b"]) {
+			assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+			assert.equal(isReadOnly(cmd, proj), false, `powershell: ${cmd}`);
+		}
+	});
+	test("echo and printf with literal arguments, in single or double quotes; $, backticks, \\, redirection and printf -v are not", () => {
+		for (const cmd of ['echo "--- diff:"', "echo 'x' \"y\" z", "printf '%s\\n' \"a b\"", 'echo "a; b | c > d" && ls', 'git status >/dev/null && echo "ok"']) assert.equal(isReadOnly(cmd, proj, true), true, cmd);
+		for (const cmd of ['echo "$HOME"', 'echo "${HOME}"', 'echo "`id`"', "echo $HOME", 'printf "a\\n"', "printf -v x y", "echo x > out.txt", "echo x >> out.txt", 'echo "x" >/dev/nullx', "echo x 1>&2"]) {
+			assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+		}
+	});
+	test("command words match in case on every platform: HEAD (libwww-perl, sends a request) is not head (crew#221 review)", () => {
+		for (const platform of ["linux", "darwin", "win32"] as NodeJS.Platform[]) {
+			for (const cmd of ["HEAD https://example.com/", "HEAD -c 5 README.md", "Cat README.md", "OD -c README.md", "XXD README.md", "Ls", "GIT status", "git STATUS", "Git log", "ECHO x", "ls && TAIL -c 5 README.md"]) {
+				assert.equal(isReadOnly(cmd, proj, true, platform), false, `${platform}: ${cmd}`);
+				assert.equal(isReadOnly(cmd, proj, false, platform), false, `${platform} powershell: ${cmd}`);
+			}
+			assert.equal(isReadOnly("head -c 5 README.md", proj, true, platform), true, platform);
+		}
+	});
+	test("a pipe of read-only parts is read-only; tee, a program or a redirection to a file in it is not", () => {
+		for (const cmd of ["cat README.md | od -c | tail -3", "git log | head -5 | wc -l", "od -c README.md 2>/dev/null | tail -3"]) assert.equal(isReadOnly(cmd, proj, true), true, cmd);
+		for (const cmd of ["cat a | tee b", "cat a | tee", "git log | tee -a log.txt | head", "od -c a | sh", "cat a | od -c > b", "ls | xargs cat", "cat a | node x.js", 'echo "é" | od -c']) {
+			assert.equal(isReadOnly(cmd, proj, true), false, cmd);
+		}
+	});
 });
 
 describe("Tier 2 paths", () => {
