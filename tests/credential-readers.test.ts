@@ -127,7 +127,7 @@ describe("the gate: a credential printer never reaches Jev (#52)", () => {
 describe("a recursive read that reaches a credential file in the project (#48)", () => {
 	const d = mkdtempSync(join(tmpdir(), "gate-cred-walk-"));
 	after(() => rmSync(d, { recursive: true, force: true }));
-	for (const f of ["src/b", "sub/deep", "tpl", "npm", "rc", "clean", "fol", "links"]) mkdirSync(join(d, f), { recursive: true });
+	for (const f of [".git", "src/b", "sub/deep", "tpl", "npm", "rc", "clean", "fol", "links"]) mkdirSync(join(d, f), { recursive: true });
 	for (const f of ["src/a.ts", "src/b/c.ts", "tpl/x.ts", "clean/x.ts"]) writeFileSync(join(d, f), "KEY=src\n");
 	for (const f of [".env", "sub/deep/.env.local", "npm/.npmrc", "rc/.envrc"]) writeFileSync(join(d, f), "FAKE=1\n");
 	writeFileSync(join(d, "tpl/.env.example"), "FAKE=\n");
@@ -235,14 +235,16 @@ describe("the credential walk skips node_modules, .git and other tool folders (#
 	});
 });
 
-/** #48 fix round: a `!` line in an ignore file makes plain rg and ag read a dotfile; only such a negation makes them count. */
-describe("plain rg and ag reach a credential file an ignore-file negation lets in (#48)", () => {
+/** #48 fix round: a `!` line in an ignore file makes plain rg and ag read a dotfile. Plain rg and ag do not walk: only the ignore files from
+ * the start folder up to the git root are read. */
+describe("plain rg and ag count when an ignore file from the start up to the git root lets a credential file in (#48)", () => {
 	const n = mkdtempSync(join(tmpdir(), "gate-cred-neg-"));
 	after(() => rmSync(n, { recursive: true, force: true }));
-	for (const f of ["src", "sub/deep", "npm"]) mkdirSync(join(n, f), { recursive: true });
+	for (const f of [".git", "src", "sub/deep", "npm"]) mkdirSync(join(n, f), { recursive: true });
 	for (const f of [".env", "sub/deep/.env.local", "npm/.npmrc"]) writeFileSync(join(n, f), "FAKE=1\n");
 	writeFileSync(join(n, "src/a.ts"), "foo\n");
-	const reach = (c: string) => recursiveCredentialRead(n, shellWords(c), new RealPaths(500));
+	const reach = (c: string, cwd = n) => recursiveCredentialRead(cwd, shellWords(c), new RealPaths(500));
+	const LETS = /\(lets in a credential file\)$/;
 	const withFile = (f: string, text: string, fn: () => void) => {
 		writeFileSync(join(n, f), text);
 		try {
@@ -252,23 +254,48 @@ describe("plain rg and ag reach a credential file an ignore-file negation lets i
 		}
 	};
 	test("no negation: plain rg and ag reach none and stay as before", () => {
-		withFile(".gitignore", "node_modules\n.env\n!src\n# !.env in a comment\n", () => {
+		withFile(".gitignore", "node_modules\n.env\n!src\n!.env.example\n# !.env in a comment\n", () => {
 			for (const c of ["rg foo .", "rg foo", "ag foo", "rg foo sub"]) assert.equal(reach(c), undefined, c);
 			assert.equal(isReadOnly("rg foo .", n, true, process.platform, undefined, true), true);
 		});
 	});
-	test("a negation that names a credential file: plain rg and ag reach it, and it is not read-only for a crew role", () => {
+	test("a negation that names a credential file in the start, a folder above it or the git root: counts; a person keeps today's rule", () => {
 		withFile(".gitignore", ".env\n!.env\n", () => {
-			for (const c of ["rg foo .", "ag foo", "rg foo"]) assert.equal(reach(c), ".env", c);
+			for (const c of ["rg foo .", "ag foo", "rg foo"]) assert.equal(reach(c), ".gitignore (lets in a credential file)", c);
+			assert.match(reach("rg foo deep", join(n, "sub")) ?? "", LETS, "the git root above the start, from a cwd below it");
 			assert.equal(isReadOnly("rg foo .", n, true, process.platform, undefined, true), false);
 			assert.equal(isReadOnly("rg foo .", n, true), true, "a person keeps today's rule");
 		});
-		withFile("sub/.ignore", "!*.env*\n", () => assert.equal(reach("rg foo sub"), "sub/deep/.env.local"));
-		withFile("npm/.rgignore", "!/.npmrc\n", () => assert.equal(reach("rg foo npm"), "npm/.npmrc"));
-		withFile(".rgignore", "!**/.env.local\n", () => assert.equal(reach("rg foo"), "sub/deep/.env.local"));
+		withFile("sub/.ignore", "!*.env*\n", () => {
+			assert.match(reach("rg foo sub") ?? "", LETS);
+			assert.match(reach("rg foo sub/deep") ?? "", LETS, "a folder between the start and the git root");
+		});
+		withFile("npm/.rgignore", "!/.npmrc\n", () => assert.match(reach("rg foo npm") ?? "", LETS));
+		withFile(".rgignore", "!**/.env.local\n", () => assert.match(reach("rg foo") ?? "", LETS));
+	});
+	test("a negation deeper below the start is not seen by plain rg (no walk); the hidden forms still walk", () => {
+		withFile("sub/.gitignore", "!.env.local\n", () => {
+			assert.equal(reach("rg foo ."), undefined);
+			assert.equal(reach("rg --hidden foo ."), ".env");
+		});
 	});
 	test("rg with a positive glob keeps its own rule: the glob decides", () => {
 		withFile(".gitignore", "!.env\n", () => assert.equal(reach("rg -g *.ts foo"), undefined));
+	});
+	test("crew role: in a tree of 600 folders with no negation `rg foo .` stays read-only; a root `!.env` still counts", async () => {
+		const big = mkdtempSync(join(tmpdir(), "gate-cred-rg600-"));
+		try {
+			mkdirSync(join(big, ".git"));
+			for (let i = 0; i < 600; i++) mkdirSync(join(big, `d${i}`));
+			writeFileSync(join(big, ".env"), "FAKE=1\n");
+			writeFileSync(join(big, ".gitignore"), ".env\n");
+			assert.deepEqual(await gateWith("rg foo .", { CREW_ROLE: "worker" }, {}, big), { verdict: undefined, asked: [] });
+			writeFileSync(join(big, ".gitignore"), ".env\n!.env\n");
+			const { verdict, asked } = await gateWith("rg foo .", { CREW_ROLE: "worker" }, { rating: 0 }, big);
+			assert.deepEqual([verdict?.block, asked], [true, []]);
+		} finally {
+			rmSync(big, { recursive: true, force: true });
+		}
 	});
 });
 
@@ -277,6 +304,7 @@ describe("long-option starts count as getopt reads them (#43, #48)", () => {
 	const a = mkdtempSync(join(tmpdir(), "gate-cred-abbr-"));
 	after(() => rmSync(a, { recursive: true, force: true }));
 	mkdirSync(join(a, "src"));
+	mkdirSync(join(a, ".git"));
 	writeFileSync(join(a, "src/x.ts"), "foo\n");
 	writeFileSync(join(a, ".env"), "FAKE=1\n");
 	const reach = (c: string) => recursiveCredentialRead(a, shellWords(c), new RealPaths(500));

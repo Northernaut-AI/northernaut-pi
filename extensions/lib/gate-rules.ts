@@ -277,6 +277,33 @@ const fnmatch = (glob: string, name: string) => new RegExp(`^${glob.replace(/[.+
 const WALK_SKIP = new Set(["node_modules", ".git", "vendor", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", ".turbo", "coverage", ".cache"]);
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
+const CREDENTIAL_SAMPLES = [".env", ".env.local", ".envrc", ".npmrc"];
+
+/**
+ * For plain rg and ag (#48): an ignore file (`IGNORE_FILES`) in start folder `top`, or in a folder above it up to the git root (the first
+ * with a `.git`, else `/`), whose `!` line may let in a credential file (its last segment matches `.env`, `.env.local`, `.envrc` or `.npmrc`:
+ * `!.env`, `!*.env*`, `!/.npmrc`, `!*`); an unreadable one counts. A fixed number of reads, no walk: a negation deeper below the start is
+ * not seen. `unchecked` past 64 folders up.
+ */
+function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | undefined {
+	for (let dir = top, n = 0; n < 64; n++) {
+		const names = fsr.names(dir) ?? [];
+		for (const f of names.filter((x) => IGNORE_FILES.has(x))) {
+			let text: string | undefined;
+			try {
+				text = readFileSync(join(dir, f), "utf8").slice(0, 65_536);
+			} catch {
+				text = undefined; // unreadable: it may let in anything (fails closed)
+			}
+			const lets = (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => l.slice(1).trim().replace(/\/$/, "").split("/").pop() ?? "");
+			if (lets.some((g) => CREDENTIAL_SAMPLES.some((c) => globMatcher(g, true).test(c)))) return `${relative(cwd, join(dir, f)).replace(/\\/g, "/")} (lets in a credential file)`;
+		}
+		const up = dirname(dir);
+		if (names.includes(".git") || up === dir) return undefined;
+		dir = up;
+	}
+	return "unchecked";
+}
 /**
  * Whether one of `words` may be long option `full` of `tool` as getopt_long (and git's parse-options) reads it: `full` itself, a value
  * after `=` allowed, or a start of it that is not exactly another option of the tool (`SEARCH_OPTS`). An ambiguous start counts (fails
@@ -300,8 +327,8 @@ const grepRecurses = (rest: string[]) => hasLong("grep", rest, "--recursive") ||
  * walk cannot finish (a glob, the resolver's budget or GLOB_BUDGET names exceeded). The readers: `grep -r`/`-R` (also `--recursive`,
  * `-d recurse`, each long option by any start getopt takes, `hasLong`), less the files its `--include`/`--exclude` leave out (GNU's rule: the last matching one wins) and
  * the folders `--exclude-dir` skips; `rg` with `--hidden`, `-.`, `-u` (`--no-ignore`), `-uu`/`-uuu` or `--no-ignore*`, and plain `rg` for the files a positive
- * `-g`/`--glob`/`--iglob` names (a glob overrides rg's hidden-file rule); `ag -u`/`--unrestricted`/`--hidden`; plain `rg` and `ag` for a file a
- * `!` line in a `.gitignore`, `.ignore` or `.rgignore` below a start lets in (`!.env`, `!*.env*`; an unreadable one counts); `ack`; `git grep
+ * `-g`/`--glob`/`--iglob` names (a glob overrides rg's hidden-file rule); `ag -u`/`--unrestricted`/`--hidden`; plain `rg` and `ag` only through
+ * `ignoreNegation`, with no walk; `ack`; `git grep
  * --no-index`/`--untracked`/`--no-exclude-standard`. Plain `rg foo .`, `grep -rn foo src` with no credential file in `src` and `git grep
  * foo` (tracked files) read none. A link below a start is followed only by a reader that follows links; one that does not is counted
  * by its name (fails closed). An option the reader does not know adds `.` and every operand to the starts.
@@ -314,8 +341,8 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	const raw = words.slice(gi + 1);
 	const args = searchArgs(words.slice(gi), name);
 	const has = (...names: string[]) => args.opts.some(([n]) => names.includes(n));
-	let reads = (_rel: string, _base: string, _found: string) => true;
-	let plain = false; // plain rg or ag: only a credential file an ignore-file negation lets in counts
+	let reads = (_rel: string, _base: string) => true;
+	let plain = false; // plain rg or ag: no walk, only an ignore-file negation from the start up to the git root counts (`ignoreNegation`)
 	let skipDir = (base: string) => WALK_SKIP.has(base);
 	if (name === "grep") {
 		if (!has("-r", "-R", "--recursive", "--dereference-recursive") && !args.opts.some(([n, v]) => (n === "-d" || n === "--directories") && v === "recurse")
@@ -342,10 +369,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	const follow = name === "grep" ? has("-R") || hasLong("grep", raw, "--dereference-recursive") : has(name === "rg" ? "-L" : name === "ag" ? "-f" : "--follow") || hasLong(name, raw, "--follow");
 	const starts = args.unknown ? [...args.operands, "."] : args.given ? args.operands : args.operands.slice(1);
 	const budget = { left: GLOB_BUDGET };
-	const passed: [string, string, string][] = []; // plain: [rel, base, found] of each credential file it skips unless an ignore file lets it in
-	const ignores: string[] = [];
-	if (plain) reads = (rel, base, found) => (passed.push([rel, base, found]), false);
-	const hit = (dir: string, base: string, rel: string, found: string) => isCredentialName(base) && !isEnvTemplate(dir, base, true) && reads(rel, base, found);
+	const hit = (dir: string, base: string, rel: string) => isCredentialName(base) && !isEnvTemplate(dir, base, true) && reads(rel, base);
 	try {
 		for (const v of starts.length ? starts : ["."]) {
 			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
@@ -353,6 +377,11 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 				if (!fsr.entries(top)) {
 					// A file start: its name as given and where it leads.
 					if ([p, top].some((x) => isCredentialName(x.replace(/\\/g, "/")) && !isEnvTemplate(cwd, p, top === resolve(cwd, p)))) return p;
+					continue;
+				}
+				if (plain) {
+					const lets = ignoreNegation(cwd, top, fsr);
+					if (lets) return lets;
 					continue;
 				}
 				const queue = [top];
@@ -369,31 +398,18 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 						const found = relative(cwd, path).replace(/\\/g, "/");
 						if (e.isSymbolicLink()) {
 							if (!follow) {
-								if (isCredentialName(e.name) && reads(rel, e.name, found)) return found;
+								if (isCredentialName(e.name) && reads(rel, e.name)) return found;
 								continue;
 							}
 							const real = fsr.real(path);
-							if ((isCredentialName(e.name) || isCredentialName(real.replace(/\\/g, "/"))) && reads(rel, e.name, found)) return found;
+							if ((isCredentialName(e.name) || isCredentialName(real.replace(/\\/g, "/"))) && reads(rel, e.name)) return found;
 							if (fsr.entries(real) && !skipDir(e.name)) queue.push(real);
 						} else if (e.isDirectory()) {
 							if (!skipDir(e.name)) queue.push(path);
-						} else if (hit(dir, e.name, rel, found)) return found;
-						else if (plain && IGNORE_FILES.has(e.name)) ignores.push(path);
+						} else if (hit(dir, e.name, rel)) return found;
 					}
 				}
 			}
-		}
-		for (const f of passed.length ? ignores : []) {
-			if (--budget.left < 0) return "unchecked";
-			let text: string | undefined;
-			try {
-				text = readFileSync(f, "utf8").slice(0, 65_536);
-			} catch {
-				text = undefined; // unreadable: it may let in anything (fails closed)
-			}
-			const lets = (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => globMatcher(l.slice(1).trim().replace(/^\/|\/$/g, ""), true));
-			const reached = passed.find(([rel, base]) => lets.some((g) => g.test(base) || g.test(rel)));
-			if (reached) return reached[2];
 		}
 	} catch {
 		return "unchecked"; // too many matches, over the resolver's budget, or a bad grep glob
