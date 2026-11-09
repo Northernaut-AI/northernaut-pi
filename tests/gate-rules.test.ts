@@ -415,7 +415,9 @@ describe("globMatcher: linear time, same meaning", () => {
 		const m = (g: string, p: string) => globMatcher(g).test(p);
 		assert.ok(m("src/*.ts", "src/a.ts") && !m("src/*.ts", "src/x/a.ts"));
 		assert.ok(m("a?c", "abc") && !m("a?c", "a/c"));
-		assert.ok(m("**/x", "a/b/x") && m("**/x", "x") && m("**/.env*", "a/.env.local"));
+		assert.ok(m("**/x", "a/b/x") && m("**/x", "x") && m("**/.env*", "a/.env.local") && m("**/.env*", ".env"));
+		// `**/` is whole folders: a basename must start as the glob says (#49).
+		assert.ok(!m("**/.env*", "process.env") && !m("**/.env*", "src/import.meta.env") && !m("**/package.json", "mypackage.json") && !m("**/auth/**", "oauth/x"));
 		assert.ok(m("SRC/Payments/**", "src/payments/charge.ts"));
 		assert.ok(m("a[1].txt", "a[1].txt") && !m("a[1].txt", "a1.txt"));
 		assert.ok(globMatcher("a[!0-9]", true).test("ab") && !globMatcher("a[!0-9]", true).test("a1"));
@@ -489,4 +491,113 @@ describe("a crew glob that cannot be checked stops the Tier 2 and outside checks
 	test("person: unchanged, the glob is checked as before", () => {
 		assert.deepEqual(tier2PathsInCommand(dir, cmd), []);
 	});
+});
+
+describe("Tier 2 scan reads only the words a known command uses as paths (#49)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-t2ops-")); // no risk-map.yml: the defaults, with `**/.env*` and `package.json`
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const scan = (cmd: string) => tier2PathsInCommand(dir, cmd, [], false, undefined, true);
+	for (const cmd of [
+		'grep -rn "process.env" src | sort',
+		"npm test -- --grep process.env",
+		"rg import.meta.env src | head",
+		// Rule 1: a known command's search pattern and test filter are no path, even when they look like one.
+		"grep -rn .env src",
+		"rg -e .env --regexp=package.json src",
+		"ag .env src",
+		"git log --grep .env",
+		"git grep -n .env -- src",
+		"npm test -- --grep .env",
+		"npx vitest run -t package.json",
+		"node --test --test-name-pattern=.env",
+		// Rule 3: a word that only ends in .env is no .env file, for an unknown command too.
+		"foo process.env import.meta.env",
+	]) {
+		test(`not Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), []));
+	}
+	for (const [cmd, hit] of [
+		["cp x .env", ".env"],
+		["echo x > sub/.env.local", "sub/.env.local"],
+		["mv a package.json", "package.json"],
+		["git checkout -- .env", ".env"],
+		// Rule 2: a command crew does not know keeps every word, option values included.
+		["foo .env", ".env"],
+		["foo --grep .env", ".env"],
+		// Redirection targets always count, and a word read as a path anywhere in the command counts.
+		["grep > .env x f", ".env"],
+		["npm test -- --grep x > package.json", "package.json"],
+		["grep .env x; cat .env > y", ".env"],
+		["grep -e x .env", ".env"],
+		// A pattern that runs a command, and an option that is no search option (`git commit -S` signs), are not dropped.
+		['grep "$(rm .env)" src', "$(rm .env) (built from a variable, cannot be checked)"],
+		["git commit -S package.json -m x", "package.json"],
+		["jest -t -x package.json", "package.json"],
+		// Text a shell runs and `x=` values are read word by word, now that `**/.env*` matches whole folders only.
+		['sh -c "cp x .env"', ".env"],
+		["dd if=x of=package.json", "package.json"],
+	]) {
+		test(`Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), [hit]));
+	}
+	test("a word nested past 4 levels cannot be checked, so it counts", () => {
+		assert.match(scan("foo a=b=c=d=e=f.x").join(), /nested too deep to check/);
+	});
+	test("the edit tool's path check uses the same glob meaning", () => {
+		assert.equal(isTier2Path(dir, "src/process.env"), undefined);
+		assert.equal(isTier2Path(dir, "src/.env.local"), "src/.env.local");
+	});
+});
+
+describe("Tier 2 globs with ** match at depth 0, 1 and 2, in edit/write and in bash (#49 review)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-depth-"));
+	writeFileSync(join(dir, "risk-map.yml"), 'tier2:\n  - "**/*.sql"\n  - "src/**/*.ts"\n  - "**/.env*"\n  - "**/auth/**"\n  - "**/package.json"\n');
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const cases: [string, string[]][] = [
+		["**/*.sql", ["x.sql", "db/001.sql", "a/db/001.sql"]],
+		["src/**/*.ts", ["src/a.ts", "src/b/a.ts", "src/b/c/a.ts"]],
+		["**/.env*", [".env", "a/.env.local", "a/b/.env"]],
+		["**/auth/**", ["auth/x", "a/auth/x", "a/b/auth/x"]],
+		["**/package.json", ["package.json", "a/package.json", "a/b/package.json"]],
+	];
+	for (const [glob, paths] of cases) {
+		for (const p of paths) {
+			test(`${glob}: ${p}`, () => {
+				assert.ok(globMatcher(glob).test(p), "globMatcher");
+				assert.equal(isTier2Path(dir, p), p, "edit/write");
+				assert.deepEqual(tier2PathsInCommand(dir, `cp x ${p}`, [], false, undefined, true), [p], "bash");
+			});
+		}
+	}
+	test("whole folders still: process.env and src/oauth/x are not Tier 2", () => {
+		for (const p of ["process.env", "src/process.env", "src/oauth/x", "mypackage.json", "src/a.js"]) {
+			assert.equal(isTier2Path(dir, p), undefined, p);
+			assert.deepEqual(tier2PathsInCommand(dir, `cp x ${p}`, [], false, undefined, true), [], p);
+		}
+	});
+});
+
+describe("Tier 2 scan reads a writer's target in every form (#49 review 2)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-targets-")); // the default Tier 2 list
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const scan = (cmd: string) => tier2PathsInCommand(dir, cmd, [], false, undefined, true);
+	for (const [cmd, hit] of [
+		// An attached short-option value.
+		["cp -t.github/workflows x.yml", ".github/workflows"],
+		["install -Dt.github/workflows x.yml", ".github/workflows"],
+		["tar -cf.env x", ".env"],
+		["sort -o.env x", ".env"],
+		['git grep -O"cp x .env" K', ".env"],
+		// `-t` is cp's, mv's, install's and ln's target folder.
+		["cp -t .github/workflows x.yml", ".github/workflows"],
+		["mv -t .github x", ".github"],
+		// A Tier 2 folder itself as the target.
+		["cp x .github", ".github"],
+		["mv a .github/", ".github"],
+		["cp x migrations/", "migrations"],
+	]) {
+		test(`Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), [hit]));
+	}
+	for (const cmd of ['gh pr create -t "edit .github/workflows" -b x', 'git tag -a v1 -t "see package.json"', "grep -rnI --exclude-dir=node_modules process.env src", "rg -C2 -i import.meta.env src", "cp -rn src/a.ts src/b.ts"]) {
+		test(`not Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), []));
+	}
+	test("the edit tool: a Tier 2 folder itself is Tier 2", () => assert.equal(isTier2Path(dir, ".github"), ".github"));
 });

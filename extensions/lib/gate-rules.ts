@@ -46,7 +46,7 @@ const abbreviatesRunsProgram = (command: string) =>
 	});
 /** Command words match in case on every platform, as on Linux and macOS (`HEAD` is libwww-perl's, not `head`); on Windows a case variant is refused, which fails closed. */
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
@@ -88,7 +88,7 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
-const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/;
+const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|grep|rg|wc)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -328,10 +328,17 @@ function isSingleReadOnly(command: string): boolean {
 	const writes = (c: string) => WRITING_OPTIONS.test(c) || (RUNS_C.test(c) && !C_IS_FORMAT.test(command)) || abbreviatesRunsProgram(c);
 	if ([command, shellWords(command).join(" ")].some(writes)) return false;
 	if (/^\s*xxd\s/.test(command) && xxdWrites(shellWords(command).slice(1))) return false;
+	// sort writes (`-o`, `--output`), runs a program (`--compress-program`) and takes long options by any start: only plain flags and a
+	// key or separator, attached or as the next word, are read-only (#49).
+	if (/^\s*sort(\s|$)/.test(command) && sortRuns(shellWords(command).slice(1))) return false;
 	if (/^\s*git\s+branch\b/.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
 }
+
+/** Whether sort's words hold an option that is not a plain flag or a `-k`/`-t` value (attached, or the next word when it starts with no `-`). */
+const sortRuns = (args: string[]) =>
+	args.some((w, k) => w.startsWith("-") && !/^-([bdfghiMmnRrsuVz]+|k[\w.,]+|t.)$/.test(w) && !(/^-[kt]$/.test(w) && /^[^-]/.test(args[k + 1] ?? "")));
 
 /**
  * Whether xxd's words revert (`-r`) or name a second file, which xxd writes. xxd reads `--x` as `-x` and an option by its start
@@ -406,12 +413,13 @@ export const DEFAULT_TIER2 = [
 const ALWAYS_TIER2 = ["risk-map.yml", ".pi/**", "**/product-pack.yml"];
 
 /** A glob token: `**` any text, `*` any text but `/`, `?` one character but `/`, a `[...]` class, or one literal character. */
-type GlobToken = { any: true } | { star: true } | { one: true } | { cls: RegExp } | { ch: string };
+type GlobToken = { skip: true } | { any: true } | { star: true } | { one: true } | { cls: RegExp } | { ch: string };
 
 /**
  * Matches a glob, case-insensitive, in time linear in glob x path: a set of positions moves along the path, so nothing
- * backtracks and no glob can stall the gate. Tier 2 syntax: `**` (a `/` after it is part of it), `*`, `?`, and `[` as a
- * literal. `classes`: `[...]` is a character class, as bash reads it.
+ * backtracks and no glob can stall the gate. Tier 2 syntax: `**`, `*`, `?`, and `[` as a literal. `**\/` at the start or after a `/`
+ * is zero or more whole folders, so `**\/.env*` matches `.env` and `a/.env.local`, not `process.env` (#49). `classes`: `[...]` is a
+ * character class, as bash reads it.
  */
 export function globMatcher(glob: string, classes = false): { test(path: string): boolean } {
 	const toks: GlobToken[] = [];
@@ -419,9 +427,11 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 		const c = glob[i];
 		const close = classes && c === "[" ? glob.indexOf("]", i + 2) : -1;
 		if (c === "*" && glob[i + 1] === "*") {
-			toks.push({ any: true });
+			const start = i === 0 || glob[i - 1] === "/";
 			while (glob[i + 1] === "*") i++;
-			if (glob[i + 1] === "/") i++;
+			// `**\/` as a whole segment: any text and its `/`, or nothing; `skip` matches no character and leads past both (skipStars).
+			if (start && glob[i + 1] === "/") toks.push({ skip: true });
+			toks.push({ any: true });
 		} else if (c === "*") toks.push({ star: true });
 		else if (c === "?") toks.push({ one: true });
 		else if (close > 0) {
@@ -433,7 +443,11 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 	// A position before `*` or `**` is also a position after it (either may match nothing).
 	// Generic, so the caller's array type comes back unchanged (TypeScript 5.7+ types `new Uint8Array(n)` as Uint8Array<ArrayBuffer>).
 	const skipStars = <T extends Uint8Array>(at: T): T => {
-		for (let i = 0; i < n; i++) if (at[i] && ("any" in toks[i] || "star" in toks[i])) at[i + 1] = 1;
+		for (let i = 0; i < n; i++) {
+			const t = toks[i];
+			if (at[i] && ("any" in t || "star" in t)) at[i + 1] = 1;
+			if (at[i] && "skip" in t) at[i + 1] = at[i + 3] = 1;
+		}
 		return at;
 	};
 	return {
@@ -448,10 +462,11 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 					if (!at[i]) continue;
 					const t = toks[i];
 					if ("any" in t) next[i] = 1;
-					else if ("star" in t) next[i] = c === "/" ? 0 : 1;
+					// Never clear a position another token set: `**\/*.sql` reaches `*` through the `/` that `db/` just matched.
+					else if ("star" in t) next[i] ||= c === "/" ? 0 : 1;
 					else if ("one" in t) next[i + 1] ||= c === "/" ? 0 : 1;
 					else if ("cls" in t) next[i + 1] ||= t.cls.test(raw) ? 1 : 0;
-					else if (t.ch === c) next[i + 1] = 1;
+					else if ("ch" in t && t.ch === c) next[i + 1] = 1;
 				}
 				at = skipStars(next);
 				if (!at.includes(1)) return false;
@@ -655,7 +670,8 @@ function tier2Matcher(cwd: string, extraGlobs: Tier2Extra, fsr: RealPaths): (raw
 	return (raw) => {
 		for (const { rel, outside } of candidatePaths(cwd, raw, fsr)) {
 			if (outside) return `${rel} (outside the project)`;
-			if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel))) return rel;
+			// A folder target counts as its contents: `cp x .github` matches `.github/**`.
+			if (GIT_DIR.test(rel) || globs.some((g) => g.test(rel) || (rel !== "" && g.test(`${rel}/`)))) return rel;
 		}
 		return undefined;
 	};
@@ -689,6 +705,8 @@ export function shellWords(command: string): string[] {
 
 /** Options whose value is free text, not a path (`git commit -m "update package.json"`). */
 const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--subject", "--description"]);
+/** For the Tier 2 scan `-t` is text only after git and gh (`notPathsOf`): it is the target folder of cp, mv, install and ln. */
+const TIER2_TEXT_OPTIONS = new Set([...TEXT_OPTIONS].filter((o) => o !== "-t"));
 
 /**
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
@@ -699,7 +717,174 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  */
 export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths(), bash = false): string[] {
 	const matcher = tier2Matcher(cwd, extraGlobs, fsr);
-	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, harmlessDropped(c, bash), matcher, false, crew, fsr)))];
+	// A glob matches whole folders (#49), so the words in a word are read too: `sh -c "cp x .env"`, `dd of=.env`.
+	const check = (raw: string) => {
+		let parts: string[];
+		try {
+			parts = innerWords(raw);
+		} catch {
+			return `${raw} (nested too deep to check)`;
+		}
+		for (const p of [raw, ...parts]) {
+			const hit = matcher(p);
+			if (hit) return hit;
+		}
+		return undefined;
+	};
+	return [...new Set(scannedForms(command).flatMap((c) => {
+		const form = harmlessDropped(c, bash);
+		return pathsInCommand(cwd, form, check, true, crew, fsr, notPathWords(form), TIER2_TEXT_OPTIONS);
+	}))];
+}
+
+/**
+ * The path-like words inside a word, to 4 levels (deeper throws): its `x=` value, a `-x` attached value, and its shell words when it holds
+ * blanks, quotes or operators. URLs and mail addresses are skipped, as `pathsInCommand` skips them.
+ */
+function innerWords(word: string, depth = 0): string[] {
+	const values = [word.includes("=") ? word.slice(word.indexOf("=") + 1) : "", /^-[A-Za-z]./.test(word) ? word.slice(2) : ""];
+	const parts = [...values, ...(/[ \t\n;|&<>()`'"]/.test(word) ? shellWords(word) : [])]
+		.filter((p) => p !== word && /[./\\]/.test(p) && !/^[a-z][\w+.-]*:\/\//i.test(p) && !/^[\w.+-]+@[\w.-]+$/.test(p));
+	if (!parts.length) return [];
+	if (depth >= 4) throw new Error("nested too deep");
+	return parts.flatMap((p) => [p, ...innerWords(p, depth + 1)]);
+}
+
+/** Search-pattern options of `git log` and its kin (`GIT_SEARCHES`), and test runners' filters: their values are text, not paths (#49). */
+const GIT_PATTERN_OPTS = new Set(["--grep", "-S", "-G", "--author", "--committer"]);
+const GIT_TEXT_T = new Set(["-t"]); // git's and gh's `-t` value is text for the Tier 2 scan (`TIER2_TEXT_OPTIONS`)
+const GIT_SEARCHES = new Set(["log", "shortlog", "rev-list", "whatchanged", "show", "diff"]);
+const TEST_FILTER_OPTS = new Set(["--grep", "--fgrep", "-t", "--testNamePattern", "--test-name-pattern"]);
+const TEST_RUNNERS = new Set(["jest", "vitest", "mocha", "playwright"]);
+const PACKAGE_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun", "npx", "bunx"]);
+
+/**
+ * The words of a command that are no path for the Tier 2 scan (#49): in each simple command (`lexShell`), a known command's search
+ * pattern (the grep/rg pattern and `-e`/`--regexp` values, as `fileOperands` reads them; the first word of `ag`/`ack`; `git grep`'s
+ * pattern; `git log --grep`, `-S`, `-G`, `--author`, `--committer` values) and a test runner's filter values (`--grep`, `-t`,
+ * `--testNamePattern`...). Nothing else is dropped: an unknown command keeps every word, and so do the writers (`cp`, `mv`, `rm`, `tee`...)
+ * and redirection targets. A word with `$` or a backtick runs or expands something, so it stays (`grep "$(rm x)" src`); so does a word that
+ * is also read anywhere else in the command, or that the shell reads in another way (fails closed).
+ */
+function notPathWords(command: string): Set<string> {
+	const dropped = new Set<string>();
+	const kept = new Set<string>();
+	let seg: { word: string; raw: string }[] = [];
+	const flush = () => {
+		const drop = new Set(notPathsOf(seg.map((t) => t.word)));
+		for (const t of seg) for (const w of [t.word, t.raw]) (drop.has(t.word) ? dropped : kept).add(w);
+		seg = [];
+	};
+	const toks = lexShell(command);
+	for (let i = 0; i < toks.length; i++) {
+		const t = toks[i];
+		const next = toks[i + 1];
+		if ("word" in t) seg.push(t);
+		else if (ENV_REDIRECT.test(t.op) && next && "word" in next) {
+			kept.add(next.word).add(next.raw);
+			i++;
+		} else flush();
+	}
+	flush();
+	return new Set([...dropped].filter((w) => !kept.has(w) && !/[$`]/.test(w)));
+}
+
+/**
+ * Search tools' options (#49 review): short letters that take no value (`flags`) or one value (`values`; `e` and, for ag/ack, `g` give the
+ * pattern, `f` a pattern file), long options that take a value (`long`) or none (`bools`), and options that run a program or shell text
+ * (`programs`). git grep's `-O` takes its pager only attached. Lists of the common options only: an option not in them stops the reading.
+ */
+const SEARCH_OPTS: Record<string, { flags: string; values: string; long: string[]; bools: string[]; programs: string[] }> = {
+	grep: { flags: "abcEFGHhIiLlnoPqRrsTUuVvwxyZz0123456789", values: "efmABCdD", programs: [],
+		long: ["--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--directories", "--devices", "--include", "--exclude", "--exclude-dir", "--exclude-from", "--label", "--binary-files", "--group-separator"],
+		bools: ["--recursive", "--dereference-recursive", "--line-number", "--ignore-case", "--invert-match", "--word-regexp", "--line-regexp", "--count", "--files-with-matches", "--files-without-match", "--only-matching", "--quiet", "--silent", "--no-messages", "--with-filename", "--no-filename", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--text", "--null", "--color", "--colour"] },
+	rg: { flags: "abcFHIiLlNnoPpqSsUuvwxz0.", values: "efgtTmABCMjErd", programs: ["--pre", "--pre-glob", "--hostname-bin"],
+		long: ["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--max-count", "--after-context", "--before-context", "--context", "--max-columns", "--threads", "--encoding", "--replace", "--max-depth", "--max-filesize", "--ignore-file", "--sort", "--sortr", "--color", "--colors", "--engine"],
+		bools: ["--hidden", "--no-ignore", "--follow", "--files-with-matches", "--count", "--count-matches", "--fixed-strings", "--ignore-case", "--smart-case", "--case-sensitive", "--line-number", "--no-line-number", "--only-matching", "--json", "--vimgrep", "--heading", "--no-heading", "--word-regexp", "--line-regexp", "--invert-match", "--multiline", "--pcre2", "--text", "--null", "--unrestricted", "--no-messages", "--quiet", "--column", "--with-filename", "--no-filename", "--trim", "--stats"] },
+	ag: { flags: "acfHiLlQsSUuvwtz0", values: "ABCGgmp", programs: ["--pager"],
+		long: ["--after", "--before", "--context", "--file-search-regex", "--ignore", "--ignore-dir", "--max-count", "--depth", "--path-to-ignore"],
+		bools: ["--hidden", "--literal", "--case-sensitive", "--ignore-case", "--smart-case", "--count", "--files-with-matches", "--follow", "--unrestricted", "--word-regexp", "--nocolor", "--noheading", "--nogroup", "--column", "--vimgrep", "--silent", "--stats", "--all-text", "--invert-match"] },
+	ack: { flags: "chHiIlLnosvwx1", values: "ABCgm", programs: ["--pager", "--filter", "--output"],
+		long: ["--after-context", "--before-context", "--context", "--max-count", "--type", "--ignore-dir", "--noignore-dir", "--ignore-file", "--match"],
+		bools: ["--ignore-case", "--smart-case", "--invert-match", "--word-regexp", "--literal", "--count", "--files-with-matches", "--files-without-matches", "--nocolor", "--noheading", "--nogroup", "--column", "--nopager", "--nofilter"] },
+	git: { flags: "aciIvwlLnhHzqEGFPWpo0123456789", values: "efABCm", programs: ["-O", "--open-files-in-pager"],
+		long: ["--regexp", "--file", "--max-depth", "--after-context", "--before-context", "--context", "--max-count", "--threads"],
+		bools: ["--ignore-case", "--invert-match", "--word-regexp", "--files-with-matches", "--count", "--line-number", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--cached", "--untracked", "--no-index", "--recurse-submodules", "--null", "--only-matching"] },
+};
+
+/**
+ * A search tool's pattern words (`words` from its name; `tool` keys `SEARCH_OPTS`): the `-e`/`--regexp` (ag/ack: `-g`) values, else the
+ * first operand. Options are read with their values first, so `grep -m 1 x f` drops `x`, not `1`. After an option that runs a program
+ * (`--pager`, `--pre`) or one not in the lists, no operand counts as the pattern (fails closed): a program value is scanned as a command.
+ */
+function searchPatterns(words: string[], tool: string): string[] {
+	const o = SEARCH_OPTS[tool];
+	const out: string[] = [];
+	let given = false;
+	for (let i = 1; i < words.length; i++) {
+		const w = words[i];
+		if (w === "--" || w === "-" || !w.startsWith("-")) return given ? out : [...out, w === "--" ? (words[i + 1] ?? "") : w];
+		const name = w.split("=")[0];
+		if (o.programs.includes(name) || o.programs.includes(w.slice(0, 2))) return [];
+		if (w.startsWith("--")) {
+			if (name === "--regexp") (given = true), out.push(w.includes("=") ? w : (words[++i] ?? ""));
+			else if (name === "--file") (given = true), (i += w.includes("=") ? 0 : 1);
+			else if (o.long.includes(name)) i += w.includes("=") ? 0 : 1;
+			else if (!o.bools.includes(name)) return out;
+			continue;
+		}
+		for (let k = 1; k < w.length; k++) {
+			if (o.flags.includes(w[k])) continue;
+			if (!o.values.includes(w[k])) return out;
+			const value = k + 1 < w.length ? w : (words[++i] ?? "");
+			if (w[k] === "e" || (w[k] === "g" && (tool === "ag" || tool === "ack"))) (given = true), out.push(value);
+			else if (w[k] === "f") given = true;
+			break;
+		}
+	}
+	return out;
+}
+
+/**
+ * The values of a search tool's program options (`SEARCH_OPTS` `programs`): `rg --pre x`, `ag --pager=x`, git grep's `-Ox`. A long option
+ * is matched by any start of 4 or more characters too, since ag and ack take one (`--pag x`).
+ */
+function searchPrograms(words: string[]): string[] {
+	const ci = commandIndex(words);
+	const name = commandName(words[ci] ?? "");
+	const progs = Object.hasOwn(SEARCH_OPTS, name) ? SEARCH_OPTS[name].programs : [];
+	const isProg = (o: string) => o.length > 3 && progs.some((p) => p.startsWith(o));
+	return words.slice(ci + 1).flatMap((w, k) => {
+		if (isProg(w)) return [words[ci + k + 2] ?? ""];
+		if (w.startsWith("--") && w.includes("=") && isProg(w.split("=")[0])) return [w.slice(w.indexOf("=") + 1)];
+		return progs.includes(w.slice(0, 2)) && w.length > 2 ? [w.slice(2)] : [];
+	});
+}
+
+/** The words of one simple command that are no path (`notPathWords`). */
+function notPathsOf(words: string[]): string[] {
+	const ci = commandIndex(words);
+	const name = commandName(words[ci] ?? "");
+	const optionValues = (from: number, to: number, opts: Set<string>) =>
+		words.slice(from, to).flatMap((w, k) => {
+			const value = words[from + k + 1] ?? "";
+			// A value that starts with `-` is the next option: this one took none (`git commit -S -m x`).
+			if (opts.has(w)) return value.startsWith("-") ? [] : [value];
+			return opts.has(w.split("=")[0]) && w.includes("=") ? [w] : [];
+		});
+	if (name === "git") {
+		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
+		const end = words.indexOf("--", si) < 0 ? words.length : words.indexOf("--", si);
+		if (words[si] === "grep") return searchPatterns(words.slice(si, end), "git");
+		return [...optionValues(si + 1, end, GIT_TEXT_T), ...(GIT_SEARCHES.has(words[si] ?? "") ? optionValues(si + 1, end, GIT_PATTERN_OPTS) : [])];
+	}
+	if (name === "gh") return optionValues(ci + 1, words.length, GIT_TEXT_T);
+	if (Object.hasOwn(SEARCH_OPTS, name) && name !== "git") return searchPatterns(words.slice(ci), name);
+	const sub = words.slice(ci + 1).filter((w) => !w.startsWith("-"));
+	const tests = TEST_RUNNERS.has(name) || (name === "node" && words.includes("--test"))
+		|| (PACKAGE_RUNNERS.has(name) && (/^(test|t)$/.test(sub[0] ?? "") || TEST_RUNNERS.has(sub[0] ?? "")
+			|| (/^(run|exec)$/.test(sub[0] ?? "") && (TEST_RUNNERS.has(sub[1] ?? "") || /^test([:.-]|$)/.test(sub[1] ?? "")))));
+	return tests ? optionValues(ci + 1, words.length, TEST_FILTER_OPTS) : [];
 }
 
 /**
@@ -748,35 +933,21 @@ function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): strin
  * word with more than 64 expansions is reported instead of left as it is, and globs are matched through `fsr` (folders listed
  * once, within its budget) as bash matches them; for a person they go to node's globSync, as before.
  */
-function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths()): string[] {
+function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths(), notPaths = new Set<string>(), text = TEXT_OPTIONS): string[] {
 	// Over the brace limit a crew role is refused; a person's word stays as it is, as before brace expansion was added.
-	const words = shellWords(command).flatMap((w) => expandBraces(w) ?? [crew ? `${w} (brace expansion too large to check)` : w]);
+	// A word that is no path (`notPaths`) becomes empty rather than dropped, so an option before it does not take the next word as its value.
+	const words = shellWords(command).map((w) => (notPaths.has(w) ? "" : w)).flatMap((w) => expandBraces(w) ?? [crew ? `${w} (brace expansion too large to check)` : w]);
 	// Each distinct path checked once: a long command often repeats them.
 	const seen = new Map<string, string | undefined>();
 	const check = (p: string) => (seen.has(p) ? seen.get(p) : seen.set(p, checkPath(p)).get(p));
 	const hits = new Set<string>();
-	for (let i = 0; i < words.length; i++) {
-		let w = words[i];
-		if (TEXT_OPTIONS.has(w)) {
-			i++;
-			continue;
-		}
-		if (w.endsWith(" (brace expansion too large to check)")) {
-			hits.add(w);
-			continue;
-		}
-		const eq = w.match(/^(--?[\w-]+)=(.*)$/);
-		const short = attached ? w.match(/^(-[A-Za-z])(.+)$/) : null;
-		if ((eq && TEXT_OPTIONS.has(eq[1])) || (short && TEXT_OPTIONS.has(short[1]))) continue;
-		if (eq) w = eq[2];
-		else if (short) w = short[2];
-		else if (w.startsWith("-")) continue;
-		if (!w || /^[a-z][\w+.-]*:\/\//i.test(w) || /^[\w.+-]+@[\w.-]+$/.test(w)) continue;
+	const scan = (w: string) => {
+		if (!w || /^[a-z][\w+.-]*:\/\//i.test(w) || /^[\w.+-]+@[\w.-]+$/.test(w)) return;
 		if (w.includes("$")) {
 			hits.add(`${w} (built from a variable, cannot be checked)`);
-			continue;
+			return;
 		}
-		if (!/[./\\]/.test(w)) continue;
+		if (!/[./\\]/.test(w)) return;
 		if (/[*?[]/.test(w)) {
 			let matches: string[] = [];
 			try {
@@ -790,10 +961,28 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 				const hit = check(m);
 				if (hit) hits.add(hit);
 			}
-			continue;
+			return;
 		}
 		const hit = check(w);
 		if (hit) hits.add(hit);
+	};
+	for (let i = 0; i < words.length; i++) {
+		const w = words[i];
+		if (text.has(w)) {
+			i++;
+			continue;
+		}
+		if (w.endsWith(" (brace expansion too large to check)")) {
+			hits.add(w);
+			continue;
+		}
+		const eq = w.match(/^(--?[\w-]+)=(.*)$/);
+		const short = attached ? w.match(/^(-[A-Za-z])(.+)$/) : null;
+		if ((eq && text.has(eq[1])) || (short && text.has(short[1]))) continue;
+		if (eq) scan(eq[2]);
+		// Flags may come first in a cluster: `-cf.env` and `-Dt.github/x` give every value after a leading letter (`f.env`, `.env`).
+		else if (short) for (let k = 2; k < w.length && (k === 2 || /[A-Za-z]/.test(w[k - 1])); k++) scan(w.slice(k));
+		else if (!w.startsWith("-")) scan(w);
 	}
 	return [...hits];
 }
@@ -1549,7 +1738,8 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
  * - `ps` with any word that has an `e` or `E`; `jq` with `env` or `$ENV`; `cmake -E environment`; `npm run env`;
  * - a shell fed on stdin (`| sh`, `|& sudo bash`, `sh -s`, `<<<` or `<<`), and an interpreter with no script fed so;
  * - a process's environment file in any spelling (`readsEnvironmentFile`);
- * - anywhere, in the command and with its quotes and backslashes dropped: PowerShell's `env:`;
+ * - anywhere, in the command and with its quotes and backslashes dropped, but for a known command's search patterns and test filters
+ *   (`patternsLeftOut`, #49): PowerShell's `env:`;
  *   `process.env` (also `process["env"]`, `require("process").env`, `{ env } = process`), `environ` as a word (`os.environ`, awk's
  *   `ENVIRON`), `getenv`, `ENV` (Perl, Ruby, jq), `$_ENV`, `$_SERVER`, `Deno.env`.
  * So `git commit -m "Set the timeout"` and `cat README.md | grep -i set` still go to Jev. Wider than needed on purpose elsewhere: such a
@@ -1559,12 +1749,22 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || [form, form.replace(/['"\\]/g, "")].some((c) => /\benv:/i.test(c)
+		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment)) || [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, "")]).some((c) => /\benv:/i.test(c)
 			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env/i.test(c)
 			|| /\bENV\b/.test(c)));
 	} catch {
 		return true;
 	}
+}
+
+/**
+ * `form` without the words a known command reads as text (`notPathWords`: a search pattern, `-e`/`--regexp` value or test filter), for the
+ * text part of `readsEnvironment`: such a word is data, not code (#49). A word is left out only when both its spellings are dropped.
+ */
+function patternsLeftOut(form: string): string {
+	const drop = notPathWords(form);
+	if (!drop.size) return form;
+	return lexShell(form).map((t) => ("op" in t ? t.op : drop.has(t.word) && drop.has(t.raw) ? "" : t.raw)).join(" ");
 }
 
 /**
