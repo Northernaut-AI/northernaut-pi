@@ -328,13 +328,17 @@ function isSingleReadOnly(command: string): boolean {
 	const writes = (c: string) => WRITING_OPTIONS.test(c) || (RUNS_C.test(c) && !C_IS_FORMAT.test(command)) || abbreviatesRunsProgram(c);
 	if ([command, shellWords(command).join(" ")].some(writes)) return false;
 	if (/^\s*xxd\s/.test(command) && xxdWrites(shellWords(command).slice(1))) return false;
-	// sort writes (`-o`, `--output`), runs a program (`--compress-program`) and takes long options by any start: only plain flags and an
-	// attached key or separator are read-only (#49).
-	if (/^\s*sort(\s|$)/.test(command) && shellWords(command).slice(1).some((w) => w.startsWith("-") && !/^-([bdfghiMmnRrsuVz]+|k[\w.,]+|t.)$/.test(w))) return false;
+	// sort writes (`-o`, `--output`), runs a program (`--compress-program`) and takes long options by any start: only plain flags and a
+	// key or separator, attached or as the next word, are read-only (#49).
+	if (/^\s*sort(\s|$)/.test(command) && sortRuns(shellWords(command).slice(1))) return false;
 	if (/^\s*git\s+branch\b/.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
 }
+
+/** Whether sort's words hold an option that is not a plain flag or a `-k`/`-t` value (attached, or the next word when it starts with no `-`). */
+const sortRuns = (args: string[]) =>
+	args.some((w, k) => w.startsWith("-") && !/^-([bdfghiMmnRrsuVz]+|k[\w.,]+|t.)$/.test(w) && !(/^-[kt]$/.test(w) && /^[^-]/.test(args[k + 1] ?? "")));
 
 /**
  * Whether xxd's words revert (`-r`) or name a second file, which xxd writes. xxd reads `--x` as `-x` and an option by its start

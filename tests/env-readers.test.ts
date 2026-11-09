@@ -559,10 +559,10 @@ describe("readsEnvironment: a known command's search pattern or test filter is d
 });
 
 describe("sort is read-only only with plain flags (#49)", () => {
-	for (const cmd of ["sort", "sort -rn a", "sort -k2,2 -t: a", "sort -u"]) {
-		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
+	for (const cmd of ["sort", "sort -rn a", "sort -k2,2 -t: a", "sort -u", "sort -k 2 a", "sort -t ',' -k2 a", "git log --oneline | sort -t ' ' -k 2"]) {
+		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd, undefined, true), true));
 	}
-	for (const cmd of ["sort -o out a", "sort -uo out a", "sort --output=x a", "sort --comp=x a", "sort -T /tmp a", "sort -S 50% a", "sort --files0-from=x"]) {
+	for (const cmd of ["sort -k -o a", "sort -t", "sort -o out a", "sort -uo out a", "sort --output=x a", "sort --comp=x a", "sort -T /tmp a", "sort -S 50% a", "sort --files0-from=x"]) {
 		test(`not read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), false));
 	}
 	test("sort is a reader: a credential file operand is not read-only", () => {
