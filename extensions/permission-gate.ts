@@ -13,13 +13,16 @@
  *      and no recursive read in it reaches a credential file (#48).
  *      Never a command that names a process's environment file (`/proc/self/environ` and its spellings), in any session.
  *   4. the command mentions a Tier 2 path, a path outside the project, or a path built from a variable, or a reader's file word
- *      leads through a link outside the project or to Tier 2, or names a credential file (`readerLinkHits`): ask.
+ *      leads through a link outside the project or to Tier 2, or names a credential file (`readerLinkHits`), or any word names a
+ *      credential file in the home folder (`homeCredentialPaths`: ~/.git-credentials, ~/.aws/credentials..., #53): ask.
  *   5. before any grant, what is on disk now and what only prints the environment: a word that leads to an environment file
  *      through a symlink (`environFileLink`), a reader's file operand that is a link that cannot be resolved, a recursive read from
  *      `/`, `/proc` or below (`recursiveEnvironReader`), or `printsEnvironment` (printenv, a bare env/set/export/declare -x,
  *      /proc/self/environ, and a command that prints a stored credential: gh auth token, git credential fill... `printsCredentials`):
  *      ask, never Jev; for crew roles also a recursive read that reaches a credential file in the project (`recursiveCredentialRead`:
- *      `grep -r`, `rg --hidden`/`-uu`, `ag -u`, `ack`, `git grep --no-index`). A granted text is no grant for a link made after it.
+ *      `grep -r`, `rg --hidden`/`-uu`, `ag -u`, `ack`, `git grep --no-index`) or a git diff/show/patch that may print a tracked one
+ *      (#53); in every session a remote URL listing when a URL in the git config holds userinfo (`printsRemoteUrl`, #53). A granted
+ *      text is no grant for a link made after it.
  *   6. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
  *   6b. any other environment reader (`readsEnvironment`: `env VAR=x cmd`, process.env..., any link that cannot be resolved):
@@ -33,7 +36,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, printsEnvironment, readerLinkHits, readsFileOperands, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -92,7 +95,8 @@ export default function (pi: ExtensionAPI) {
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr, !!role);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
 				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (readsFileOperands(w, process.platform) ? readerLinkHits(ctx.cwd, w, fsr) : []));
-				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked])];
+				// A credential file in the home folder (`~/.git-credentials`), in every session (#53).
+				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked, ...homeCredentialPaths(command, ctx.cwd)])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
 			}
@@ -108,7 +112,8 @@ export default function (pi: ExtensionAPI) {
 			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => readsFileOperands(w, process.platform)).flatMap((w) => w.slice(1)), fsr);
 			// Crew roles: a recursive read that reaches a credential file in the project (`grep -r KEY .` with a .env), #48.
 			const credentialRead = !!role && segments.some((w) => recursiveCredentialRead(ctx.cwd, w, fsr) !== undefined);
-			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command)) return ask(ctx, "Unchecked command", command);
+			// A remote URL listing when a URL in the git config holds a token (`git remote -v`), in every session (#53).
+			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command) || printsRemoteUrl(ctx.cwd, command)) return ask(ctx, "Unchecked command", command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
 			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
