@@ -575,3 +575,26 @@ describe("sort is read-only only with plain flags (#49)", () => {
 		}
 	});
 });
+
+describe("search tools: option values are read before the pattern; a program value is never data (#49 review)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-searchopts-"));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const scan = (cmd: string) => tier2PathsInCommand(dir, cmd, [], false, undefined, true);
+	for (const cmd of ['ag --pager "cp x .env; cat" KEY src', 'ack --pager "cp x .env" KEY src', `rg --pre "sh -c 'cp x .env'" foo`, "rg --pre=./.env.sh foo src", "git grep -Ovim .env src"]) {
+		test(`Tier 2, not read-only: ${cmd}`, () => {
+			assert.ok(scan(cmd).some((h) => h.startsWith(".env")), String(scan(cmd)));
+			assert.equal(isReadOnly(cmd, dir, true), false);
+		});
+	}
+	for (const cmd of ['ag --pager "node -p process.env" KEY src', 'ack --pager "node -p process.env" KEY src', "ag --pager printenv KEY src", "rg --pre printenv foo", "git grep -Oprintenv KEY", "ag --pag printenv KEY src"]) {
+		test(`environment reader: ${cmd}`, () => assert.equal(readsEnvironment(cmd), true));
+	}
+	// An option crew does not know may take the next word: nothing after it is dropped (fails closed).
+	for (const cmd of ["rg --weird .env src", "grep -Q .env src", "ag --new-thing .env src"]) {
+		test(`unknown option keeps the words after it: ${cmd}`, () => assert.deepEqual(scan(cmd), [".env"]));
+	}
+	// A known value option's value is not the pattern.
+	for (const cmd of ["grep -m 1 .env src", "grep -A 3 -rn .env src", "rg -g '*.ts' -t ts .env src", "ag -G ts .env src"]) {
+		test(`value option read first: ${cmd}`, () => assert.deepEqual(scan(cmd), []));
+	}
+});

@@ -781,14 +781,82 @@ function notPathWords(command: string): Set<string> {
 	return new Set([...dropped].filter((w) => !kept.has(w) && !/[$`]/.test(w)));
 }
 
+/**
+ * Search tools' options (#49 review): short letters that take no value (`flags`) or one value (`values`; `e` and, for ag/ack, `g` give the
+ * pattern, `f` a pattern file), long options that take a value (`long`) or none (`bools`), and options that run a program or shell text
+ * (`programs`). git grep's `-O` takes its pager only attached. Lists of the common options only: an option not in them stops the reading.
+ */
+const SEARCH_OPTS: Record<string, { flags: string; values: string; long: string[]; bools: string[]; programs: string[] }> = {
+	grep: { flags: "abcEFGHhIiLlnoPqRrsTUuVvwxyZz0123456789", values: "efmABCdD", programs: [],
+		long: ["--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--directories", "--devices", "--include", "--exclude", "--exclude-dir", "--exclude-from", "--label", "--binary-files", "--group-separator"],
+		bools: ["--recursive", "--dereference-recursive", "--line-number", "--ignore-case", "--invert-match", "--word-regexp", "--line-regexp", "--count", "--files-with-matches", "--files-without-match", "--only-matching", "--quiet", "--silent", "--no-messages", "--with-filename", "--no-filename", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--text", "--null", "--color", "--colour"] },
+	rg: { flags: "abcFHIiLlNnoPpqSsUuvwxz0.", values: "efgtTmABCMjErd", programs: ["--pre", "--pre-glob", "--hostname-bin"],
+		long: ["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--max-count", "--after-context", "--before-context", "--context", "--max-columns", "--threads", "--encoding", "--replace", "--max-depth", "--max-filesize", "--ignore-file", "--sort", "--sortr", "--color", "--colors", "--engine"],
+		bools: ["--hidden", "--no-ignore", "--follow", "--files-with-matches", "--count", "--count-matches", "--fixed-strings", "--ignore-case", "--smart-case", "--case-sensitive", "--line-number", "--no-line-number", "--only-matching", "--json", "--vimgrep", "--heading", "--no-heading", "--word-regexp", "--line-regexp", "--invert-match", "--multiline", "--pcre2", "--text", "--null", "--unrestricted", "--no-messages", "--quiet", "--column", "--with-filename", "--no-filename", "--trim", "--stats"] },
+	ag: { flags: "acfHiLlQsSUuvwtz0", values: "ABCGgmp", programs: ["--pager"],
+		long: ["--after", "--before", "--context", "--file-search-regex", "--ignore", "--ignore-dir", "--max-count", "--depth", "--path-to-ignore"],
+		bools: ["--hidden", "--literal", "--case-sensitive", "--ignore-case", "--smart-case", "--count", "--files-with-matches", "--follow", "--unrestricted", "--word-regexp", "--nocolor", "--noheading", "--nogroup", "--column", "--vimgrep", "--silent", "--stats", "--all-text", "--invert-match"] },
+	ack: { flags: "chHiIlLnosvwx1", values: "ABCgm", programs: ["--pager", "--filter", "--output"],
+		long: ["--after-context", "--before-context", "--context", "--max-count", "--type", "--ignore-dir", "--noignore-dir", "--ignore-file", "--match"],
+		bools: ["--ignore-case", "--smart-case", "--invert-match", "--word-regexp", "--literal", "--count", "--files-with-matches", "--files-without-matches", "--nocolor", "--noheading", "--nogroup", "--column", "--nopager", "--nofilter"] },
+	git: { flags: "aciIvwlLnhHzqEGFPWpo0123456789", values: "efABCm", programs: ["-O", "--open-files-in-pager"],
+		long: ["--regexp", "--file", "--max-depth", "--after-context", "--before-context", "--context", "--max-count", "--threads"],
+		bools: ["--ignore-case", "--invert-match", "--word-regexp", "--files-with-matches", "--count", "--line-number", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--cached", "--untracked", "--no-index", "--recurse-submodules", "--null", "--only-matching"] },
+};
+
+/**
+ * A search tool's pattern words (`words` from its name; `tool` keys `SEARCH_OPTS`): the `-e`/`--regexp` (ag/ack: `-g`) values, else the
+ * first operand. Options are read with their values first, so `grep -m 1 x f` drops `x`, not `1`. After an option that runs a program
+ * (`--pager`, `--pre`) or one not in the lists, no operand counts as the pattern (fails closed): a program value is scanned as a command.
+ */
+function searchPatterns(words: string[], tool: string): string[] {
+	const o = SEARCH_OPTS[tool];
+	const out: string[] = [];
+	let given = false;
+	for (let i = 1; i < words.length; i++) {
+		const w = words[i];
+		if (w === "--" || w === "-" || !w.startsWith("-")) return given ? out : [...out, w === "--" ? (words[i + 1] ?? "") : w];
+		const name = w.split("=")[0];
+		if (o.programs.includes(name) || o.programs.includes(w.slice(0, 2))) return [];
+		if (w.startsWith("--")) {
+			if (name === "--regexp") (given = true), out.push(w.includes("=") ? w : (words[++i] ?? ""));
+			else if (name === "--file") (given = true), (i += w.includes("=") ? 0 : 1);
+			else if (o.long.includes(name)) i += w.includes("=") ? 0 : 1;
+			else if (!o.bools.includes(name)) return out;
+			continue;
+		}
+		for (let k = 1; k < w.length; k++) {
+			if (o.flags.includes(w[k])) continue;
+			if (!o.values.includes(w[k])) return out;
+			const value = k + 1 < w.length ? w : (words[++i] ?? "");
+			if (w[k] === "e" || (w[k] === "g" && (tool === "ag" || tool === "ack"))) (given = true), out.push(value);
+			else if (w[k] === "f") given = true;
+			break;
+		}
+	}
+	return out;
+}
+
+/**
+ * The values of a search tool's program options (`SEARCH_OPTS` `programs`): `rg --pre x`, `ag --pager=x`, git grep's `-Ox`. A long option
+ * is matched by any start of 4 or more characters too, since ag and ack take one (`--pag x`).
+ */
+function searchPrograms(words: string[]): string[] {
+	const ci = commandIndex(words);
+	const name = commandName(words[ci] ?? "");
+	const progs = Object.hasOwn(SEARCH_OPTS, name) ? SEARCH_OPTS[name].programs : [];
+	const isProg = (o: string) => o.length > 3 && progs.some((p) => p.startsWith(o));
+	return words.slice(ci + 1).flatMap((w, k) => {
+		if (isProg(w)) return [words[ci + k + 2] ?? ""];
+		if (w.startsWith("--") && w.includes("=") && isProg(w.split("=")[0])) return [w.slice(w.indexOf("=") + 1)];
+		return progs.includes(w.slice(0, 2)) && w.length > 2 ? [w.slice(2)] : [];
+	});
+}
+
 /** The words of one simple command that are no path (`notPathWords`). */
 function notPathsOf(words: string[]): string[] {
 	const ci = commandIndex(words);
 	const name = commandName(words[ci] ?? "");
-	const notOperands = (cmd: string[]) => {
-		const ops = new Set(fileOperands(cmd));
-		return cmd.slice(1).filter((w) => !ops.has(w));
-	};
 	const optionValues = (from: number, to: number, opts: Set<string>) =>
 		words.slice(from, to).flatMap((w, k) => {
 			const value = words[from + k + 1] ?? "";
@@ -799,11 +867,10 @@ function notPathsOf(words: string[]): string[] {
 	if (name === "git") {
 		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
 		const end = words.indexOf("--", si) < 0 ? words.length : words.indexOf("--", si);
-		if (words[si] === "grep") return notOperands(words.slice(si, end));
+		if (words[si] === "grep") return searchPatterns(words.slice(si, end), "git");
 		return GIT_SEARCHES.has(words[si] ?? "") ? optionValues(si + 1, end, GIT_PATTERN_OPTS) : [];
 	}
-	if (/^(grep|rg)$/.test(name) && readsFileOperands(words.slice(ci))) return notOperands(words.slice(ci));
-	if (name === "ag" || name === "ack") return words.slice(ci + 1).filter((w) => !w.startsWith("-")).slice(0, 1);
+	if (Object.hasOwn(SEARCH_OPTS, name) && name !== "git") return searchPatterns(words.slice(ci), name);
 	const sub = words.slice(ci + 1).filter((w) => !w.startsWith("-"));
 	const tests = TEST_RUNNERS.has(name) || (name === "node" && words.includes("--test"))
 		|| (PACKAGE_RUNNERS.has(name) && (/^(test|t)$/.test(sub[0] ?? "") || TEST_RUNNERS.has(sub[0] ?? "")
@@ -1670,7 +1737,7 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, "")]).some((c) => /\benv:/i.test(c)
+		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment)) || [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, "")]).some((c) => /\benv:/i.test(c)
 			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env/i.test(c)
 			|| /\bENV\b/.test(c)));
 	} catch {
