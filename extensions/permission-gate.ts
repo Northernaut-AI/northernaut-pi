@@ -28,6 +28,8 @@
  *   6b. any other environment reader (`readsEnvironment`: `env VAR=x cmd`, process.env..., any link that cannot be resolved):
  *      ask, never Jev, which rates printing a secret as safe. With no UI (crew steps) that is the plain unchecked refusal.
  *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
+ * - read/grep/find/ls: the path is a credential file in the home folder (for grep and find also a folder above one), or for read a git
+ *   config file whose URLs hold a token: ask (#53).
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
  *   For crew roles with no map, CREW_TIER2_EXCLUDE removes exact default entries (never the gate's own), for bash too.
@@ -36,7 +38,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellSegments, tier2PathsInCommand } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, crewStateHit, environFileLink, gitConfigReads, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -112,8 +114,9 @@ export default function (pi: ExtensionAPI) {
 			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => readsFileOperands(w, process.platform)).flatMap((w) => w.slice(1)), fsr);
 			// Crew roles: a recursive read that reaches a credential file in the project (`grep -r KEY .` with a .env), #48.
 			const credentialRead = !!role && segments.some((w) => recursiveCredentialRead(ctx.cwd, w, fsr) !== undefined);
-			// A remote URL listing when a URL in the git config holds a token (`git remote -v`), in every session (#53).
-			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command) || printsRemoteUrl(ctx.cwd, command)) return ask(ctx, "Unchecked command", command);
+			// In every session: a remote URL listing, or a read of a git config file, when a URL there holds a token (#53).
+			const remote = printsRemoteUrl(ctx.cwd, command) || segments.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined);
+			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command) || remote) return ask(ctx, "Unchecked command", command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
 			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
@@ -128,6 +131,15 @@ export default function (pi: ExtensionAPI) {
 			if (probability >= JEV_THRESHOLD) return ask(ctx, `Jev: possibly destructive (${Math.round(probability * 100)}%)`, command);
 			return undefined;
 		}
+
+		// Pi's read, grep, find and ls tools: a credential file in the home folder, or a git config file with a token URL (#53).
+		let credential: string | undefined;
+		try {
+			credential = toolReadsCredential(ctx.cwd, event.toolName, event.input as Record<string, unknown>, fsr);
+		} catch (e) {
+			return ask(ctx, `Path could not be checked (${e instanceof Error ? e.message : String(e)})`, event.toolName);
+		}
+		if (credential) return ask(ctx, "Credential file", credential);
 
 		if (event.toolName === "edit" || event.toolName === "write") {
 			// `file_path`: an older or custom tool may name it so; Pi 1.5 types know only `path`.
