@@ -1435,6 +1435,31 @@ function shellScripts(words: string[]): string[] | undefined {
 		} else if (name === "cmd") {
 			const k = at(/^\/[ck]$/i);
 			if (k >= 0) out.push(rest.slice(k + 1).join(" "));
+		} else if (name === "iex" || name === "invoke-expression") out.push(rest.filter((w) => !w.startsWith("-")).join(" "));
+		else if (name === "start-process" || name === "saps" || name === "start") {
+			// `Start-Process gh -ArgumentList 'auth token'` (or `-FilePath gh`, `-Args a,b`): the program and its arguments as one line.
+			const file = rest.find((w, k) => !w.startsWith("-") && !/^-(a|ar|arg|args|argu|argum|argume|argumen|argument|argumentl|argumentli|argumentlis|argumentlist)$/i.test(rest[k - 1] ?? "")) ?? "";
+			const k = at(/^-(a|ar|arg|args|argu|argum|argume|argumen|argument|argumentl|argumentli|argumentlis|argumentlist)$/i);
+			if (k >= 0) out.push(`${file} ${rest.slice(k + 1).filter((w) => !w.startsWith("-")).join(" ").replace(/,/g, " ")}`);
+		} else if (name === "git") {
+			// A git alias runs its value: `-c alias.x=<v>` before the subcommand, `!<v>` as shell code, else as `git <v>`. Defining one with
+			// `git config alias.x '!...'` runs a shell later, which cannot be read here (fails closed); a plain value is `git <v>`.
+			const si = subcommand(words, i + 1, GIT_VALUE_OPTS);
+			for (let k = i + 1; k < si; k++) {
+				// `--config-env=alias.x=VAR` takes the value from the environment, which cannot be read (fails closed).
+				if (words[k].startsWith("--config-env") && /^alias\./i.test(words[k].includes("=") ? words[k].slice(words[k].indexOf("=") + 1) : (words[k + 1] ?? ""))) return undefined;
+				const v = words[k] === "-c" ? (words[k + 1] ?? "") : "";
+				const m = /^alias\.([^=]*)=(.*)$/is.exec(v);
+				// git appends the words after the alias to its value: `git -c alias.c=config c --get credential.helper`.
+				const tail = m && m[1].toLowerCase() === (words[si] ?? "").toLowerCase() ? ` ${words.slice(si + 1).join(" ")}` : "";
+				if (m) out.push(m[2].startsWith("!") ? m[2].slice(1) + tail : `git ${m[2]}${tail}`);
+			}
+			if (words[si] === "config") {
+				const k = words.findIndex((w, j) => j > si && /^alias\./i.test(w));
+				const v = k >= 0 ? words[k + 1] : undefined;
+				if (v !== undefined && v.startsWith("!")) return undefined;
+				if (v !== undefined) out.push(`git ${v}`);
+			}
 		} else if (name === "env") {
 			const k = at(/^(-[A-Za-z]*S|--split-string(=|$))/);
 			const opt = rest[k] ?? "";

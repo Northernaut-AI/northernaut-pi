@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, isReadOnly, printsCredentials, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, isOutbound, isReadOnly, printsCredentials, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -369,4 +369,24 @@ describe("in a git repository the credential search uses git's listings (#48 rev
 		assert.equal(reach("grep -r KEY node_modules"), "node_modules/p/.env", "a start that names it is searched");
 		assert.equal(reach("rg KEY ."), undefined);
 	}));
+});
+
+/** Review I3: git aliases and PowerShell's own shells run a printer (or a person-only crew command) as nested code. */
+describe("git aliases and PowerShell's Invoke-Expression and Start-Process are read as nested commands (#52 review)", () => {
+	const PRINT = ["git -c alias.t='credential fill' t", "git -c alias.t='!gh auth token' t", "git -c alias.c=config c --get credential.helper", "git -c alias.k='!gh auth' k token", "git config alias.c 'credential fill'", "git config --global alias.x '!echo hi'", "git config set alias.x '!true'",
+		"git --config-env=alias.x=V x", "iex 'gh auth token'", "Invoke-Expression \"gh auth token\"", "invoke-expression -Command 'git credential fill'", "Start-Process gh -ArgumentList 'auth token'", "Start-Process -FilePath gh -ArgumentList auth,token", "saps gh -Args 'auth','token'",
+		"& { gh auth token }", "& { iex 'gh auth token' }"];
+	const NOT = ["git -c alias.st=status st", "git config alias.st status", "git config --get alias.st", "git -c core.x=1 status", "git --config-env=user.name=V commit -m x", "iex 'Get-Date'", "Start-Process notepad", "npm start"];
+	for (const c of PRINT) test(`prints a credential: ${c}`, () => assert.equal(printsCredentials(c), true));
+	for (const c of NOT) test(`no printer: ${c}`, () => assert.equal(printsCredentials(c), false));
+	test("the person-only crew rule reads them the same way", () => {
+		for (const c of ["git -c alias.x='!crew run' x", "git config alias.x '!crew run'", "iex 'crew run'", "Invoke-Expression 'crew merge'", "Start-Process crew -ArgumentList 'board'"]) assert.equal(isOutbound(c), true, c);
+		for (const c of ["git config alias.st status", "git -c alias.st=status st", "iex 'Get-Date'"]) assert.equal(isOutbound(c), false, c);
+	});
+	test("the gate, crew role: refused before Jev", async () => {
+		for (const c of ["git -c alias.t='credential fill' t", "iex 'gh auth token'"]) {
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 });
+			assert.deepEqual([verdict?.block, asked], [true, []], c);
+		}
+	});
 });
