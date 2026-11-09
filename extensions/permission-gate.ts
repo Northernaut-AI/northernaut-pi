@@ -16,7 +16,8 @@
  *   5. before any grant, what is on disk now and what only prints the environment: a word that leads to an environment file
  *      through a symlink (`environFileLink`), a reader's file operand that is a link that cannot be resolved, a recursive read from
  *      `/`, `/proc` or below (`recursiveEnvironReader`), or `printsEnvironment` (printenv, a bare env/set/export/declare -x,
- *      /proc/self/environ): ask, never Jev. A granted text is no grant for a link made after it.
+ *      /proc/self/environ, and a command that prints a stored credential: gh auth token, git credential fill... `printsCredentials`):
+ *      ask, never Jev. A granted text is no grant for a link made after it.
  *   6. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
  *   6b. any other environment reader (`readsEnvironment`: `env VAR=x cmd`, process.env..., any link that cannot be resolved):

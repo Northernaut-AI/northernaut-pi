@@ -1749,7 +1749,7 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment)) || [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, "")]).some((c) => /\benv:/i.test(c)
+		return readsEnvironmentFile(command) || printsCredentials(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment)) || [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, "")]).some((c) => /\benv:/i.test(c)
 			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env/i.test(c)
 			|| /\bENV\b/.test(c)));
 	} catch {
@@ -1769,11 +1769,12 @@ function patternsLeftOut(form: string): string {
 
 /**
  * A command that only prints the environment (crew#221 review): `printenv`; `env` with no command after it; `set` with no word after
- * it; `export` or `declare -x`/`-p` with options only; or one that names a process's environment file. The gate refuses these before any
+ * it; `export` or `declare -x`/`-p` with options only; one that names a process's environment file; or one that prints a stored credential
+ * (`printsCredentials`, #52). The gate refuses these before any
  * grant. The wider `readsEnvironment` (`env CI=1 npm test` counts) runs after the grants, so a person can still grant such a command.
  */
 export function printsEnvironment(command: string): boolean {
-	if (readsEnvironmentFile(command)) return true;
+	if (readsEnvironmentFile(command) || printsCredentials(command)) return true;
 	return shellSegments(command).some((words) => {
 		const ci = commandIndex(words);
 		if (ci >= words.length) return words.some((w) => commandName(w) === "env");
@@ -1808,6 +1809,88 @@ export function readsEnvironmentFile(command: string): boolean {
 		}
 		return false;
 	});
+}
+
+/** git config keys whose value is a stored credential: `credential.*` and `http.<url>.extraheader` (actions/checkout's token). */
+const GIT_CREDENTIAL_KEY = /^(credential(\.|$)|http\..*extraheader$)/i;
+/** Registry credential keys of npm, pnpm, yarn and bun: `_authToken`, `//host/:_auth`, `_password`, yarn's `npmAuthToken`/`npmAuthIdent`. */
+const NPM_AUTH_KEY = /(^|[:/])_(auth|authtoken|password)$|(^|\.)npmauth(token|ident)$/i;
+/** Programs `credentialPrinterAt` reads; any other word is checked only for a `git-credential-*` or `docker-credential-*` helper name. */
+const CREDENTIAL_CLIS = new Set(["git", "gh", "glab", "npm", "pnpm", "yarn", "bun", "aws", "gcloud", "az", "heroku", "vercel", "vc", "fly", "flyctl", "security"]);
+
+/** Whether the program at `words[k]`, named `name` (`commandName`), prints a stored credential with the words after it (#52). */
+function credentialPrinterAt(name: string, words: string[], k: number): boolean {
+	if (/^(git|docker)-credential-/.test(name)) return true;
+	if (!CREDENTIAL_CLIS.has(name)) return false;
+	const rest = words.slice(k + 1);
+	const has = (re: RegExp) => rest.some((w) => re.test(w));
+	if (name === "git") {
+		const si = subcommand(words, k + 1, GIT_VALUE_OPTS);
+		const [sub = "", args] = [words[si], words.slice(si + 1)];
+		if (sub === "credential") return args.some((a) => a === "fill" || a === "get");
+		// A list or regexp read prints every key, the extraheader too; any read or write of a credential key counts (fails closed).
+		if (sub === "config") return args.some((a) => GIT_CREDENTIAL_KEY.test(a) || /^(--list|-l|--get-regexp|--get-urlmatch|list)$/.test(a));
+		return sub.startsWith("credential-");
+	}
+	if (name === "gh" || name === "glab") {
+		const gi = subcommand(words, k + 1, GH_VALUE_OPTS);
+		const vi = subcommand(words, gi + 1, GH_VALUE_OPTS);
+		const [group, verb, args] = [words[gi], words[vi], words.slice(vi + 1)];
+		// `-t` may sit in a cluster (`-at`); a cluster with a `t` in an attached value (`-hgithub.com`) counts too (fails closed).
+		if (group === "auth") return verb === "token" || (verb === "status" && args.some((a) => a === "--show-token" || /^-[^-]*t/.test(a)));
+		return group === "config" && verb === "get" && args.some((a) => a === "oauth_token" || a === "token");
+	}
+	if (["npm", "pnpm", "yarn", "bun"].includes(name)) {
+		const npmToken = name === "npm" && (rest.find((w) => !w.startsWith("-")) === "token" || rest.some((w, i) => w === "token" && /^(list|ls|create|revoke)$/.test(rest[i + 1] ?? "")));
+		return npmToken || has(NPM_AUTH_KEY) || (name === "yarn" && rest.includes("--no-redacted"));
+	}
+	if (name === "aws") return (rest.includes("configure") && has(/^(export-credentials|(.*\.)?(aws_secret_access_key|aws_session_token))$/i)) || rest.includes("get-login-password");
+	if (name === "gcloud") return has(/^print-(access|identity|refresh)-token$/) || rest.includes("config-helper");
+	if (name === "az") return rest.includes("get-access-token");
+	if (name === "heroku") return rest.includes("auth:token");
+	if (name === "vercel" || name === "vc") return rest.includes("tokens"); // `tokens create` prints a new token, `tokens` lists them
+	if (name === "fly" || name === "flyctl") return rest.includes("auth") && rest.includes("token");
+	// macOS `security`: `-w` prints the password, `-g` prints it on stderr; a value option's letter (`-s name`) ends the cluster.
+	const find = rest.findIndex((w) => /^find-(generic|internet)-password$/.test(w));
+	return rest.includes("dump-keychain") || (find >= 0 && rest.slice(find + 1).some((w) => /^-[^-acCDGjlrs]*[gw]/.test(w)));
+}
+
+/**
+ * Whether a command prints a stored credential (#52): `gh auth token`, `gh auth status -t`/`--show-token`, `git credential fill|get`, a
+ * `git credential-*`, `git-credential-*` or `docker-credential-*` helper, `git config` on a `credential.*` or `http.*extraheader` key or
+ * with `--list`/`--get-regexp`/`--get-urlmatch`, `npm token`, an npm/pnpm/yarn/bun registry auth key, `yarn config --no-redacted`, `aws configure
+ * get` of a secret key, `aws configure export-credentials`, `aws ecr get-login-password`, `gcloud auth print-*-token`, `gcloud config
+ * config-helper`, `az account get-access-token`, `heroku auth:token`, `vercel tokens`, `fly auth token`, macOS `security find-*-password
+ * -w`/`-g` and `dump-keychain`, PowerShell's `Get-StoredCredential`, `ConvertFrom-SecureString` and `.GetNetworkCredential()`. Found as
+ * crew's person-only commands are (`runsPersonOnlyCrew`): the program word anywhere in each simple command (`sudo`, `timeout 5`, `find
+ * -exec`, `xargs`), in substitutions and in the shell code a program runs (`shellScripts`), in each scanner spelling; quoted text is data.
+ * Deeper than 4 levels, over MAX_READ_CHARS, or a command it throws on, counts (fails closed). `gh auth status` alone does not.
+ */
+export function printsCredentials(command: string, depth = 0): boolean {
+	try {
+		if (depth > MAX_OUTBOUND_DEPTH || command.length > MAX_READ_CHARS) return true;
+		return scannedForms(command).some((form) => {
+			if (/\b(get-storedcredential|convertfrom-securestring)\b|\.getnetworkcredential\s*\(/i.test(form.replace(/['"`\\]/g, ""))) return true;
+			if (substitutions(form).some((s) => printsCredentials(s, depth + 1))) return true;
+			let words: string[] = [];
+			let raws: string[] = []; // with backslashes, for a Windows path (`C:\\bin\\gh.exe`)
+			for (const t of [...lexShell(form), { op: ";" }]) {
+				if ("word" in t) {
+					words.push(t.word);
+					raws.push(t.raw);
+					continue;
+				}
+				if (words.some((w, k) => credentialPrinterAt(commandName(w), words, k) || credentialPrinterAt(commandName(raws[k]), words, k))) return true;
+				const scripts = shellScripts(words);
+				if (!scripts || scripts.some((sc) => sc !== form && printsCredentials(sc, depth + 1))) return true;
+				words = [];
+				raws = [];
+			}
+			return false;
+		});
+	} catch {
+		return true;
+	}
 }
 
 /**
