@@ -269,6 +269,12 @@ function searchArgs(words: string[], tool: string): { operands: string[]; opts: 
 
 /** A shell glob as fnmatch reads it, in case, for grep's `--include`, `--exclude` and `--exclude-dir` (`\` is literal: fewer excludes, fails closed). */
 const fnmatch = (glob: string, name: string) => new RegExp(`^${glob.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".").replace(/\[!/g, "[^")}$`).test(name);
+/**
+ * Folders the #48 walk never enters below a start, at any depth: dependencies, build output, caches and git's own folder, where a person
+ * keeps no credentials of their own (a `.env` a worker writes there is a Tier 2 write first). So a crew `grep -r foo .` in a JS worktree
+ * lists its own folders only, not a large `node_modules`. A start that names one is still walked.
+ */
+const WALK_SKIP = new Set(["node_modules", ".git", "vendor", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", ".turbo", "coverage", ".cache"]);
 const longPrefix = (w: string, full: string) => w.length > 4 && full.startsWith(w.split("=")[0]); // getopt_long takes a start (`--recur`)
 
 /**
@@ -291,7 +297,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	const args = searchArgs(words.slice(gi), name);
 	const has = (...names: string[]) => args.opts.some(([n]) => names.includes(n));
 	let reads = (_rel: string, _base: string) => true;
-	let skipDir = (_base: string) => false;
+	let skipDir = (base: string) => WALK_SKIP.has(base);
 	if (name === "grep") {
 		if (!has("-r", "-R", "--recursive", "--dereference-recursive") && !args.opts.some(([n, v]) => (n === "-d" || n === "--directories") && v === "recurse")
 			&& !raw.some((w) => longPrefix(w, "--recursive") || longPrefix(w, "--dereference-recursive"))) return undefined;
@@ -302,7 +308,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 			return last ?? filters[0]?.[0] !== "--include";
 		};
 		const dirs = args.opts.filter(([n]) => n === "--exclude-dir").map(([, g]) => g);
-		skipDir = (base) => dirs.some((g) => fnmatch(g, base));
+		skipDir = (base) => WALK_SKIP.has(base) || dirs.some((g) => fnmatch(g, base));
 	} else if (name === "rg") {
 		const all = has("--hidden", "-.", "-u", "--unrestricted") || raw.some((w) => w.startsWith("--no-ignore")); // `-u` is `--no-ignore`, `-uu` adds `--hidden`
 		const globs = args.opts.filter(([n, v]) => ["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!")).map(([, v]) => globMatcher(v, true));

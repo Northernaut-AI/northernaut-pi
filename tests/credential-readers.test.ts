@@ -209,3 +209,28 @@ describe("a recursive read that reaches a credential file in the project (#48)",
 		}
 	});
 });
+
+/** #48 fix round: the walk skips dependency, build, cache and git folders, so a JS worktree with a large node_modules stays in budget. */
+describe("the credential walk skips node_modules, .git and other tool folders (#48)", () => {
+	const w = mkdtempSync(join(tmpdir(), "gate-cred-js-"));
+	after(() => rmSync(w, { recursive: true, force: true }));
+	for (let i = 0; i < 700; i++) mkdirSync(join(w, "node_modules", `p${i}`, "lib"), { recursive: true });
+	for (const f of [".git/objects/aa", "dist/x", "coverage/lcov", ".cache/y", "src/b"]) mkdirSync(join(w, f), { recursive: true });
+	for (const f of ["package.json", "src/a.ts", "src/b/c.ts"]) writeFileSync(join(w, f), "foo\n");
+	for (const f of ["node_modules/p1/.env", ".git/objects/aa/.npmrc", "dist/x/.env", "coverage/lcov/.envrc"]) writeFileSync(join(w, f), "FAKE=1\n");
+	test("crew role: `grep -r foo .` stays read-only (no Jev); a .env only below a skipped folder does not count", async () => {
+		assert.deepEqual(await gateWith("grep -r foo .", { CREW_ROLE: "worker" }, {}, w), { verdict: undefined, asked: [] });
+		assert.equal(recursiveCredentialRead(w, shellWords("grep -r foo ."), new RealPaths(500)), undefined);
+		assert.notEqual(recursiveCredentialRead(w, shellWords("grep -r foo node_modules"), new RealPaths(500)), undefined, "a start that names one is walked");
+	});
+	test("crew role: a .env at the root still counts", async () => {
+		writeFileSync(join(w, ".env"), "FAKE=1\n");
+		try {
+			assert.equal(recursiveCredentialRead(w, shellWords("grep -r foo ."), new RealPaths(500)), ".env");
+			const { verdict, asked } = await gateWith("grep -r foo .", { CREW_ROLE: "worker" }, { rating: 0 }, w);
+			assert.deepEqual([verdict?.block, asked], [true, []]);
+		} finally {
+			rmSync(join(w, ".env"));
+		}
+	});
+});
