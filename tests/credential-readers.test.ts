@@ -1,0 +1,437 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import gate from "../extensions/permission-gate.ts";
+import { MAX_READ_CHARS, RealPaths, isOutbound, isReadOnly, printsCredentials, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
+
+/** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
+const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
+after(() => rmSync(proj, { recursive: true, force: true }));
+
+/** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
+async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No" } = {}, cwd = proj) {
+	const asked: string[] = [];
+	const ctx = {
+		cwd,
+		hasUI: opts.ui !== undefined,
+		ui: { select: async () => opts.ui },
+		signal: undefined,
+		modelRegistry: {
+			findOfType: () => ({}),
+			classify: async (_m: unknown, req: { state: { command: string } }) => {
+				asked.push(req.state.command);
+				return { stopReason: "stop", answers: { destructive: { type: "bool", probability: opts.rating ?? 0 } } };
+			},
+		},
+	};
+	let h: ((event: unknown, ctx: unknown) => Promise<unknown>) | undefined;
+	gate({ on: (name: string, fn: typeof h) => { if (name === "tool_call") h = fn; } } as never);
+	const keys = ["CREW_ROLE", "CREW_GRANTED_COMMANDS", "CREW_ALLOWED_COMMANDS", "CREW_HOME"];
+	const saved = keys.map((k) => process.env[k]);
+	for (const k of keys) delete process.env[k];
+	Object.assign(process.env, env);
+	try {
+		return { verdict: (await h!({ toolName: "bash", input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined, asked };
+	} finally {
+		keys.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+	}
+}
+
+/** #52: every command the issue and the brief list, and the other spellings of the same tools. */
+const PRINTERS = [
+	"gh auth token", "gh auth token --hostname github.com", "gh auth status -t", "gh auth status --show-token", "gh auth status -h github.com -t", "gh auth status -at", "gh config get oauth_token -h github.com", "glab auth status --show-token",
+	"git credential fill", "git credential get", "printf 'host=github.com\\n' | git credential fill", "git credential-store get", "echo host=github.com | git credential-store get", "git credential-osxkeychain get", "git credential-manager get", "git credential-cache get",
+	"/usr/lib/git-core/git-credential-libsecret get", "git-credential-store get",
+	"git config --get credential.helper", "git config --get-all credential.https://github.com.username", "git config --get-regexp credential", "git config --get-regexp '^http'", "git config --get http.https://github.com/.extraheader", "git config http.extraheader", "git config --list", "git config -l", "git config list", "git config --get-urlmatch http https://github.com", "git -C . config --get credential.helper",
+	"npm token list", "npm token ls", "npm token create", "npm --registry https://r.example token list", "npm config get //registry.npmjs.org/:_authToken", "npm config get _authToken", "npm get //r.example/:_auth", "npm config get //r.example/:_password",
+	"pnpm config get //registry.npmjs.org/:_authToken", "yarn config get npmAuthToken", "yarn config get npmScopes.acme.npmAuthToken", "yarn config --no-redacted", "bun pm config get _authToken",
+	"docker-credential-desktop get", "docker-credential-osxkeychain list", "echo https://index.docker.io/v1/ | docker-credential-pass get",
+	"aws configure get aws_secret_access_key", "aws configure get aws_session_token", "aws configure get default.aws_secret_access_key", "aws configure get profile.ci.aws_session_token", "aws configure export-credentials", "aws configure export-credentials --format env", "aws ecr get-login-password | docker login --password-stdin x",
+	"gcloud auth print-access-token", "gcloud auth print-identity-token", "gcloud auth application-default print-access-token", "gcloud config config-helper --format=json",
+	"az account get-access-token", "az account get-access-token --resource https://x", "heroku auth:token", "vercel tokens", "vercel tokens create ci", "vc tokens list", "fly auth token", "flyctl auth token",
+	"security find-generic-password -s github -w", "security find-generic-password -ws github", "security find-internet-password -g -s github.com", "security dump-keychain -d",
+	"Get-StoredCredential -Target github", "(Get-StoredCredential -Target x).Password", "$p | ConvertFrom-SecureString -AsPlainText", "$c.GetNetworkCredential().Password",
+];
+/** Wrappers and nested shells, as for crew's person-only commands: anywhere, at any depth (#45). */
+const WRAPPED = [
+	"sudo gh auth token", "timeout 5 gh auth token", "env GH_HOST=x gh auth token", "nohup git credential fill", "xargs git credential fill < q", "find . -name gh -exec gh auth token \\;", "npm test && gh auth token", "true; npm token list",
+	"bash -c 'gh auth token'", "sh -c \"git credential fill\"", "sh -c \"sh -c 'gh auth token'\"", "eval 'gh auth token'", "env -S'gh auth token'", "pwsh -Command Get-StoredCredential", "cmd /c gh auth token", "ssh host gh auth token",
+	"echo \"$(gh auth token)\"", "echo $(gh auth token)", "echo `gh auth token`", "cat <(gh auth token)", "bash <<EOF\ngh auth token\nEOF", "g\\h auth token", "\"gh\" auth token", "$'\\x67h' auth token", "C:\\bin\\gh.exe auth token", "/usr/bin/gh auth token",
+	"echo x;\u3000gh auth token", "gh auth to\rken",
+];
+/** Not printers: `gh auth status` without `-t`, `yarn npm whoami --json`, quoted text, other config keys and commands. */
+const NOT_PRINTERS = [
+	"gh auth status", "gh auth status -h github.com", "gh auth status --hostname github.com", "gh pr list", "gh config get editor", "yarn npm whoami --json", "yarn npm whoami",
+	"git status", "git config user.name", "git config --get user.email", "git config core.autocrlf false", "git -c credential.helper= status", "git commit -m \"gh auth token\"", "git log --grep 'git credential fill'", "grep -rn 'gh auth token' docs", "printf '%s' 'npm token list'",
+	"npm test", "npm test -- --grep token", "npm install", "npm config get registry", "pnpm config get registry", "yarn config get npmRegistryServer", "npm run test_auth", "docker login --password-stdin x", "docker ps",
+	"aws s3 ls", "aws configure get region", "aws configure list", "gcloud config list", "gcloud auth list", "az account show", "heroku apps", "security find-generic-password -s github", "security find-generic-password -sgithub", "security find-generic-password -a w",
+	"echo ConvertTo-SecureString",
+];
+
+describe("printsCredentials (#52)", () => {
+	for (const c of [...PRINTERS, ...WRAPPED]) test(`prints a credential: ${JSON.stringify(c)}`, () => assert.equal(printsCredentials(c), true));
+	for (const c of NOT_PRINTERS) test(`no printer: ${JSON.stringify(c)}`, () => assert.equal(printsCredentials(c), false));
+	test("deeper than 4 levels, over MAX_READ_CHARS, or one it throws on: counts (fails closed); a long command is read in time", () => {
+		let nested = "true";
+		for (let i = 0; i < 6; i++) nested = `sh -c ${JSON.stringify(nested)}`;
+		assert.equal(printsCredentials(nested), true);
+		assert.equal(printsCredentials(`echo ${"a".repeat(MAX_READ_CHARS)}`), true);
+		assert.equal(printsCredentials(undefined as unknown as string), true);
+		const started = Date.now();
+		assert.equal(printsCredentials("gh ".repeat(6600)), false);
+		assert.ok(Date.now() - started < 2000, "a long command is read in time");
+	});
+	test("a printer is an environment reader and on the true-reader list (`printsEnvironment`); `gh auth status` is neither", () => {
+		for (const c of ["gh auth token", "sudo git credential fill", "bash -c 'npm token list'"]) {
+			assert.equal(readsEnvironment(c), true, c);
+			assert.equal(printsEnvironment(c), true, c);
+		}
+		assert.equal(readsEnvironment("gh auth status"), false);
+		assert.equal(printsEnvironment("gh auth status"), false);
+	});
+});
+
+describe("the gate: a credential printer never reaches Jev (#52)", () => {
+	const SAMPLE = ["gh auth token", "gh auth status --show-token", "echo host=github.com | git credential-store get", "git config --get credential.helper", "npm token list", "aws configure export-credentials", "gcloud auth print-access-token", "security find-generic-password -s x -w", "timeout 5 gh auth token", "bash -c 'git credential fill'"];
+	test("crew role: refused, Jev never asked, even when Jev would rate it safe, even when granted or on the allowed list", async () => {
+		for (const c of SAMPLE) {
+			for (const env of [{}, { CREW_GRANTED_COMMANDS: JSON.stringify([c]) }, { CREW_ALLOWED_COMMANDS: JSON.stringify([c]) }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", ...env });
+				assert.equal(verdict?.block, true, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+		assert.equal((await gateWith("gh auth token", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): gh auth token");
+	});
+	test("person session: asked, never Jev; Yes runs it, No blocks it", async () => {
+		for (const c of SAMPLE) {
+			const yes = await gateWith(c, {}, { ui: "Yes" });
+			assert.deepEqual([yes.verdict, yes.asked], [undefined, []], c);
+			const no = await gateWith(c, {}, { ui: "No" });
+			assert.deepEqual([no.verdict?.reason, no.asked], ["Unchecked command: not approved", []], c);
+		}
+	});
+	test("`gh auth status` without -t and `yarn npm whoami --json` go to Jev as before", async () => {
+		for (const c of ["gh auth status", "yarn npm whoami --json"]) {
+			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, env, { rating: 0 });
+				assert.deepEqual([verdict, asked], [undefined, [c]], c);
+			}
+		}
+	});
+});
+
+/** #48: a project with fake credential files only (`FAKE=1`); no real credential file is read. */
+describe("a recursive read that reaches a credential file in the project (#48)", () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-cred-walk-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	for (const f of [".git", "src/b", "sub/deep", "tpl", "npm", "rc", "clean", "fol", "links"]) mkdirSync(join(d, f), { recursive: true });
+	for (const f of ["src/a.ts", "src/b/c.ts", "tpl/x.ts", "clean/x.ts"]) writeFileSync(join(d, f), "KEY=src\n");
+	for (const f of [".env", "sub/deep/.env.local", "npm/.npmrc", "rc/.envrc"]) writeFileSync(join(d, f), "FAKE=1\n");
+	writeFileSync(join(d, "tpl/.env.example"), "FAKE=\n");
+	const links = process.platform !== "win32";
+	if (links) {
+		symlinkSync("sub", join(d, "lnk"));
+		symlinkSync("../sub", join(d, "fol/x"));
+		symlinkSync("../clean/x.ts", join(d, "links/.env"));
+	}
+	const reach = (c: string, fsr = new RealPaths()) => recursiveCredentialRead(d, shellWords(c), fsr);
+
+	const REACHES: [string, string][] = [
+		["grep -r KEY .", ".env"], ["grep -r KEY", ".env"], ["grep -rn KEY sub", "sub/deep/.env.local"], ["grep -R KEY npm", "npm/.npmrc"], ["grep --recursive KEY rc", "rc/.envrc"], ["grep --recur KEY rc", "rc/.envrc"],
+		["grep -d recurse KEY sub", "sub/deep/.env.local"], ["grep --directories=recurse KEY sub", "sub/deep/.env.local"], ["grep -rn -e KEY sub", "sub/deep/.env.local"], ["grep -r -m 5 KEY", ".env"], ["sudo grep -r KEY sub", "sub/deep/.env.local"],
+		["grep -r --exclude=*.ts KEY .", ".env"], ["grep -r --exclude=.env KEY sub", "sub/deep/.env.local"], ["grep -r --exclude=.ENV* KEY .", ".env"], ["grep -r --include=.env* KEY .", ".env"], ["grep -r --exclude=.env* --include=.env* KEY sub", "sub/deep/.env.local"],
+		["grep -r --exclude-dir=sub --exclude-dir=rc --exclude=.env KEY .", "npm/.npmrc"], ["grep -r --null-data KEY src", ".env"], ["grep -r KEY s*", "sub/deep/.env.local"],
+		["rg --hidden KEY .", ".env"], ["rg --hidden KEY sub", "sub/deep/.env.local"], ["rg -uu KEY", ".env"], ["rg -uuu KEY", ".env"], ["rg -u -u KEY", ".env"], ["rg -u KEY", ".env"], ["rg --unrestricted KEY", ".env"], ["rg -. KEY", ".env"], ["rg -n. KEY", ".env"],
+		["rg --no-ignore KEY .", ".env"], ["rg --no-ignore-vcs KEY .", ".env"], ["rg -g .env KEY", ".env"], ["rg --glob=* KEY", ".env"], ["rg --iglob .ENV KEY", ".env"], ["rg -g **/.npmrc KEY", "npm/.npmrc"],
+		["ag -u KEY", ".env"], ["ag --hidden KEY sub", "sub/deep/.env.local"], ["ag --unrestricted KEY", ".env"], ["ag --hid KEY", ".env"], ["ag -u KEY .env", ".env"],
+		["ack KEY", ".env"], ["ack KEY rc", "rc/.envrc"], ["ack KEY npm/.npmrc", "npm/.npmrc"],
+		["git grep --no-index KEY", ".env"], ["git grep --untracked KEY", ".env"], ["git grep --no-exclude-standard --untracked KEY", ".env"], ["git grep --no-index KEY -- sub", "sub/deep/.env.local"],
+	];
+	const NONE = ["rg foo .", "rg foo src", "rg foo", "rg -n foo src tpl", "rg -g *.ts KEY", "rg -g !.env KEY", "rg -U KEY", "grep -rn foo src", "grep -r foo clean", "grep -r foo tpl", "grep -rn foo src clean",
+		"grep -r --exclude=.env* --exclude=.npmrc --exclude=.envrc KEY .", "grep -r --exclude-dir=sub --exclude-dir=npm --exclude-dir=rc --exclude=.env KEY .", "grep -r --include=*.ts KEY .", "grep -r --exclude=.env* --include=*.ts KEY sub",
+		"grep KEY .env", "grep -n KEY src/a.ts", "git grep foo", "git grep --cached foo", "ag KEY", "ag -U KEY", "ag --hidden KEY src", "ack KEY src", "cat .env", "find . -name x"];
+
+	for (const [c, path] of REACHES) {
+		test(`reaches ${path}: ${c}`, () => assert.equal(reach(c), path));
+	}
+	for (const c of NONE) test(`reaches none: ${c}`, () => assert.equal(reach(c), undefined));
+	test("crew: a read-only recursive read that reaches one is not read-only, also in a compound; a person keeps today's rule", () => {
+		for (const c of ["grep -r KEY .", "grep -rn KEY sub | head -3", `cd ${d} && rg --hidden KEY`, "rg -uu KEY", "grep -r --exclude=x KEY sub"]) {
+			assert.equal(isReadOnly(c, d, true, process.platform, undefined, true), false, c);
+			assert.equal(isReadOnly(c, d, true), true, `person: ${c}`);
+		}
+		for (const c of ["rg foo .", "rg foo src", "grep -rn foo src", "grep -r foo clean | sort", "grep -r foo tpl", "cat src/a.ts"]) assert.equal(isReadOnly(c, d, true, process.platform, undefined, true), true, c);
+		assert.equal(isReadOnly("grep -r KEY .", d, false, process.platform, undefined, true), false, "the powershell tool too");
+	});
+	test("over the resolver's budget, a bad glob, or `git -C dir grep`: unchecked (fails closed)", () => {
+		assert.equal(reach("grep -r KEY src", new RealPaths(1)), "unchecked");
+		assert.equal(isReadOnly("grep -r KEY src", d, true, process.platform, new RealPaths(1), true), false);
+		assert.equal(reach("grep -r --exclude=[ KEY sub"), "unchecked");
+		assert.equal(reach("git -C sub grep --no-index KEY"), "unchecked");
+	});
+	test("links: a start link is followed; one below the start only by a reader that follows links; a link named .env counts by name", { skip: !links && "symlinks need admin rights on Windows" }, () => {
+		assert.equal(reach("grep -r KEY lnk"), "sub/deep/.env.local");
+		assert.equal(reach("grep -R KEY fol"), "sub/deep/.env.local");
+		assert.equal(reach("rg --hidden -L KEY fol"), "sub/deep/.env.local");
+		assert.equal(reach("grep -r KEY fol"), undefined);
+		assert.equal(reach("rg --hidden KEY fol"), undefined);
+		assert.equal(reach("grep -r KEY links"), "links/.env");
+	});
+
+	test("the gate, crew role: refused before Jev and before the grants; plain reads stay read-only; others go to Jev as before", async () => {
+		for (const c of ["grep -r KEY .", "rg --hidden KEY", "rg -uu KEY sub", "ag -u KEY", "ack KEY", "git grep --no-index KEY", "git grep --untracked KEY"]) {
+			for (const env of [{}, { CREW_GRANTED_COMMANDS: JSON.stringify([c]) }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", ...env }, { rating: 0 }, d);
+				assert.equal(verdict?.reason, `Unchecked command (blocked: no UI to confirm): ${c}`, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+		for (const c of ["rg foo .", "rg foo src", "grep -rn foo src", "grep -r foo clean"]) assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, {}, d), { verdict: undefined, asked: [] }, c);
+		for (const c of ["git grep foo", "ack foo src", "ag --hidden KEY src"]) assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+	});
+	test("the gate, person session: today's behaviour (grep -r is read-only, ag -u goes to Jev)", async () => {
+		assert.deepEqual(await gateWith("grep -r KEY .", {}, {}, d), { verdict: undefined, asked: [] });
+		assert.deepEqual(await gateWith("ag -u KEY", {}, { rating: 0 }, d), { verdict: undefined, asked: ["ag -u KEY"] });
+	});
+	test("no git: 600 folders stay within the walk's own entries budget (not the 500-call one); over its entries, unchecked", async () => {
+		const big = mkdtempSync(join(tmpdir(), "gate-cred-big-"));
+		try {
+			for (let i = 0; i < 600; i++) mkdirSync(join(big, `d${i}`));
+			assert.deepEqual(await gateWith("grep -r KEY .", { CREW_ROLE: "worker" }, {}, big), { verdict: undefined, asked: [] });
+			assert.equal(recursiveCredentialRead(big, shellWords("grep -r KEY ."), new RealPaths(500), { left: 100 }), "unchecked");
+		} finally {
+			rmSync(big, { recursive: true, force: true });
+		}
+	});
+});
+
+/** #48 fix round: the walk skips dependency, build, cache and git folders, so a JS worktree with a large node_modules stays in budget. */
+describe("the credential walk skips node_modules and .git (#48)", () => {
+	const w = mkdtempSync(join(tmpdir(), "gate-cred-js-"));
+	after(() => rmSync(w, { recursive: true, force: true }));
+	for (let i = 0; i < 700; i++) mkdirSync(join(w, "node_modules", `p${i}`, "lib"), { recursive: true });
+	for (const f of [".git/objects/aa", "dist/x", "coverage/lcov", ".cache/y", "src/b"]) mkdirSync(join(w, f), { recursive: true });
+	for (const f of ["package.json", "src/a.ts", "src/b/c.ts"]) writeFileSync(join(w, f), "foo\n");
+	for (const f of ["node_modules/p1/.env", ".git/objects/aa/.npmrc"]) writeFileSync(join(w, f), "FAKE=1\n");
+	test("crew role: `grep -r foo .` stays read-only (no Jev); a .env only below a skipped folder does not count", async () => {
+		assert.deepEqual(await gateWith("grep -r foo .", { CREW_ROLE: "worker" }, {}, w), { verdict: undefined, asked: [] });
+		assert.equal(recursiveCredentialRead(w, shellWords("grep -r foo ."), new RealPaths(500)), undefined);
+		assert.notEqual(recursiveCredentialRead(w, shellWords("grep -r foo node_modules"), new RealPaths(500)), undefined, "a start that names one is walked");
+	});
+	test("crew role: a .env at the root still counts", async () => {
+		writeFileSync(join(w, ".env"), "FAKE=1\n");
+		try {
+			assert.equal(recursiveCredentialRead(w, shellWords("grep -r foo ."), new RealPaths(500)), ".env");
+			const { verdict, asked } = await gateWith("grep -r foo .", { CREW_ROLE: "worker" }, { rating: 0 }, w);
+			assert.deepEqual([verdict?.block, asked], [true, []]);
+		} finally {
+			rmSync(join(w, ".env"));
+		}
+	});
+});
+
+/** #48 fix round: a `!` line in an ignore file makes plain rg and ag read a dotfile. Plain rg and ag do not walk: only the ignore files from
+ * the start folder up to the git root are read. */
+describe("plain rg and ag count when an ignore file from the start up to the git root lets a credential file in (#48)", () => {
+	const n = mkdtempSync(join(tmpdir(), "gate-cred-neg-"));
+	after(() => rmSync(n, { recursive: true, force: true }));
+	for (const f of [".git", "src", "sub/deep", "npm"]) mkdirSync(join(n, f), { recursive: true });
+	for (const f of [".env", "sub/deep/.env.local", "npm/.npmrc"]) writeFileSync(join(n, f), "FAKE=1\n");
+	writeFileSync(join(n, "src/a.ts"), "foo\n");
+	const reach = (c: string, cwd = n) => recursiveCredentialRead(cwd, shellWords(c), new RealPaths(500));
+	const LETS = /\(lets in a credential file\)$/;
+	const withFile = (f: string, text: string, fn: () => void) => {
+		writeFileSync(join(n, f), text);
+		try {
+			fn();
+		} finally {
+			rmSync(join(n, f));
+		}
+	};
+	test("no negation: plain rg and ag reach none and stay as before", () => {
+		withFile(".gitignore", "node_modules\n.env\n!src\n!.env.example\n# !.env in a comment\n", () => {
+			for (const c of ["rg foo .", "rg foo", "ag foo", "rg foo sub"]) assert.equal(reach(c), undefined, c);
+			assert.equal(isReadOnly("rg foo .", n, true, process.platform, undefined, true), true);
+		});
+	});
+	test("a negation that names a credential file in the start, a folder above it or the git root: counts; a person keeps today's rule", () => {
+		withFile(".gitignore", ".env\n!.env\n", () => {
+			for (const c of ["rg foo .", "ag foo", "rg foo"]) assert.equal(reach(c), ".gitignore (lets in a credential file)", c);
+			assert.match(reach("rg foo deep", join(n, "sub")) ?? "", LETS, "the git root above the start, from a cwd below it");
+			assert.equal(isReadOnly("rg foo .", n, true, process.platform, undefined, true), false);
+			assert.equal(isReadOnly("rg foo .", n, true), true, "a person keeps today's rule");
+		});
+		withFile("sub/.ignore", "!*.env*\n", () => {
+			assert.match(reach("rg foo sub") ?? "", LETS);
+			assert.match(reach("rg foo sub/deep") ?? "", LETS, "a folder between the start and the git root");
+		});
+		withFile("npm/.rgignore", "!/.npmrc\n", () => assert.match(reach("rg foo npm") ?? "", LETS));
+		withFile(".rgignore", "!**/.env.local\n", () => assert.match(reach("rg foo") ?? "", LETS));
+	});
+	test("a negation deeper below the start is not seen by plain rg (no walk); the hidden forms still walk", () => {
+		withFile("sub/.gitignore", "!.env.local\n", () => {
+			assert.equal(reach("rg foo ."), undefined);
+			assert.equal(reach("rg --hidden foo ."), ".env");
+		});
+	});
+	test("rg with a positive glob keeps its own rule: the glob decides", () => {
+		withFile(".gitignore", "!.env\n", () => assert.equal(reach("rg -g *.ts foo"), undefined));
+	});
+	test("crew role: in a tree of 600 folders with no negation `rg foo .` stays read-only; a root `!.env` still counts", async () => {
+		const big = mkdtempSync(join(tmpdir(), "gate-cred-rg600-"));
+		try {
+			mkdirSync(join(big, ".git"));
+			for (let i = 0; i < 600; i++) mkdirSync(join(big, `d${i}`));
+			writeFileSync(join(big, ".env"), "FAKE=1\n");
+			writeFileSync(join(big, ".gitignore"), ".env\n");
+			assert.deepEqual(await gateWith("rg foo .", { CREW_ROLE: "worker" }, {}, big), { verdict: undefined, asked: [] });
+			writeFileSync(join(big, ".gitignore"), ".env\n!.env\n");
+			const { verdict, asked } = await gateWith("rg foo .", { CREW_ROLE: "worker" }, { rating: 0 }, big);
+			assert.deepEqual([verdict?.block, asked], [true, []]);
+		} finally {
+			rmSync(big, { recursive: true, force: true });
+		}
+	});
+});
+
+/** Fix round: long options are read as getopt_long reads them, by any start; an ambiguous start counts (fails closed). */
+describe("long-option starts count as getopt reads them (#43, #48)", () => {
+	const a = mkdtempSync(join(tmpdir(), "gate-cred-abbr-"));
+	after(() => rmSync(a, { recursive: true, force: true }));
+	mkdirSync(join(a, "src"));
+	mkdirSync(join(a, ".git"));
+	writeFileSync(join(a, "src/x.ts"), "foo\n");
+	writeFileSync(join(a, ".env"), "FAKE=1\n");
+	const reach = (c: string) => recursiveCredentialRead(a, shellWords(c), new RealPaths(500));
+	for (const c of ["grep --recur KEY .", "grep --rec KEY .", "grep --re KEY .", "grep --deref KEY .", "grep --dir=recurse KEY .", "grep --direc recurse KEY .", "rg --hid KEY", "rg --h KEY", "rg --unr KEY", "rg --no-ig KEY",
+		"ag --hi KEY", "ag --unre KEY", "git grep --no-ind KEY", "git grep --untr KEY", "git grep --no-exc KEY", "git grep --no KEY"]) {
+		test(`credential walk: ${c}`, () => assert.equal(reach(c), ".env"));
+	}
+	for (const c of ["grep --regexp=KEY .", "grep --color KEY .", "rg --heading foo .", "rg --no-heading foo .", "rg --no-filename foo .", "ag --nocolor foo", "git grep --cached KEY", "git grep --count KEY"]) {
+		test(`not recursive or hidden: ${c}`, () => assert.equal(reach(c), undefined));
+	}
+	for (const c of ["grep --recur KEY /proc", "grep --re KEY /", "grep --dir=recurse KEY /proc", "grep --deref KEY /proc", "git grep --no-ind KEY /proc"]) {
+		test(`/proc check: ${c}`, () => assert.equal(recursiveEnvironReader(a, shellWords(c)), "environ"));
+	}
+	for (const c of ["rg --fol foo src", "grep --deref foo src", "ag --foll foo src"]) {
+		test(`follows links: ${c}`, () => assert.equal(recursiveEnvironReader(a, shellWords(c)), "follows"));
+	}
+	test("a person session: an abbreviated recursive read of /proc is asked about, never Jev", async () => {
+		const { verdict, asked } = await gateWith("grep --recur KEY /proc", {}, { rating: 0 }, a);
+		assert.deepEqual([verdict?.block, asked], [true, []]);
+	});
+});
+
+/** Review I1/I2: in a git repository git lists the files, so no folder count can park a search, and build output is searched too. */
+describe("in a git repository the credential search uses git's listings (#48 review)", () => {
+	const g = mkdtempSync(join(tmpdir(), "gate-cred-git-"));
+	after(() => rmSync(g, { recursive: true, force: true }));
+	const git = (...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", ...args], { cwd: g, stdio: "ignore" });
+	git("init", "-q");
+	for (let i = 0; i < 600; i++) {
+		mkdirSync(join(g, "src", `m${i}`), { recursive: true });
+		writeFileSync(join(g, "src", `m${i}`, "a.ts"), "foo\n");
+	}
+	mkdirSync(join(g, "node_modules", "p"), { recursive: true });
+	writeFileSync(join(g, "node_modules", "p", ".env"), "FAKE=1\n");
+	writeFileSync(join(g, ".gitignore"), "node_modules/\ndist/\n.env\n");
+	const reach = (c: string) => recursiveCredentialRead(g, shellWords(c), new RealPaths(500));
+	const withFile = (f: string, fn: () => void | Promise<void>) => async () => {
+		mkdirSync(join(g, f, ".."), { recursive: true });
+		writeFileSync(join(g, f), "FAKE=1\n");
+		try {
+			await fn();
+		} finally {
+			rmSync(join(g, f));
+		}
+	};
+	test("600 folders under src, no credential file: crew `grep -rn foo src` and `grep -r foo .` stay read-only", async () => {
+		for (const c of ["grep -rn foo src", "grep -r foo .", "rg --hidden foo .", "rg foo ."]) {
+			assert.equal(reach(c), undefined, c);
+			assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, {}, g), { verdict: undefined, asked: [] }, c);
+		}
+	});
+	test("an ignored dist/.env counts for grep -r and the hidden forms, not for plain rg", withFile("dist/.env", () => {
+		for (const c of ["grep -r KEY .", "rg -uu KEY", "rg --hidden KEY .", "ag -u KEY"]) assert.equal(reach(c), "dist/.env", c);
+		assert.equal(reach("rg KEY ."), undefined);
+	}));
+	test("config/build/.env.production counts, plain rg too (not ignored)", withFile("config/build/.env.production", async () => {
+		for (const c of ["grep -r KEY .", "rg --hidden KEY .", "rg KEY .", "grep -rn KEY config"]) assert.equal(reach(c), "config/build/.env.production", c);
+		const { verdict, asked } = await gateWith("grep -r KEY .", { CREW_ROLE: "worker" }, { rating: 0 }, g);
+		assert.deepEqual([verdict?.block, asked], [true, []]);
+	}));
+	test("an ignored root .env counts for grep -r; node_modules is left out", withFile(".env", () => {
+		assert.equal(reach("grep -r KEY ."), ".env");
+		assert.equal(reach("grep -r KEY node_modules"), "node_modules/p/.env", "a start that names it is searched");
+		assert.equal(reach("rg KEY ."), undefined);
+	}));
+});
+
+/** Review I3: git aliases and PowerShell's own shells run a printer (or a person-only crew command) as nested code. */
+describe("git aliases and PowerShell's Invoke-Expression and Start-Process are read as nested commands (#52 review)", () => {
+	const PRINT = ["git -c alias.t='credential fill' t", "git -c alias.t='!gh auth token' t", "git -c alias.c=config c --get credential.helper", "git -c alias.k='!gh auth' k token", "git config alias.c 'credential fill'", "git config --global alias.x '!echo hi'", "git config set alias.x '!true'",
+		"git --config-env=alias.x=V x", "iex 'gh auth token'", "Invoke-Expression \"gh auth token\"", "invoke-expression -Command 'git credential fill'", "Start-Process gh -ArgumentList 'auth token'", "Start-Process -FilePath gh -ArgumentList auth,token", "saps gh -Args 'auth','token'",
+		"& { gh auth token }", "& { iex 'gh auth token' }"];
+	const NOT = ["git -c alias.st=status st", "git config alias.st status", "git config --get alias.st", "git -c core.x=1 status", "git --config-env=user.name=V commit -m x", "iex 'Get-Date'", "Start-Process notepad", "npm start"];
+	for (const c of PRINT) test(`prints a credential: ${c}`, () => assert.equal(printsCredentials(c), true));
+	for (const c of NOT) test(`no printer: ${c}`, () => assert.equal(printsCredentials(c), false));
+	test("the person-only crew rule reads them the same way", () => {
+		for (const c of ["git -c alias.x='!crew run' x", "git config alias.x '!crew run'", "iex 'crew run'", "Invoke-Expression 'crew merge'", "Start-Process crew -ArgumentList 'board'"]) assert.equal(isOutbound(c), true, c);
+		for (const c of ["git config alias.st status", "git -c alias.st=status st", "iex 'Get-Date'"]) assert.equal(isOutbound(c), false, c);
+	});
+	test("the gate, crew role: refused before Jev", async () => {
+		for (const c of ["git -c alias.t='credential fill' t", "iex 'gh auth token'"]) {
+			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 });
+			assert.deepEqual([verdict?.block, asked], [true, []], c);
+		}
+	});
+});
+
+/** Review b: git's listing cannot be pointed elsewhere (core.worktree, GIT_WORK_TREE), and a submodule's work tree is listed too. */
+describe("git listings: fixed work tree, and submodules (#48 review b)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-cred-gitb-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "ignore" });
+	const repo = join(base, "repo");
+	const empty = join(base, "empty");
+	const subSrc = join(base, "subsrc");
+	for (const d of [repo, empty, subSrc]) mkdirSync(d);
+	git(repo, "init", "-q");
+	writeFileSync(join(repo, "a.ts"), "foo\n");
+	git(repo, "add", "a.ts");
+	git(repo, "commit", "-qm", "init");
+	git(subSrc, "init", "-q");
+	writeFileSync(join(subSrc, "b.ts"), "foo\n");
+	git(subSrc, "add", "b.ts");
+	git(subSrc, "commit", "-qm", "init");
+	git(repo, "submodule", "add", "-q", subSrc, "sub");
+	const reach = (c: string) => recursiveCredentialRead(repo, shellWords(c), new RealPaths(500));
+	test("a .env inside a submodule's work tree counts", () => {
+		assert.equal(reach("grep -r KEY ."), undefined);
+		writeFileSync(join(repo, "sub", ".env"), "FAKE=1\n");
+		try {
+			for (const c of ["grep -r KEY .", "rg -uu KEY", "ack KEY"]) assert.equal(reach(c), "sub/.env", c);
+		} finally {
+			rmSync(join(repo, "sub", ".env"));
+		}
+	});
+	test("core.worktree or GIT_WORK_TREE pointing elsewhere does not hide a .env", () => {
+		writeFileSync(join(repo, ".env"), "FAKE=1\n");
+		const saved = process.env.GIT_WORK_TREE;
+		try {
+			git(repo, "config", "core.worktree", empty);
+			assert.equal(reach("grep -r KEY ."), ".env", "core.worktree");
+			git(repo, "config", "--unset", "core.worktree");
+			process.env.GIT_WORK_TREE = empty;
+			assert.equal(reach("grep -r KEY ."), ".env", "GIT_WORK_TREE");
+		} finally {
+			if (saved === undefined) delete process.env.GIT_WORK_TREE;
+			else process.env.GIT_WORK_TREE = saved;
+			rmSync(join(repo, ".env"));
+		}
+	});
+});
