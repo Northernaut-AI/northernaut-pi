@@ -406,12 +406,13 @@ export const DEFAULT_TIER2 = [
 const ALWAYS_TIER2 = ["risk-map.yml", ".pi/**", "**/product-pack.yml"];
 
 /** A glob token: `**` any text, `*` any text but `/`, `?` one character but `/`, a `[...]` class, or one literal character. */
-type GlobToken = { any: true } | { star: true } | { one: true } | { cls: RegExp } | { ch: string };
+type GlobToken = { skip: true } | { any: true } | { star: true } | { one: true } | { cls: RegExp } | { ch: string };
 
 /**
  * Matches a glob, case-insensitive, in time linear in glob x path: a set of positions moves along the path, so nothing
- * backtracks and no glob can stall the gate. Tier 2 syntax: `**` (a `/` after it is part of it), `*`, `?`, and `[` as a
- * literal. `classes`: `[...]` is a character class, as bash reads it.
+ * backtracks and no glob can stall the gate. Tier 2 syntax: `**`, `*`, `?`, and `[` as a literal. `**\/` at the start or after a `/`
+ * is zero or more whole folders, so `**\/.env*` matches `.env` and `a/.env.local`, not `process.env` (#49). `classes`: `[...]` is a
+ * character class, as bash reads it.
  */
 export function globMatcher(glob: string, classes = false): { test(path: string): boolean } {
 	const toks: GlobToken[] = [];
@@ -419,9 +420,11 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 		const c = glob[i];
 		const close = classes && c === "[" ? glob.indexOf("]", i + 2) : -1;
 		if (c === "*" && glob[i + 1] === "*") {
-			toks.push({ any: true });
+			const start = i === 0 || glob[i - 1] === "/";
 			while (glob[i + 1] === "*") i++;
-			if (glob[i + 1] === "/") i++;
+			// `**\/` as a whole segment: any text and its `/`, or nothing; `skip` matches no character and leads past both (skipStars).
+			if (start && glob[i + 1] === "/") toks.push({ skip: true });
+			toks.push({ any: true });
 		} else if (c === "*") toks.push({ star: true });
 		else if (c === "?") toks.push({ one: true });
 		else if (close > 0) {
@@ -433,7 +436,11 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 	// A position before `*` or `**` is also a position after it (either may match nothing).
 	// Generic, so the caller's array type comes back unchanged (TypeScript 5.7+ types `new Uint8Array(n)` as Uint8Array<ArrayBuffer>).
 	const skipStars = <T extends Uint8Array>(at: T): T => {
-		for (let i = 0; i < n; i++) if (at[i] && ("any" in toks[i] || "star" in toks[i])) at[i + 1] = 1;
+		for (let i = 0; i < n; i++) {
+			const t = toks[i];
+			if (at[i] && ("any" in t || "star" in t)) at[i + 1] = 1;
+			if (at[i] && "skip" in t) at[i + 1] = at[i + 3] = 1;
+		}
 		return at;
 	};
 	return {
@@ -451,7 +458,7 @@ export function globMatcher(glob: string, classes = false): { test(path: string)
 					else if ("star" in t) next[i] = c === "/" ? 0 : 1;
 					else if ("one" in t) next[i + 1] ||= c === "/" ? 0 : 1;
 					else if ("cls" in t) next[i + 1] ||= t.cls.test(raw) ? 1 : 0;
-					else if (t.ch === c) next[i + 1] = 1;
+					else if ("ch" in t && t.ch === c) next[i + 1] = 1;
 				}
 				at = skipStars(next);
 				if (!at.includes(1)) return false;
@@ -699,7 +706,34 @@ const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--s
  */
 export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Tier2Extra = [], crew = false, fsr = new RealPaths(), bash = false): string[] {
 	const matcher = tier2Matcher(cwd, extraGlobs, fsr);
-	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, harmlessDropped(c, bash), matcher, false, crew, fsr)))];
+	// A glob matches whole folders (#49), so the words in a word are read too: `sh -c "cp x .env"`, `dd of=.env`.
+	const check = (raw: string) => {
+		let parts: string[];
+		try {
+			parts = innerWords(raw);
+		} catch {
+			return `${raw} (nested too deep to check)`;
+		}
+		for (const p of [raw, ...parts]) {
+			const hit = matcher(p);
+			if (hit) return hit;
+		}
+		return undefined;
+	};
+	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, harmlessDropped(c, bash), check, false, crew, fsr)))];
+}
+
+/**
+ * The path-like words inside a word, to 4 levels (deeper throws): its `x=` value, a `-x` attached value, and its shell words when it holds
+ * blanks, quotes or operators. URLs and mail addresses are skipped, as `pathsInCommand` skips them.
+ */
+function innerWords(word: string, depth = 0): string[] {
+	const values = [word.includes("=") ? word.slice(word.indexOf("=") + 1) : "", /^-[A-Za-z]./.test(word) ? word.slice(2) : ""];
+	const parts = [...values, ...(/[ \t\n;|&<>()`'"]/.test(word) ? shellWords(word) : [])]
+		.filter((p) => p !== word && /[./\\]/.test(p) && !/^[a-z][\w+.-]*:\/\//i.test(p) && !/^[\w.+-]+@[\w.-]+$/.test(p));
+	if (!parts.length) return [];
+	if (depth >= 4) throw new Error("nested too deep");
+	return parts.flatMap((p) => [p, ...innerWords(p, depth + 1)]);
 }
 
 /**

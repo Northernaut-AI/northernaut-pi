@@ -415,7 +415,9 @@ describe("globMatcher: linear time, same meaning", () => {
 		const m = (g: string, p: string) => globMatcher(g).test(p);
 		assert.ok(m("src/*.ts", "src/a.ts") && !m("src/*.ts", "src/x/a.ts"));
 		assert.ok(m("a?c", "abc") && !m("a?c", "a/c"));
-		assert.ok(m("**/x", "a/b/x") && m("**/x", "x") && m("**/.env*", "a/.env.local"));
+		assert.ok(m("**/x", "a/b/x") && m("**/x", "x") && m("**/.env*", "a/.env.local") && m("**/.env*", ".env"));
+		// `**/` is whole folders: a basename must start as the glob says (#49).
+		assert.ok(!m("**/.env*", "process.env") && !m("**/.env*", "src/import.meta.env") && !m("**/package.json", "mypackage.json") && !m("**/auth/**", "oauth/x"));
 		assert.ok(m("SRC/Payments/**", "src/payments/charge.ts"));
 		assert.ok(m("a[1].txt", "a[1].txt") && !m("a[1].txt", "a1.txt"));
 		assert.ok(globMatcher("a[!0-9]", true).test("ab") && !globMatcher("a[!0-9]", true).test("a1"));
@@ -488,5 +490,33 @@ describe("a crew glob that cannot be checked stops the Tier 2 and outside checks
 	});
 	test("person: unchanged, the glob is checked as before", () => {
 		assert.deepEqual(tier2PathsInCommand(dir, cmd), []);
+	});
+});
+
+describe("Tier 2 globs match whole folders, so a word that only ends in .env is no .env file (#49)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-t2ops-")); // no risk-map.yml: the defaults, with `**/.env*` and `package.json`
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const scan = (cmd: string) => tier2PathsInCommand(dir, cmd, [], false, undefined, true);
+	for (const cmd of ['grep -rn "process.env" src | sort', "npm test -- --grep process.env", "rg import.meta.env src | head", "foo process.env import.meta.env"]) {
+		test(`not Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), []));
+	}
+	for (const [cmd, hit] of [
+		["cp x .env", ".env"],
+		["echo x > sub/.env.local", "sub/.env.local"],
+		["mv a package.json", "package.json"],
+		["git checkout -- .env", ".env"],
+		["foo .env", ".env"],
+		// Text a shell runs and `x=` values are read word by word, now that `**/.env*` matches whole folders only.
+		['sh -c "cp x .env"', ".env"],
+		["dd if=x of=package.json", "package.json"],
+	]) {
+		test(`Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), [hit]));
+	}
+	test("a word nested past 4 levels cannot be checked, so it counts", () => {
+		assert.match(scan("foo a=b=c=d=e=f.x").join(), /nested too deep to check/);
+	});
+	test("the edit tool's path check uses the same glob meaning", () => {
+		assert.equal(isTier2Path(dir, "src/process.env"), undefined);
+		assert.equal(isTier2Path(dir, "src/.env.local"), "src/.env.local");
 	});
 });
