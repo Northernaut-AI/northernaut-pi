@@ -421,6 +421,16 @@ async function gateIn(env: Partial<Record<(typeof ENV_KEYS)[number], string>>, c
 	}
 }
 
+describe("gate: a test filter is no Tier 2 path, a write is (#49)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "gate-t2ops-")); // the default Tier 2 list
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	const here = { ...ctx, cwd: dir };
+	test("crew role: npm test -- --grep .env goes on to Jev; cp x .env parks as Tier 2", async () => {
+		assert.match((await gateIn({ CREW_ROLE: "worker" }, bash("npm test -- --grep .env"), here))?.reason ?? "", /^Unchecked command \(Jev unavailable\)/);
+		assert.match((await gateIn({ CREW_ROLE: "worker" }, bash("cp x .env"), here))?.reason ?? "", /Tier 2 or unchecked path\(s\): \.env /);
+	});
+});
+
 /** Whitespace to PowerShell (and \r, which Git Bash's igncr drops) that bash does not split on. */
 const PS_BLANKS = ["\v", "\f", "\u00a0", "\u2003", "\u2028", "\u3000", "\u0085", "\r"];
 

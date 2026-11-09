@@ -720,7 +720,10 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Ti
 		}
 		return undefined;
 	};
-	return [...new Set(scannedForms(command).flatMap((c) => pathsInCommand(cwd, harmlessDropped(c, bash), check, false, crew, fsr)))];
+	return [...new Set(scannedForms(command).flatMap((c) => {
+		const form = harmlessDropped(c, bash);
+		return pathsInCommand(cwd, form, check, false, crew, fsr, notPathWords(form));
+	}))];
 }
 
 /**
@@ -734,6 +737,74 @@ function innerWords(word: string, depth = 0): string[] {
 	if (!parts.length) return [];
 	if (depth >= 4) throw new Error("nested too deep");
 	return parts.flatMap((p) => [p, ...innerWords(p, depth + 1)]);
+}
+
+/** Search-pattern options of `git log` and its kin (`GIT_SEARCHES`), and test runners' filters: their values are text, not paths (#49). */
+const GIT_PATTERN_OPTS = new Set(["--grep", "-S", "-G", "--author", "--committer"]);
+const GIT_SEARCHES = new Set(["log", "shortlog", "rev-list", "whatchanged", "show", "diff"]);
+const TEST_FILTER_OPTS = new Set(["--grep", "--fgrep", "-t", "--testNamePattern", "--test-name-pattern"]);
+const TEST_RUNNERS = new Set(["jest", "vitest", "mocha", "playwright"]);
+const PACKAGE_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun", "npx", "bunx"]);
+
+/**
+ * The words of a command that are no path for the Tier 2 scan (#49): in each simple command (`lexShell`), a known command's search
+ * pattern (the grep/rg pattern and `-e`/`--regexp` values, as `fileOperands` reads them; the first word of `ag`/`ack`; `git grep`'s
+ * pattern; `git log --grep`, `-S`, `-G`, `--author`, `--committer` values) and a test runner's filter values (`--grep`, `-t`,
+ * `--testNamePattern`...). Nothing else is dropped: an unknown command keeps every word, and so do the writers (`cp`, `mv`, `rm`, `tee`...)
+ * and redirection targets. A word with `$` or a backtick runs or expands something, so it stays (`grep "$(rm x)" src`); so does a word that
+ * is also read anywhere else in the command, or that the shell reads in another way (fails closed).
+ */
+function notPathWords(command: string): Set<string> {
+	const dropped = new Set<string>();
+	const kept = new Set<string>();
+	let seg: { word: string; raw: string }[] = [];
+	const flush = () => {
+		const drop = new Set(notPathsOf(seg.map((t) => t.word)));
+		for (const t of seg) for (const w of [t.word, t.raw]) (drop.has(t.word) ? dropped : kept).add(w);
+		seg = [];
+	};
+	const toks = lexShell(command);
+	for (let i = 0; i < toks.length; i++) {
+		const t = toks[i];
+		const next = toks[i + 1];
+		if ("word" in t) seg.push(t);
+		else if (ENV_REDIRECT.test(t.op) && next && "word" in next) {
+			kept.add(next.word).add(next.raw);
+			i++;
+		} else flush();
+	}
+	flush();
+	return new Set([...dropped].filter((w) => !kept.has(w) && !/[$`]/.test(w)));
+}
+
+/** The words of one simple command that are no path (`notPathWords`). */
+function notPathsOf(words: string[]): string[] {
+	const ci = commandIndex(words);
+	const name = commandName(words[ci] ?? "");
+	const notOperands = (cmd: string[]) => {
+		const ops = new Set(fileOperands(cmd));
+		return cmd.slice(1).filter((w) => !ops.has(w));
+	};
+	const optionValues = (from: number, to: number, opts: Set<string>) =>
+		words.slice(from, to).flatMap((w, k) => {
+			const value = words[from + k + 1] ?? "";
+			// A value that starts with `-` is the next option: this one took none (`git commit -S -m x`).
+			if (opts.has(w)) return value.startsWith("-") ? [] : [value];
+			return opts.has(w.split("=")[0]) && w.includes("=") ? [w] : [];
+		});
+	if (name === "git") {
+		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
+		const end = words.indexOf("--", si) < 0 ? words.length : words.indexOf("--", si);
+		if (words[si] === "grep") return notOperands(words.slice(si, end));
+		return GIT_SEARCHES.has(words[si] ?? "") ? optionValues(si + 1, end, GIT_PATTERN_OPTS) : [];
+	}
+	if (/^(grep|rg)$/.test(name) && readsFileOperands(words.slice(ci))) return notOperands(words.slice(ci));
+	if (name === "ag" || name === "ack") return words.slice(ci + 1).filter((w) => !w.startsWith("-")).slice(0, 1);
+	const sub = words.slice(ci + 1).filter((w) => !w.startsWith("-"));
+	const tests = TEST_RUNNERS.has(name) || (name === "node" && words.includes("--test"))
+		|| (PACKAGE_RUNNERS.has(name) && (/^(test|t)$/.test(sub[0] ?? "") || TEST_RUNNERS.has(sub[0] ?? "")
+			|| (/^(run|exec)$/.test(sub[0] ?? "") && (TEST_RUNNERS.has(sub[1] ?? "") || /^test([:.-]|$)/.test(sub[1] ?? "")))));
+	return tests ? optionValues(ci + 1, words.length, TEST_FILTER_OPTS) : [];
 }
 
 /**
@@ -782,9 +853,10 @@ function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): strin
  * word with more than 64 expansions is reported instead of left as it is, and globs are matched through `fsr` (folders listed
  * once, within its budget) as bash matches them; for a person they go to node's globSync, as before.
  */
-function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths()): string[] {
+function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths(), notPaths = new Set<string>()): string[] {
 	// Over the brace limit a crew role is refused; a person's word stays as it is, as before brace expansion was added.
-	const words = shellWords(command).flatMap((w) => expandBraces(w) ?? [crew ? `${w} (brace expansion too large to check)` : w]);
+	// A word that is no path (`notPaths`) becomes empty rather than dropped, so an option before it does not take the next word as its value.
+	const words = shellWords(command).map((w) => (notPaths.has(w) ? "" : w)).flatMap((w) => expandBraces(w) ?? [crew ? `${w} (brace expansion too large to check)` : w]);
 	// Each distinct path checked once: a long command often repeats them.
 	const seen = new Map<string, string | undefined>();
 	const check = (p: string) => (seen.has(p) ? seen.get(p) : seen.set(p, checkPath(p)).get(p));

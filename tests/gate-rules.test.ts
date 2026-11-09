@@ -493,11 +493,26 @@ describe("a crew glob that cannot be checked stops the Tier 2 and outside checks
 	});
 });
 
-describe("Tier 2 globs match whole folders, so a word that only ends in .env is no .env file (#49)", () => {
+describe("Tier 2 scan reads only the words a known command uses as paths (#49)", () => {
 	const dir = mkdtempSync(join(tmpdir(), "gate-t2ops-")); // no risk-map.yml: the defaults, with `**/.env*` and `package.json`
 	after(() => rmSync(dir, { recursive: true, force: true }));
 	const scan = (cmd: string) => tier2PathsInCommand(dir, cmd, [], false, undefined, true);
-	for (const cmd of ['grep -rn "process.env" src | sort', "npm test -- --grep process.env", "rg import.meta.env src | head", "foo process.env import.meta.env"]) {
+	for (const cmd of [
+		'grep -rn "process.env" src | sort',
+		"npm test -- --grep process.env",
+		"rg import.meta.env src | head",
+		// Rule 1: a known command's search pattern and test filter are no path, even when they look like one.
+		"grep -rn .env src",
+		"rg -e .env --regexp=package.json src",
+		"ag .env src",
+		"git log --grep .env",
+		"git grep -n .env -- src",
+		"npm test -- --grep .env",
+		"npx vitest run -t package.json",
+		"node --test --test-name-pattern=.env",
+		// Rule 3: a word that only ends in .env is no .env file, for an unknown command too.
+		"foo process.env import.meta.env",
+	]) {
 		test(`not Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), []));
 	}
 	for (const [cmd, hit] of [
@@ -505,7 +520,18 @@ describe("Tier 2 globs match whole folders, so a word that only ends in .env is 
 		["echo x > sub/.env.local", "sub/.env.local"],
 		["mv a package.json", "package.json"],
 		["git checkout -- .env", ".env"],
+		// Rule 2: a command crew does not know keeps every word, option values included.
 		["foo .env", ".env"],
+		["foo --grep .env", ".env"],
+		// Redirection targets always count, and a word read as a path anywhere in the command counts.
+		["grep > .env x f", ".env"],
+		["npm test -- --grep x > package.json", "package.json"],
+		["grep .env x; cat .env > y", ".env"],
+		["grep -e x .env", ".env"],
+		// A pattern that runs a command, and an option that is no search option (`git commit -S` signs), are not dropped.
+		['grep "$(rm .env)" src', "$(rm .env) (built from a variable, cannot be checked)"],
+		["git commit -S package.json -m x", "package.json"],
+		["jest -t -x package.json", "package.json"],
 		// Text a shell runs and `x=` values are read word by word, now that `**/.env*` matches whole folders only.
 		['sh -c "cp x .env"', ".env"],
 		["dd if=x of=package.json", "package.json"],
