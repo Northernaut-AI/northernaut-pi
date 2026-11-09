@@ -114,8 +114,8 @@ export function readsFileOperands(words: string[], platform: NodeJS.Platform = p
 	return READS_FILES.test(name) || gitPrintsFiles(words, name);
 }
 
-/** A credential file by its last path segment: `.env`, `.env.<anything>` or `.npmrc`, in any case; not `process.env` or `foo.env`. */
-const isCredentialName = (rel: string) => /^(\.env(\..*)?|\.npmrc)$/i.test((rel.split("/").pop() ?? "").replace(/[. ]+$/, "") || ".");
+/** A credential file by its last path segment: `.env`, `.env.<anything>`, `.envrc` (direnv) or `.npmrc`, in any case; not `process.env` or `foo.env`. */
+const isCredentialName = (rel: string) => /^(\.env(\..*)?|\.envrc|\.npmrc)$/i.test((rel.split("/").pop() ?? "").replace(/[. ]+$/, "") || ".");
 
 /**
  * A reader's file operands: every word after the command (after `git show` or `git diff`) but, for `grep` and `rg`, the search pattern, which is the first word that is

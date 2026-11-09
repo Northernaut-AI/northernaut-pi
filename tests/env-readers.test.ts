@@ -511,9 +511,9 @@ describe("the credential rule: file operands by basename, never a grep or rg pat
 	after(() => rmSync(d, { recursive: true, force: true }));
 	mkdirSync(join(d, "src"));
 	mkdirSync(join(d, "sub"));
-	for (const f of [".env", "sub/.env.local", ".npmrc", "src/a.ts"]) writeFileSync(join(d, f), "FAKE=1\n");
+	for (const f of [".env", ".envrc", "sub/.envrc", "sub/.env.local", ".npmrc", "src/a.ts"]) writeFileSync(join(d, f), "FAKE=1\n");
 	test("a pattern that looks like a credential name, and names that only end in .env: read-only", () => {
-		for (const c of ['grep -rn "process.env" src', "rg import.meta.env src", "grep -rn .env src", "grep -e .env.local src", "rg -e .npmrc src", "grep --regexp=.env src", "cat foo.env", "cat src/process.env"]) {
+		for (const c of ['grep -rn "process.env" src', "rg import.meta.env src", "grep -rn .env src", "grep -e .env.local src", "rg -e .npmrc src", "grep -rn .envrc src", "cat foo.envrc", "grep --regexp=.env src", "cat foo.env", "cat src/process.env"]) {
 			assert.equal(isReadOnly(c, d, true), true, c);
 		}
 	});
@@ -528,7 +528,7 @@ describe("the credential rule: file operands by basename, never a grep or rg pat
 		for (const c of ["git show HEAD:README.md", "git show HEAD", "git diff --no-index src/a.ts src/b.ts", "git diff -- src/a.ts", "git log -p -- src"]) assert.equal(isReadOnly(c, d, true), true, c);
 	});
 	test("a credential file operand: not read-only, also after the pattern or through -f", () => {
-		for (const c of ["cat .env", "cat sub/.env.local", "cat .npmrc", "grep x .env", "grep -e x sub/.env.local", "rg -f .npmrc src", "grep -rn x src .env", "cat .ENV", "cat .env."]) assert.equal(isReadOnly(c, d, true), false, c);
+		for (const c of ["cat .envrc", "od -c sub/.envrc", "cat .ENVRC", "cat .env", "cat sub/.env.local", "cat .npmrc", "grep x .env", "grep -e x sub/.env.local", "rg -f .npmrc src", "grep -rn x src .env", "cat .ENV", "cat .env."]) assert.equal(isReadOnly(c, d, true), false, c);
 	});
 });
 
