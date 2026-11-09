@@ -280,15 +280,34 @@ export const WALK_ENTRIES = 50_000;
 
 /**
  * The files git lists below folder `top`, paths from `top`: not ignored (tracked, and untracked not ignored), and with `ignored` also the
- * ignored ones, an ignored folder as `dir/` (walked by the caller). `node_modules` is left out. Undefined outside a git repository or when
- * git fails or runs over 5 s. git runs with `core.fsmonitor=false` and no hooks: a worker's `.git/config` runs no program here.
+ * ignored ones, an ignored folder as `dir/` (walked by the caller). `node_modules` is left out. A submodule (a gitlink, mode 160000) is
+ * listed the same way from its own work tree, to 4 levels, else given as `dir/` to walk. The repository is the first folder up from `top`
+ * with a `.git`; git gets it as `--git-dir` and `--work-tree`, with `GIT_DIR` and `GIT_WORK_TREE` removed, so a worker's `core.worktree`
+ * cannot point the listing elsewhere, and `rev-parse --show-toplevel` must give that folder back. Undefined outside a git repository, on a
+ * mismatch, or when git fails or runs over 5 s. git runs with `core.fsmonitor=false` and no hooks: `.git/config` runs no program here.
  */
-function gitFiles(top: string, ignored: boolean): string[] | undefined {
-	const run = (args: string[]) => execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-files", "-z", ...args, "--", ".", ":(exclude,glob)**/node_modules/**"], {
-		cwd: top, timeout: 5000, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-	}).toString("utf8").split("\0").filter(Boolean);
+function gitFiles(top: string, ignored: boolean, depth = 0): string[] | undefined {
+	let root = top;
+	while (!existsSync(join(root, ".git"))) {
+		if (dirname(root) === root) return undefined;
+		root = dirname(root);
+	}
+	const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
+	delete env.GIT_DIR;
+	delete env.GIT_WORK_TREE;
+	const git = (args: string[]) => execFileSync("git", [`--git-dir=${join(root, ".git")}`, `--work-tree=${root}`, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
+		cwd: top, timeout: 5000, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], env,
+	}).toString("utf8");
+	const list = (args: string[]) => git(["ls-files", "-z", ...args, "--", ".", ":(exclude,glob)**/node_modules/**"]).split("\0").filter(Boolean);
 	try {
-		return [...run(["--cached", "--others", "--exclude-standard"]), ...(ignored ? run(["--others", "--ignored", "--exclude-standard", "--directory"]) : [])];
+		if (resolve(git(["rev-parse", "--show-toplevel"]).trim()) !== realpathSync(root)) return undefined;
+		const out: string[] = [];
+		for (const entry of list(["--cached", "--stage"])) {
+			const [meta, path = ""] = entry.split("\t");
+			if (!meta.startsWith("160000 ")) out.push(path);
+			else out.push(...(depth < 4 ? gitFiles(join(top, path), ignored, depth + 1)?.map((x) => `${path}/${x}`) ?? [`${path}/`] : [`${path}/`]));
+		}
+		return [...out, ...list(["--others", "--exclude-standard"]), ...(ignored ? list(["--others", "--ignored", "--exclude-standard", "--directory"]) : [])];
 	} catch {
 		return undefined;
 	}

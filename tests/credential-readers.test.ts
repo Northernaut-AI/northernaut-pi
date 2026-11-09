@@ -390,3 +390,48 @@ describe("git aliases and PowerShell's Invoke-Expression and Start-Process are r
 		}
 	});
 });
+
+/** Review b: git's listing cannot be pointed elsewhere (core.worktree, GIT_WORK_TREE), and a submodule's work tree is listed too. */
+describe("git listings: fixed work tree, and submodules (#48 review b)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-cred-gitb-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "ignore" });
+	const repo = join(base, "repo");
+	const empty = join(base, "empty");
+	const subSrc = join(base, "subsrc");
+	for (const d of [repo, empty, subSrc]) mkdirSync(d);
+	git(repo, "init", "-q");
+	writeFileSync(join(repo, "a.ts"), "foo\n");
+	git(repo, "add", "a.ts");
+	git(repo, "commit", "-qm", "init");
+	git(subSrc, "init", "-q");
+	writeFileSync(join(subSrc, "b.ts"), "foo\n");
+	git(subSrc, "add", "b.ts");
+	git(subSrc, "commit", "-qm", "init");
+	git(repo, "submodule", "add", "-q", subSrc, "sub");
+	const reach = (c: string) => recursiveCredentialRead(repo, shellWords(c), new RealPaths(500));
+	test("a .env inside a submodule's work tree counts", () => {
+		assert.equal(reach("grep -r KEY ."), undefined);
+		writeFileSync(join(repo, "sub", ".env"), "FAKE=1\n");
+		try {
+			for (const c of ["grep -r KEY .", "rg -uu KEY", "ack KEY"]) assert.equal(reach(c), "sub/.env", c);
+		} finally {
+			rmSync(join(repo, "sub", ".env"));
+		}
+	});
+	test("core.worktree or GIT_WORK_TREE pointing elsewhere does not hide a .env", () => {
+		writeFileSync(join(repo, ".env"), "FAKE=1\n");
+		const saved = process.env.GIT_WORK_TREE;
+		try {
+			git(repo, "config", "core.worktree", empty);
+			assert.equal(reach("grep -r KEY ."), ".env", "core.worktree");
+			git(repo, "config", "--unset", "core.worktree");
+			process.env.GIT_WORK_TREE = empty;
+			assert.equal(reach("grep -r KEY ."), ".env", "GIT_WORK_TREE");
+		} finally {
+			if (saved === undefined) delete process.env.GIT_WORK_TREE;
+			else process.env.GIT_WORK_TREE = saved;
+			rmSync(join(repo, ".env"));
+		}
+	});
+});
