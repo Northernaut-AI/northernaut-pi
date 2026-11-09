@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -196,14 +197,12 @@ describe("a recursive read that reaches a credential file in the project (#48)",
 		assert.deepEqual(await gateWith("grep -r KEY .", {}, {}, d), { verdict: undefined, asked: [] });
 		assert.deepEqual(await gateWith("ag -u KEY", {}, { rating: 0 }, d), { verdict: undefined, asked: ["ag -u KEY"] });
 	});
-	test("the gate, crew role: a walk over the file-system budget is asked about (refused), never Jev; a person still reads", async () => {
+	test("no git: 600 folders stay within the walk's own entries budget (not the 500-call one); over its entries, unchecked", async () => {
 		const big = mkdtempSync(join(tmpdir(), "gate-cred-big-"));
 		try {
 			for (let i = 0; i < 600; i++) mkdirSync(join(big, `d${i}`));
-			const { verdict, asked } = await gateWith("grep -r KEY .", { CREW_ROLE: "worker" }, { rating: 0 }, big);
-			assert.equal(verdict?.block, true);
-			assert.deepEqual(asked, []);
-			assert.deepEqual(await gateWith("grep -r KEY .", {}, {}, big), { verdict: undefined, asked: [] });
+			assert.deepEqual(await gateWith("grep -r KEY .", { CREW_ROLE: "worker" }, {}, big), { verdict: undefined, asked: [] });
+			assert.equal(recursiveCredentialRead(big, shellWords("grep -r KEY ."), new RealPaths(500), { left: 100 }), "unchecked");
 		} finally {
 			rmSync(big, { recursive: true, force: true });
 		}
@@ -211,13 +210,13 @@ describe("a recursive read that reaches a credential file in the project (#48)",
 });
 
 /** #48 fix round: the walk skips dependency, build, cache and git folders, so a JS worktree with a large node_modules stays in budget. */
-describe("the credential walk skips node_modules, .git and other tool folders (#48)", () => {
+describe("the credential walk skips node_modules and .git (#48)", () => {
 	const w = mkdtempSync(join(tmpdir(), "gate-cred-js-"));
 	after(() => rmSync(w, { recursive: true, force: true }));
 	for (let i = 0; i < 700; i++) mkdirSync(join(w, "node_modules", `p${i}`, "lib"), { recursive: true });
 	for (const f of [".git/objects/aa", "dist/x", "coverage/lcov", ".cache/y", "src/b"]) mkdirSync(join(w, f), { recursive: true });
 	for (const f of ["package.json", "src/a.ts", "src/b/c.ts"]) writeFileSync(join(w, f), "foo\n");
-	for (const f of ["node_modules/p1/.env", ".git/objects/aa/.npmrc", "dist/x/.env", "coverage/lcov/.envrc"]) writeFileSync(join(w, f), "FAKE=1\n");
+	for (const f of ["node_modules/p1/.env", ".git/objects/aa/.npmrc"]) writeFileSync(join(w, f), "FAKE=1\n");
 	test("crew role: `grep -r foo .` stays read-only (no Jev); a .env only below a skipped folder does not count", async () => {
 		assert.deepEqual(await gateWith("grep -r foo .", { CREW_ROLE: "worker" }, {}, w), { verdict: undefined, asked: [] });
 		assert.equal(recursiveCredentialRead(w, shellWords("grep -r foo ."), new RealPaths(500)), undefined);
@@ -325,4 +324,49 @@ describe("long-option starts count as getopt reads them (#43, #48)", () => {
 		const { verdict, asked } = await gateWith("grep --recur KEY /proc", {}, { rating: 0 }, a);
 		assert.deepEqual([verdict?.block, asked], [true, []]);
 	});
+});
+
+/** Review I1/I2: in a git repository git lists the files, so no folder count can park a search, and build output is searched too. */
+describe("in a git repository the credential search uses git's listings (#48 review)", () => {
+	const g = mkdtempSync(join(tmpdir(), "gate-cred-git-"));
+	after(() => rmSync(g, { recursive: true, force: true }));
+	const git = (...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", ...args], { cwd: g, stdio: "ignore" });
+	git("init", "-q");
+	for (let i = 0; i < 600; i++) {
+		mkdirSync(join(g, "src", `m${i}`), { recursive: true });
+		writeFileSync(join(g, "src", `m${i}`, "a.ts"), "foo\n");
+	}
+	mkdirSync(join(g, "node_modules", "p"), { recursive: true });
+	writeFileSync(join(g, "node_modules", "p", ".env"), "FAKE=1\n");
+	writeFileSync(join(g, ".gitignore"), "node_modules/\ndist/\n.env\n");
+	const reach = (c: string) => recursiveCredentialRead(g, shellWords(c), new RealPaths(500));
+	const withFile = (f: string, fn: () => void | Promise<void>) => async () => {
+		mkdirSync(join(g, f, ".."), { recursive: true });
+		writeFileSync(join(g, f), "FAKE=1\n");
+		try {
+			await fn();
+		} finally {
+			rmSync(join(g, f));
+		}
+	};
+	test("600 folders under src, no credential file: crew `grep -rn foo src` and `grep -r foo .` stay read-only", async () => {
+		for (const c of ["grep -rn foo src", "grep -r foo .", "rg --hidden foo .", "rg foo ."]) {
+			assert.equal(reach(c), undefined, c);
+			assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, {}, g), { verdict: undefined, asked: [] }, c);
+		}
+	});
+	test("an ignored dist/.env counts for grep -r and the hidden forms, not for plain rg", withFile("dist/.env", () => {
+		for (const c of ["grep -r KEY .", "rg -uu KEY", "rg --hidden KEY .", "ag -u KEY"]) assert.equal(reach(c), "dist/.env", c);
+		assert.equal(reach("rg KEY ."), undefined);
+	}));
+	test("config/build/.env.production counts, plain rg too (not ignored)", withFile("config/build/.env.production", async () => {
+		for (const c of ["grep -r KEY .", "rg --hidden KEY .", "rg KEY .", "grep -rn KEY config"]) assert.equal(reach(c), "config/build/.env.production", c);
+		const { verdict, asked } = await gateWith("grep -r KEY .", { CREW_ROLE: "worker" }, { rating: 0 }, g);
+		assert.deepEqual([verdict?.block, asked], [true, []]);
+	}));
+	test("an ignored root .env counts for grep -r; node_modules is left out", withFile(".env", () => {
+		assert.equal(reach("grep -r KEY ."), ".env");
+		assert.equal(reach("grep -r KEY node_modules"), "node_modules/p/.env", "a start that names it is searched");
+		assert.equal(reach("rg KEY ."), undefined);
+	}));
 });
