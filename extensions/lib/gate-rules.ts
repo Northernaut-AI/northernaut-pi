@@ -46,7 +46,7 @@ const abbreviatesRunsProgram = (command: string) =>
 	});
 /** Command words match in case on every platform, as on Linux and macOS (`HEAD` is libwww-perl's, not `head`); on Windows a case variant is refused, which fails closed. */
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
@@ -88,7 +88,7 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
-const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|grep|rg|wc)$/;
+const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|grep|rg|wc)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -328,6 +328,9 @@ function isSingleReadOnly(command: string): boolean {
 	const writes = (c: string) => WRITING_OPTIONS.test(c) || (RUNS_C.test(c) && !C_IS_FORMAT.test(command)) || abbreviatesRunsProgram(c);
 	if ([command, shellWords(command).join(" ")].some(writes)) return false;
 	if (/^\s*xxd\s/.test(command) && xxdWrites(shellWords(command).slice(1))) return false;
+	// sort writes (`-o`, `--output`), runs a program (`--compress-program`) and takes long options by any start: only plain flags and an
+	// attached key or separator are read-only (#49).
+	if (/^\s*sort(\s|$)/.test(command) && shellWords(command).slice(1).some((w) => w.startsWith("-") && !/^-([bdfghiMmnRrsuVz]+|k[\w.,]+|t.)$/.test(w))) return false;
 	if (/^\s*git\s+branch\b/.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
@@ -1655,7 +1658,8 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
  * - `ps` with any word that has an `e` or `E`; `jq` with `env` or `$ENV`; `cmake -E environment`; `npm run env`;
  * - a shell fed on stdin (`| sh`, `|& sudo bash`, `sh -s`, `<<<` or `<<`), and an interpreter with no script fed so;
  * - a process's environment file in any spelling (`readsEnvironmentFile`);
- * - anywhere, in the command and with its quotes and backslashes dropped: PowerShell's `env:`;
+ * - anywhere, in the command and with its quotes and backslashes dropped, but for a known command's search patterns and test filters
+ *   (`patternsLeftOut`, #49): PowerShell's `env:`;
  *   `process.env` (also `process["env"]`, `require("process").env`, `{ env } = process`), `environ` as a word (`os.environ`, awk's
  *   `ENVIRON`), `getenv`, `ENV` (Perl, Ruby, jq), `$_ENV`, `$_SERVER`, `Deno.env`.
  * So `git commit -m "Set the timeout"` and `cat README.md | grep -i set` still go to Jev. Wider than needed on purpose elsewhere: such a
@@ -1665,12 +1669,22 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || [form, form.replace(/['"\\]/g, "")].some((c) => /\benv:/i.test(c)
+		return readsEnvironmentFile(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, "")]).some((c) => /\benv:/i.test(c)
 			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env/i.test(c)
 			|| /\bENV\b/.test(c)));
 	} catch {
 		return true;
 	}
+}
+
+/**
+ * `form` without the words a known command reads as text (`notPathWords`: a search pattern, `-e`/`--regexp` value or test filter), for the
+ * text part of `readsEnvironment`: such a word is data, not code (#49). A word is left out only when both its spellings are dropped.
+ */
+function patternsLeftOut(form: string): string {
+	const drop = notPathWords(form);
+	if (!drop.size) return form;
+	return lexShell(form).map((t) => ("op" in t ? t.op : drop.has(t.word) && drop.has(t.raw) ? "" : t.raw)).join(" ");
 }
 
 /**

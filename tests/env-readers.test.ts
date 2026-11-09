@@ -548,3 +548,30 @@ describe("a Windows 8.3 short name of a credential file is a credential file", (
 		assert.equal(isReadOnly("cat plain", d, true, "win32"), true);
 	});
 });
+
+describe("readsEnvironment: a known command's search pattern or test filter is data, not code (#49)", () => {
+	for (const cmd of ['grep -rn "process.env" src | sort', "npm test -- --grep process.env", "rg import.meta.env src | head", "rg -e os.environ src", "git log --grep getenv"]) {
+		test(`not a reader: ${cmd}`, () => assert.equal(readsEnvironment(cmd), false));
+	}
+	for (const cmd of ["printenv", "env", "cat /proc/self/environ", "grep KEY /proc/self/environ", "node -p process.env", 'grep -e x process.env', "foo process.env"]) {
+		test(`still a reader: ${cmd}`, () => assert.equal(readsEnvironment(cmd), true));
+	}
+});
+
+describe("sort is read-only only with plain flags (#49)", () => {
+	for (const cmd of ["sort", "sort -rn a", "sort -k2,2 -t: a", "sort -u"]) {
+		test(`read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), true));
+	}
+	for (const cmd of ["sort -o out a", "sort -uo out a", "sort --output=x a", "sort --comp=x a", "sort -T /tmp a", "sort -S 50% a", "sort --files0-from=x"]) {
+		test(`not read-only: ${cmd}`, () => assert.equal(isReadOnly(cmd), false));
+	}
+	test("sort is a reader: a credential file operand is not read-only", () => {
+		const dir = mkdtempSync(join(tmpdir(), "gate-sort-"));
+		try {
+			writeFileSync(join(dir, ".env"), "K=fake");
+			assert.equal(isReadOnly("sort .env", dir), false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});

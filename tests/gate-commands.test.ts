@@ -429,6 +429,24 @@ describe("gate: a test filter is no Tier 2 path, a write is (#49)", () => {
 		assert.match((await gateIn({ CREW_ROLE: "worker" }, bash("npm test -- --grep .env"), here))?.reason ?? "", /^Unchecked command \(Jev unavailable\)/);
 		assert.match((await gateIn({ CREW_ROLE: "worker" }, bash("cp x .env"), here))?.reason ?? "", /Tier 2 or unchecked path\(s\): \.env /);
 	});
+	test("crew role, no Jev: a search pattern or test filter that names process.env does not make a command an environment reader", async () => {
+		for (const cmd of ['grep -rn "process.env" src | sort', "rg import.meta.env src | head"]) {
+			assert.equal(isReadOnly(cmd, dir, true), true, cmd);
+			assert.equal(await gateIn({ CREW_ROLE: "worker" }, bash(cmd), here), undefined, cmd);
+		}
+		const tests = "npm test -- --grep process.env";
+		assert.equal(await gateIn({ CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["npm test"]' }, bash(tests), here), undefined);
+		// Not on the allowed list it goes on to Jev, not to the environment-reader refusal.
+		assert.match((await gateIn({ CREW_ROLE: "worker" }, bash(tests), here))?.reason ?? "", /^Unchecked command \(Jev unavailable\)/);
+	});
+	test("crew role: every true environment reader is still refused before Jev", async () => {
+		for (const cmd of ["printenv", "env", "cat /proc/self/environ", "grep KEY /proc/self/environ", "node -p process.env"]) {
+			const r = await gateIn({ CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["npm test"]' }, bash(cmd), here);
+			assert.equal(r?.block, true, cmd);
+			// A /proc path is refused first as outside the project; the others as an environment reader. None reaches Jev.
+			assert.match(r?.reason ?? "", /^(Unchecked command \(blocked|Command touches Tier 2 or unchecked path\(s\): .*proc\/self\/environ)/, cmd);
+		}
+	});
 });
 
 /** Whitespace to PowerShell (and \r, which Git Bash's igncr drops) that bash does not split on. */
