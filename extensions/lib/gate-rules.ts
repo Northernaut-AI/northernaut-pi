@@ -71,11 +71,12 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
  * `&`, `|&` and every redirection but `2>&1`, `2>/dev/null` and `>/dev/null` keep a command from being read-only, and so does any newline
  * or character outside printable ASCII and tab (NOT_PLAIN), quoted or not (#42, crew#221). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before. For every tool, a command that names a process's environment file never is (`readsEnvironmentFile`, #43).
+ * `crew` (a crew role): a recursive read that reaches a credential file in the project never is (`recursiveCredentialRead`, #48).
  */
 // The resolver follows `platform`: on win32 a name the folder does not list (an 8.3 `ENV~1`) goes to realpathSync.native, which expands it.
-export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform)): boolean {
+export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform), crew = false): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command)) return false;
-	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !readsLinkedEnviron(cwd, command, fsr);
+	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !readsLinkedEnviron(cwd, command, fsr, crew);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
 	for (const part of parts) {
@@ -84,7 +85,7 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 			if (!isSingleReadOnly(part)) return false;
 		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], platform)) return false;
 	}
-	return !parts.some((part) => readsLinkedEnviron(cwd, part, fsr));
+	return !parts.some((part) => readsLinkedEnviron(cwd, part, fsr, crew));
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
@@ -92,11 +93,12 @@ const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|grep|rg|wc)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
- * below it (`recursiveEnvironReader`); what cannot be followed counts (fails closed). Without `cwd` only absolute start paths are read.
+ * below it (`recursiveEnvironReader`), or for `crew` reaches a credential file (`recursiveCredentialRead`, #48); what cannot be followed counts
+ * (fails closed). Without `cwd` only absolute start paths are read.
  */
-function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
+function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths, crew: boolean): boolean {
 	const words = shellWords(part);
-	if (recursiveEnvironReader(cwd, words, fsr) !== undefined) return true;
+	if (recursiveEnvironReader(cwd, words, fsr) !== undefined || (crew && cwd && recursiveCredentialRead(cwd, words, fsr) !== undefined)) return true;
 	if (!cwd || !readsFileOperands(words)) return false;
 	return (READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined) || readerLinkHits(cwd, words, fsr).length > 0;
 }
@@ -231,6 +233,131 @@ export function recursiveEnvironReader(cwd: string | undefined, words: string[],
 		return "unchecked"; // too many matches, or over the resolver's budget
 	}
 	return result;
+}
+
+/** A search tool's options (`[name, value]`, in order) and operands, read with `SEARCH_OPTS`; `unknown` after an option not in it. */
+function searchArgs(words: string[], tool: string): { operands: string[]; opts: [string, string][]; given: boolean; unknown: boolean } {
+	const o = SEARCH_OPTS[tool];
+	const r = { operands: [] as string[], opts: [] as [string, string][], given: false, unknown: false };
+	for (let i = 1; i < words.length; i++) {
+		const w = words[i];
+		if (w === "--") {
+			r.operands.push(...words.slice(i + 1));
+			break;
+		}
+		if (w === "-" || !w.startsWith("-")) r.operands.push(w);
+		else if (w.startsWith("--")) {
+			const name = w.split("=")[0];
+			// A program option (`--pre`) takes a value too: unknown, so the starts stay a superset.
+			if (o.long.includes(name)) r.opts.push([name, w.includes("=") ? w.slice(name.length + 1) : (words[++i] ?? "")]);
+			else (r.unknown ||= !o.bools.includes(name)), r.opts.push([name, ""]);
+			r.given ||= name === "--regexp" || name === "--file";
+		} else {
+			for (let k = 1; k < w.length; k++) {
+				if (o.flags.includes(w[k])) r.opts.push([`-${w[k]}`, ""]);
+				else if (!o.values.includes(w[k])) (r.unknown = true), (k = w.length);
+				else {
+					r.opts.push([`-${w[k]}`, k + 1 < w.length ? w.slice(k + 1) : (words[++i] ?? "")]);
+					r.given ||= w[k] === "e" || w[k] === "f" || (w[k] === "g" && (tool === "ag" || tool === "ack"));
+					k = w.length;
+				}
+			}
+		}
+	}
+	return r;
+}
+
+/** A shell glob as fnmatch reads it, in case, for grep's `--include`, `--exclude` and `--exclude-dir` (`\` is literal: fewer excludes, fails closed). */
+const fnmatch = (glob: string, name: string) => new RegExp(`^${glob.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".").replace(/\[!/g, "[^")}$`).test(name);
+const longPrefix = (w: string, full: string) => w.length > 4 && full.startsWith(w.split("=")[0]); // getopt_long takes a start (`--recur`)
+
+/**
+ * For crew roles (#48): the first credential file (`isCredentialName`; not a regular-file `.env.example` and the other templates) that a
+ * recursive read which does not skip dotfiles reaches below its start folders, at any depth, as a path from `cwd`; `unchecked` when the
+ * walk cannot finish (a glob, the resolver's budget or GLOB_BUDGET names exceeded). The readers: `grep -r`/`-R` (also `--recursive`,
+ * `-d recurse` and a long-option start), less the files its `--include`/`--exclude` leave out (GNU's rule: the last matching one wins) and
+ * the folders `--exclude-dir` skips; `rg` with `--hidden`, `-.`, `-u` (`--no-ignore`), `-uu`/`-uuu` or `--no-ignore*`, and plain `rg` for the files a positive
+ * `-g`/`--glob`/`--iglob` names (a glob overrides rg's hidden-file rule); `ag -u`/`--unrestricted`/`--hidden`; `ack`; `git grep
+ * --no-index`/`--untracked`/`--no-exclude-standard`. Plain `rg foo .`, `grep -rn foo src` with no credential file in `src` and `git grep
+ * foo` (tracked files) read none. A link below a start is followed only by a reader that follows links; one that does not is counted
+ * by its name (fails closed). An option the reader does not know adds `.` and every operand to the starts.
+ */
+export function recursiveCredentialRead(cwd: string, words: string[], fsr = new RealPaths()): string | undefined {
+	const ci = commandIndex(words);
+	const name = commandName(words[ci] ?? "");
+	const gi = name === "git" ? subcommand(words, ci + 1, GIT_VALUE_OPTS) : ci;
+	if (!Object.hasOwn(SEARCH_OPTS, name) || (name === "git" && words[gi] !== "grep")) return undefined;
+	const raw = words.slice(gi + 1);
+	const args = searchArgs(words.slice(gi), name);
+	const has = (...names: string[]) => args.opts.some(([n]) => names.includes(n));
+	let reads = (_rel: string, _base: string) => true;
+	let skipDir = (_base: string) => false;
+	if (name === "grep") {
+		if (!has("-r", "-R", "--recursive", "--dereference-recursive") && !args.opts.some(([n, v]) => (n === "-d" || n === "--directories") && v === "recurse")
+			&& !raw.some((w) => longPrefix(w, "--recursive") || longPrefix(w, "--dereference-recursive"))) return undefined;
+		const filters = args.opts.filter(([n]) => n === "--include" || n === "--exclude");
+		reads = (_rel, base) => {
+			let last: boolean | undefined;
+			for (const [n, g] of filters) if (fnmatch(g, base)) last = n === "--include";
+			return last ?? filters[0]?.[0] !== "--include";
+		};
+		const dirs = args.opts.filter(([n]) => n === "--exclude-dir").map(([, g]) => g);
+		skipDir = (base) => dirs.some((g) => fnmatch(g, base));
+	} else if (name === "rg") {
+		const all = has("--hidden", "-.", "-u", "--unrestricted") || raw.some((w) => w.startsWith("--no-ignore")); // `-u` is `--no-ignore`, `-uu` adds `--hidden`
+		const globs = args.opts.filter(([n, v]) => ["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!")).map(([, v]) => globMatcher(v, true));
+		if (!all && !globs.length) return undefined;
+		if (!all) reads = (rel, base) => globs.some((g) => g.test(base) || g.test(rel));
+	} else if (name === "ag") {
+		if (!has("-u", "--unrestricted", "--hidden") && !raw.some((w) => longPrefix(w, "--hidden") || longPrefix(w, "--unrestricted"))) return undefined;
+	} else if (name === "git") {
+		if (!raw.some((w) => /^--(no-index|untracked|no-exclude-standard)$/.test(w))) return undefined;
+		if (gi !== ci + 1) return "unchecked"; // `git -C dir grep`: the folder it searches is not the start the words give
+	}
+	const follow = name === "grep" ? has("-R", "--dereference-recursive") : has("--follow", name === "rg" ? "-L" : name === "ag" ? "-f" : "--follow");
+	const starts = args.unknown ? [...args.operands, "."] : args.given ? args.operands : args.operands.slice(1);
+	const budget = { left: GLOB_BUDGET };
+	const hit = (dir: string, base: string, rel: string) => isCredentialName(base) && !isEnvTemplate(dir, base, true) && reads(rel, base);
+	try {
+		for (const v of starts.length ? starts : ["."]) {
+			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
+				const top = physicalTarget(cwd, p, fsr);
+				if (!fsr.entries(top)) {
+					// A file start: its name as given and where it leads.
+					if ([p, top].some((x) => isCredentialName(x.replace(/\\/g, "/")) && !isEnvTemplate(cwd, p, top === resolve(cwd, p)))) return p;
+					continue;
+				}
+				const queue = [top];
+				const seen = new Set<string>();
+				while (queue.length) {
+					const dir = queue.shift()!;
+					if (seen.has(dir)) continue;
+					seen.add(dir);
+					const ents = fsr.entries(dir) ?? [];
+					if ((budget.left -= ents.length + 1) < 0) return "unchecked";
+					for (const e of ents) {
+						const path = join(dir, e.name);
+						const rel = relative(top, path).replace(/\\/g, "/");
+						const found = relative(cwd, path).replace(/\\/g, "/");
+						if (e.isSymbolicLink()) {
+							if (!follow) {
+								if (isCredentialName(e.name) && reads(rel, e.name)) return found;
+								continue;
+							}
+							const real = fsr.real(path);
+							if ((isCredentialName(e.name) || isCredentialName(real.replace(/\\/g, "/"))) && reads(rel, e.name)) return found;
+							if (fsr.entries(real) && !skipDir(e.name)) queue.push(real);
+						} else if (e.isDirectory()) {
+							if (!skipDir(e.name)) queue.push(path);
+						} else if (hit(dir, e.name, rel)) return found;
+					}
+				}
+			}
+		}
+	} catch {
+		return "unchecked"; // too many matches, over the resolver's budget, or a bad grep glob
+	}
+	return undefined;
 }
 
 /**
@@ -561,8 +688,13 @@ export class RealPaths {
 
 	/** The names in folder `dir`, or undefined when it cannot be listed (not a folder, gone, no permission). */
 	names(dir: string): string[] | undefined {
+		return this.entries(dir)?.map((d) => d.name);
+	}
+
+	/** The entries of folder `dir`, or undefined when it cannot be listed; one counted listing per folder, shared with `names`. */
+	entries(dir: string): Dirent[] | undefined {
 		const list = this.list(dir);
-		return list && [...list.byName.keys()];
+		return list && [...list.byName.values()];
 	}
 
 	private count(): void {

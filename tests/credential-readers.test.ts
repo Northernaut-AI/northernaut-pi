@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, printsCredentials, printsEnvironment, readsEnvironment } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, isReadOnly, printsCredentials, printsEnvironment, readsEnvironment, recursiveCredentialRead, shellWords } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -119,6 +119,93 @@ describe("the gate: a credential printer never reaches Jev (#52)", () => {
 				const { verdict, asked } = await gateWith(c, env, { rating: 0 });
 				assert.deepEqual([verdict, asked], [undefined, [c]], c);
 			}
+		}
+	});
+});
+
+/** #48: a project with fake credential files only (`FAKE=1`); no real credential file is read. */
+describe("a recursive read that reaches a credential file in the project (#48)", () => {
+	const d = mkdtempSync(join(tmpdir(), "gate-cred-walk-"));
+	after(() => rmSync(d, { recursive: true, force: true }));
+	for (const f of ["src/b", "sub/deep", "tpl", "npm", "rc", "clean", "fol", "links"]) mkdirSync(join(d, f), { recursive: true });
+	for (const f of ["src/a.ts", "src/b/c.ts", "tpl/x.ts", "clean/x.ts"]) writeFileSync(join(d, f), "KEY=src\n");
+	for (const f of [".env", "sub/deep/.env.local", "npm/.npmrc", "rc/.envrc"]) writeFileSync(join(d, f), "FAKE=1\n");
+	writeFileSync(join(d, "tpl/.env.example"), "FAKE=\n");
+	const links = process.platform !== "win32";
+	if (links) {
+		symlinkSync("sub", join(d, "lnk"));
+		symlinkSync("../sub", join(d, "fol/x"));
+		symlinkSync("../clean/x.ts", join(d, "links/.env"));
+	}
+	const reach = (c: string, fsr = new RealPaths()) => recursiveCredentialRead(d, shellWords(c), fsr);
+
+	const REACHES: [string, string][] = [
+		["grep -r KEY .", ".env"], ["grep -r KEY", ".env"], ["grep -rn KEY sub", "sub/deep/.env.local"], ["grep -R KEY npm", "npm/.npmrc"], ["grep --recursive KEY rc", "rc/.envrc"], ["grep --recur KEY rc", "rc/.envrc"],
+		["grep -d recurse KEY sub", "sub/deep/.env.local"], ["grep --directories=recurse KEY sub", "sub/deep/.env.local"], ["grep -rn -e KEY sub", "sub/deep/.env.local"], ["grep -r -m 5 KEY", ".env"], ["sudo grep -r KEY sub", "sub/deep/.env.local"],
+		["grep -r --exclude=*.ts KEY .", ".env"], ["grep -r --exclude=.env KEY sub", "sub/deep/.env.local"], ["grep -r --exclude=.ENV* KEY .", ".env"], ["grep -r --include=.env* KEY .", ".env"], ["grep -r --exclude=.env* --include=.env* KEY sub", "sub/deep/.env.local"],
+		["grep -r --exclude-dir=sub --exclude-dir=rc --exclude=.env KEY .", "npm/.npmrc"], ["grep -r --null-data KEY src", ".env"], ["grep -r KEY s*", "sub/deep/.env.local"],
+		["rg --hidden KEY .", ".env"], ["rg --hidden KEY sub", "sub/deep/.env.local"], ["rg -uu KEY", ".env"], ["rg -uuu KEY", ".env"], ["rg -u -u KEY", ".env"], ["rg -u KEY", ".env"], ["rg --unrestricted KEY", ".env"], ["rg -. KEY", ".env"], ["rg -n. KEY", ".env"],
+		["rg --no-ignore KEY .", ".env"], ["rg --no-ignore-vcs KEY .", ".env"], ["rg -g .env KEY", ".env"], ["rg --glob=* KEY", ".env"], ["rg --iglob .ENV KEY", ".env"], ["rg -g **/.npmrc KEY", "npm/.npmrc"],
+		["ag -u KEY", ".env"], ["ag --hidden KEY sub", "sub/deep/.env.local"], ["ag --unrestricted KEY", ".env"], ["ag --hid KEY", ".env"], ["ag -u KEY .env", ".env"],
+		["ack KEY", ".env"], ["ack KEY rc", "rc/.envrc"], ["ack KEY npm/.npmrc", "npm/.npmrc"],
+		["git grep --no-index KEY", ".env"], ["git grep --untracked KEY", ".env"], ["git grep --no-exclude-standard --untracked KEY", ".env"], ["git grep --no-index KEY -- sub", "sub/deep/.env.local"],
+	];
+	const NONE = ["rg foo .", "rg foo src", "rg foo", "rg -n foo src tpl", "rg -g *.ts KEY", "rg -g !.env KEY", "rg -U KEY", "grep -rn foo src", "grep -r foo clean", "grep -r foo tpl", "grep -rn foo src clean",
+		"grep -r --exclude=.env* --exclude=.npmrc --exclude=.envrc KEY .", "grep -r --exclude-dir=sub --exclude-dir=npm --exclude-dir=rc --exclude=.env KEY .", "grep -r --include=*.ts KEY .", "grep -r --exclude=.env* --include=*.ts KEY sub",
+		"grep KEY .env", "grep -n KEY src/a.ts", "git grep foo", "git grep --cached foo", "ag KEY", "ag -U KEY", "ag --hidden KEY src", "ack KEY src", "cat .env", "find . -name x"];
+
+	for (const [c, path] of REACHES) {
+		test(`reaches ${path}: ${c}`, () => assert.equal(reach(c), path));
+	}
+	for (const c of NONE) test(`reaches none: ${c}`, () => assert.equal(reach(c), undefined));
+	test("crew: a read-only recursive read that reaches one is not read-only, also in a compound; a person keeps today's rule", () => {
+		for (const c of ["grep -r KEY .", "grep -rn KEY sub | head -3", `cd ${d} && rg --hidden KEY`, "rg -uu KEY", "grep -r --exclude=x KEY sub"]) {
+			assert.equal(isReadOnly(c, d, true, process.platform, undefined, true), false, c);
+			assert.equal(isReadOnly(c, d, true), true, `person: ${c}`);
+		}
+		for (const c of ["rg foo .", "rg foo src", "grep -rn foo src", "grep -r foo clean | sort", "grep -r foo tpl", "cat src/a.ts"]) assert.equal(isReadOnly(c, d, true, process.platform, undefined, true), true, c);
+		assert.equal(isReadOnly("grep -r KEY .", d, false, process.platform, undefined, true), false, "the powershell tool too");
+	});
+	test("over the resolver's budget, a bad glob, or `git -C dir grep`: unchecked (fails closed)", () => {
+		assert.equal(reach("grep -r KEY src", new RealPaths(1)), "unchecked");
+		assert.equal(isReadOnly("grep -r KEY src", d, true, process.platform, new RealPaths(1), true), false);
+		assert.equal(reach("grep -r --exclude=[ KEY sub"), "unchecked");
+		assert.equal(reach("git -C sub grep --no-index KEY"), "unchecked");
+	});
+	test("links: a start link is followed; one below the start only by a reader that follows links; a link named .env counts by name", { skip: !links && "symlinks need admin rights on Windows" }, () => {
+		assert.equal(reach("grep -r KEY lnk"), "sub/deep/.env.local");
+		assert.equal(reach("grep -R KEY fol"), "sub/deep/.env.local");
+		assert.equal(reach("rg --hidden -L KEY fol"), "sub/deep/.env.local");
+		assert.equal(reach("grep -r KEY fol"), undefined);
+		assert.equal(reach("rg --hidden KEY fol"), undefined);
+		assert.equal(reach("grep -r KEY links"), "links/.env");
+	});
+
+	test("the gate, crew role: refused before Jev and before the grants; plain reads stay read-only; others go to Jev as before", async () => {
+		for (const c of ["grep -r KEY .", "rg --hidden KEY", "rg -uu KEY sub", "ag -u KEY", "ack KEY", "git grep --no-index KEY", "git grep --untracked KEY"]) {
+			for (const env of [{}, { CREW_GRANTED_COMMANDS: JSON.stringify([c]) }] as Record<string, string>[]) {
+				const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", ...env }, { rating: 0 }, d);
+				assert.equal(verdict?.reason, `Unchecked command (blocked: no UI to confirm): ${c}`, c);
+				assert.deepEqual(asked, [], c);
+			}
+		}
+		for (const c of ["rg foo .", "rg foo src", "grep -rn foo src", "grep -r foo clean"]) assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, {}, d), { verdict: undefined, asked: [] }, c);
+		for (const c of ["git grep foo", "ack foo src", "ag --hidden KEY src"]) assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+	});
+	test("the gate, person session: today's behaviour (grep -r is read-only, ag -u goes to Jev)", async () => {
+		assert.deepEqual(await gateWith("grep -r KEY .", {}, {}, d), { verdict: undefined, asked: [] });
+		assert.deepEqual(await gateWith("ag -u KEY", {}, { rating: 0 }, d), { verdict: undefined, asked: ["ag -u KEY"] });
+	});
+	test("the gate, crew role: a walk over the file-system budget is asked about (refused), never Jev; a person still reads", async () => {
+		const big = mkdtempSync(join(tmpdir(), "gate-cred-big-"));
+		try {
+			for (let i = 0; i < 600; i++) mkdirSync(join(big, `d${i}`));
+			const { verdict, asked } = await gateWith("grep -r KEY .", { CREW_ROLE: "worker" }, { rating: 0 }, big);
+			assert.equal(verdict?.block, true);
+			assert.deepEqual(asked, []);
+			assert.deepEqual(await gateWith("grep -r KEY .", {}, {}, big), { verdict: undefined, asked: [] });
+		} finally {
+			rmSync(big, { recursive: true, force: true });
 		}
 	});
 });
