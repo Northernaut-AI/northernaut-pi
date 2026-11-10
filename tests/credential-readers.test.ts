@@ -1714,4 +1714,26 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 			}, at);
 		}
 	});
+	test("#64 review M2: `git diff --cached` with no commit yet compares the index with the empty tree; any other error still counts", () => withHome(async () => {
+		const reach = (c: string, cwd: string, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+		const fresh = repo("p64-unborn", { "src/a.ts": "x\n" }, []);
+		git(fresh, "add", "src/a.ts");
+		assert.equal(reach("git diff --cached", fresh), undefined);
+		assert.ok(await ranNoCheck("git diff --cached", crew, fresh));
+		writeFileSync(join(fresh, ".env"), "FAKE=1\n");
+		git(fresh, "add", "-f", ".env");
+		assert.equal(reach("git diff --cached", fresh), ".env");
+		assert.ok(await crewRefused("git diff --cached", fresh));
+		// Over the budget at the second call: it counts.
+		const one = new RealPaths(500);
+		one.calls = one.budget - 1;
+		const staged = repo("p64-unborn3", { "src/a.ts": "x\n" }, []);
+		git(staged, "add", "src/a.ts");
+		assert.equal(reach("git diff --cached", staged, one), "unchecked");
+		// HEAD names a commit whose tree is gone: diff-index fails, HEAD is not unborn, so it counts.
+		const broken = repo("p64-broken", { "src/a.ts": "x\n" }, ["src/a.ts"]);
+		const tree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: broken }).toString().trim();
+		rmSync(join(broken, ".git", "objects", tree.slice(0, 2), tree.slice(2)), { force: true });
+		assert.equal(reach("git diff --cached", broken), "unchecked");
+	}));
 });

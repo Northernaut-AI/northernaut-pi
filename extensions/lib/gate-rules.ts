@@ -785,10 +785,28 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (sub === "diff" && !revs.length && (hits.length || cached) && !hits.some((f) => f.endsWith("/") || inSubmodule(f))) {
 		try {
 			fsr.count();
-			const changed = gitIn(root, root, [...(cached ? ["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"] : ["diff-files", "--name-only", "-z", "--", ...hits.map((f) => `:(literal)${f}`)])]).split("\0");
-			hits = changed.filter((f) => hits.includes(f) || (cached && credential(f) && inSpec(f)));
+			const index = (base: string) => gitIn(root, root, ["diff-index", "--cached", "--name-only", "-z", base, "--"]);
+			let out: string;
+			if (!cached) out = gitIn(root, root, ["diff-files", "--name-only", "-z", "--", ...hits.map((f) => `:(literal)${f}`)]);
+			else {
+				try {
+					out = index("HEAD");
+				} catch (e) {
+					// No commit yet (HEAD unborn: `rev-parse --verify -q` exits 1): the index against the empty tree (#64 review M2); any other error counts.
+					fsr.count();
+					let unborn = false;
+					try {
+						gitIn(root, root, ["rev-parse", "--verify", "-q", "HEAD"]);
+					} catch (r) {
+						unborn = (r as { status?: number }).status === 1;
+					}
+					if (!unborn) throw e;
+					out = index(gitIn(root, root, ["hash-object", "-t", "tree", "--stdin"]).trim());
+				}
+			}
+			hits = out.split("\0").filter((f) => hits.includes(f) || (cached && credential(f) && inSpec(f)));
 		} catch {
-			if (cached) return "unchecked"; // a staged deletion cannot be ruled out (over the budget, git failed, no commit yet); else every hit stays
+			if (cached) return "unchecked"; // a staged deletion cannot be ruled out (over the budget, or git failed); else every hit stays
 		}
 	}
 	const f = hits[0];
