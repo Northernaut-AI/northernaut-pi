@@ -971,3 +971,66 @@ describe("#53 re-review 2: N1 to N4", () => {
 		for (const c of ["git commit -m ../x", "gh pr create -t ../x", "git commit -m 'x'", "gh pr create -t 'x'", "git commit --message ../x"]) assert.deepEqual(outsidePathsInCommand(proj, c), [], c);
 	});
 });
+
+/** #55 and #56: fixture repositories, a fixture home and fake URLs only; no test reads a real credential file or the real git config. */
+describe("the gate gaps left after #53 (#55, #56)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-cred-gaps-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "ignore" });
+	const repo = (name: string, files: Record<string, string>, track: string[], at = base) => {
+		const d = join(at, name);
+		mkdirSync(d, { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
+		if (track.length) {
+			git(d, "add", "-f", ...track);
+			git(d, "commit", "-qm", "init");
+		}
+		return d;
+	};
+	const home = join(base, "home");
+	mkdirSync(home);
+	writeFileSync(join(home, "system-gitconfig"), "");
+	const KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
+	const withHome = async (fn: () => Promise<void>) => {
+		const saved = KEYS.map((k) => process.env[k]);
+		[process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, join(home, ".config"), join(home, "system-gitconfig")];
+		for (const k of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"]) delete process.env[k];
+		try {
+			await fn();
+		} finally {
+			KEYS.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+		}
+	};
+	const crew = { CREW_ROLE: "worker" };
+	const grepTool = (input: Record<string, unknown>) => ({ toolName: "grep", input });
+
+	test("#56: a gitignored untracked .env: crew `rg --hidden FAKE` runs with no Jev, as Pi's grep tool does; no-ignore forms, globs and other readers are refused", () => withHome(async () => {
+		const d = repo("ignored", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		for (const c of ["rg --hidden FAKE", "rg -. FAKE", "rg --hidden -n FAKE .", `cd ${d} && rg --hidden FAKE`, "rg --hidden FAKE | sort", "rg --hidden -g '!*.md' FAKE"]) assert.ok(await ranNoCheck(c, crew, d), c);
+		for (const c of ["rg -uu FAKE", "rg -uuu FAKE", "rg --hidden -u FAKE", "rg --hidden --no-ignore FAKE", "rg --hidden --no-ignore-vcs FAKE", "rg --unrestricted FAKE", "rg --hidden -g .env FAKE", "rg --hidden --iglob '*.ENV' FAKE", "rg -g '{.env,x}' FAKE", "rg --hidden -g '*.{env,ts}' FAKE", "rg -g '.e\\nv' FAKE",
+			"ag --hidden FAKE", "ag -u FAKE", "grep -r FAKE .", "ack FAKE", "git grep --no-index FAKE"]) assert.ok(await crewRefused(c, d), c);
+		// A positive glob overrides .gitignore in Pi's grep tool too (a #53 gap): refused.
+		assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: ".", glob: ".env" })));
+		assert.deepEqual(await gateWith("", crew, { tool: grepTool({ pattern: "FAKE", path: ".", glob: "*.ts" }) }, d), { verdict: undefined, asked: [] });
+		// A config file may add `--no-ignore`: with RIPGREP_CONFIG_PATH set, the full listing.
+		process.env.RIPGREP_CONFIG_PATH = join(home, "rgrc");
+		assert.ok(await crewRefused("rg --hidden FAKE", d));
+		assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })));
+		delete process.env.RIPGREP_CONFIG_PATH;
+		// A person session keeps today's rule.
+		assert.ok(await ranNoCheck("rg --hidden FAKE", {}, d));
+	}));
+	test("#56: a tracked, not ignored or let-in .env is refused for crew `rg --hidden FAKE`", () => withHome(async () => {
+		const tracked = repo("tracked", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".env", "src/a.ts"]);
+		const open = repo("open", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, ["src/a.ts"]);
+		const letIn = repo("letin", { ".gitignore": ".env*\n!.env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		for (const [name, d] of Object.entries({ tracked, open, letIn })) {
+			assert.ok(await crewRefused("rg --hidden FAKE", d), name);
+			assert.equal(isReadOnly("rg --hidden FAKE", d, true, process.platform, new RealPaths(500), true), false, name);
+		}
+	}));
+});

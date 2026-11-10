@@ -101,7 +101,8 @@ const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|grep|rg|wc)$/;
  */
 function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths, crew: boolean): boolean {
 	const words = shellWords(part);
-	if (recursiveEnvironReader(cwd, words, fsr) !== undefined || (crew && cwd && recursiveCredentialRead(cwd, words, fsr) !== undefined)) return true;
+	// Every part is read-only, so none sets RIPGREP_CONFIG_PATH or defines an `rg` function: `rg --hidden` obeys .gitignore here (#56).
+	if (recursiveEnvironReader(cwd, words, fsr) !== undefined || (crew && cwd && recursiveCredentialRead(cwd, words, fsr, undefined, false, true) !== undefined)) return true;
 	// A remote URL may hold a token (#53); without `cwd` the config cannot be read (fails closed).
 	if (words[0] === "git" && words[1] === "remote" && words.length > 2 && (!cwd || printsRemoteUrl(cwd, part))) return true;
 	if (!cwd || !readsFileOperands(words)) return false;
@@ -440,8 +441,9 @@ const grepRecurses = (rest: string[]) => hasLong("grep", rest, "--recursive") ||
  * foo` (tracked files) read none. A link below a start is followed only by a reader that follows links; one that does not is counted
  * by its name (fails closed). An option the reader does not know adds `.` and every operand to the starts. `moved`: a `cd` came before
  * these words in the command, so a git pathspec cannot be read (`gitHistoryCredential`). `keepsIgnores`: an `rg --hidden` that obeys
- * .gitignore (Pi's grep tool, #53 re-review N2) takes the full listing and leaves out an ignored file only when `rgSkipsIgnored`; outside
- * git it is walked.
+ * .gitignore (Pi's grep tool, #53 re-review N2; a shell `rg` in a read-only command, #56) takes the full listing and leaves out an ignored
+ * file only when `rgSkipsIgnored`; outside git it is walked. Not with `-u`, `--no-ignore*`, `--unrestricted`, a positive glob (it
+ * overrides the ignore rules) or `RIPGREP_CONFIG_PATH` set.
  */
 export function recursiveCredentialRead(cwd: string, words: string[], fsr = new RealPaths(), budget = { left: WALK_ENTRIES }, moved = false, keepsIgnores = false): string | undefined {
 	const ci = commandIndex(words);
@@ -479,11 +481,14 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 		skipDir = (base) => WALK_SKIP.has(base) || dirs.some((g) => fnmatch(g, base));
 	} else if (name === "rg") {
 		const all = has("-.", "-u") || raw.some((w) => w.startsWith("--no-ignore")) || ["--hidden", "--unrestricted", "--no-ignore"].some((f) => hasLong("rg", raw, f)); // `-u` is `--no-ignore`, `-uu` adds `--hidden`
-		const globs = args.opts.filter(([n, v]) => ["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!")).map(([, v]) => globMatcher(v, true));
+		const globs = args.opts.filter(([n, v]) => ["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!"))
+			.map(([, v]) => (/[{}\\]/.test(v) ? { test: () => true } : globMatcher(v, true))); // braces and escapes are not read: such a glob may match anything
 		plain = !all && !globs.length;
 		ignores = plain;
-		rgIgnores = !plain && keepsIgnores && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore")) && !hasLong("rg", raw, "--unrestricted");
-		if (!all && globs.length) reads = (rel, base) => globs.some((g) => g.test(base) || g.test(rel));
+		// A positive glob overrides every ignore rule, and a config file (RIPGREP_CONFIG_PATH) may add `--no-ignore` (#56).
+		rgIgnores = !plain && !globs.length && keepsIgnores && !process.env.RIPGREP_CONFIG_PATH && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore"))
+			&& !["--no-ignore", "--unrestricted"].some((f) => hasLong("rg", raw, f));
+		if (globs.length) reads = (rel, base) => globs.some((g) => g.test(base) || g.test(rel));
 	} else if (name === "ag") {
 		plain = !has("-u") && !hasLong("ag", raw, "--hidden") && !hasLong("ag", raw, "--unrestricted");
 		ignores = plain;
