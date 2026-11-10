@@ -100,8 +100,24 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 			assert.equal(isReadOnly(`cd '${t}' && git status`, root, true, "win32"), false, t);
 		}
 	});
+	test("#64: a cd target in double quotes may hold Windows backslashes bash keeps; unquoted, or before $ \\ \" or a newline, it may not", () => {
+		const root = "C:\\Users\\A B\\dev\\x";
+		for (const cmd of [`cd "${root}" && git status`, `cd "${root}" && cat package.json`, `ls && cd "${root}" && git diff -- src`, 'cd "C:\\Users\\FURKAN~1\\x" && ls']) {
+			assert.equal(isReadOnly(cmd, cmd.includes("FURKAN") ? "C:\\Users\\FURKAN~1\\x" : root, true, "win32"), true, cmd);
+		}
+		for (const cmd of ["cd C:\\Users\\AB\\x && ls", `cd "${root}\\" && ls`, 'cd "C:\\Users\\$x" && ls', 'cd "C:\\Users\\\\x" && ls', `cd "${root}" "y" && ls`, `cd "${root}" && cat "a\\b"`, `cd "${root}" && echo "a\\b"`, `echo "a\\b" && cd "${root}"`]) {
+			assert.equal(isReadOnly(cmd, root, true, "win32"), false, cmd);
+		}
+	});
+	test("#64: an absolute path whose real path is the project root (a link here, an 8.3 name on Windows) is the root; only on the OS the gate runs on", () => {
+		const link = join(proj, "root-link");
+		assert.equal(isReadOnly(`cd '${link}' && git status`, proj, true), true);
+		assert.equal(isReadOnly(`cd "${proj}/" && git status`, proj, true), true, "a trailing slash names the same folder");
+		for (const t of [join(proj, "sub"), join(proj, "link"), join(proj, "missing")]) assert.equal(isReadOnly(`cd '${t}' && git status`, proj, true), false, t);
+		assert.equal(isReadOnly(`cd '${link}' && git status`, proj, true, process.platform === "win32" ? "linux" : "win32"), false, "another platform's rules: no disk check");
+	});
 	// No path transform (#42 round 3): Pi's `@` and `file://` forms, `~`, globs and `$` are bash's own words, not the project root.
-	for (const t of ["@", "@.", '"@"', `@${proj}`, `file://${proj}`, `"file://${proj}"`, "~", `~${proj}`, "-", "'-'", "*", "'*'", "[.]", "'$PWD'", "''", `'${proj}/'`, `'${proj}/.'`, `'${proj}/sub/..'`, `'${proj}é'`, `'${proj}.'`, `'${proj} '`, "sub/..", "'./.'", "'.//'", "root-link"]) {
+	for (const t of ["@", "@.", '"@"', `@${proj}`, `file://${proj}`, `"file://${proj}"`, "~", `~${proj}`, "-", "'-'", "*", "'*'", "[.]", "'$PWD'", "''", `'${proj}/.'`, `'${proj}/sub/..'`, `'${proj}é'`, `'${proj}.'`, `'${proj} '`, "sub/..", "'./.'", "'.//'", "root-link"]) {
 		test(`cd ${t} is not the project root`, () => assert.equal(isReadOnly(`cd ${t} && git status`, proj, true), false));
 	}
 	// Inside double quotes an operator is literal, but `$`, backticks and `\` are not, so those still fail (crew#221).

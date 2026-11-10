@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, WALK_ENTRIES, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -1448,10 +1448,11 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 	const home = join(base, "home");
 	mkdirSync(home);
 	writeFileSync(join(home, "system-gitconfig"), "");
-	const KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
-	const withHome = async (fn: () => Promise<void>) => {
+	// USERPROFILE too: os.homedir() reads it, not HOME, on Windows.
+	const KEYS = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
+	const withHome = async (fn: () => Promise<void>, at = home) => {
 		const saved = KEYS.map((k) => process.env[k]);
-		[process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, join(home, ".config"), join(home, "system-gitconfig")];
+		[process.env.HOME, process.env.USERPROFILE, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [at, at, join(home, ".config"), join(home, "system-gitconfig")];
 		for (const k of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"]) delete process.env[k];
 		try {
 			await fn();
@@ -1460,6 +1461,7 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		}
 	};
 	const crew = { CREW_ROLE: "worker" };
+	const links = process.platform !== "win32";
 	const read = (path: string) => ({ toolName: "read", input: { path } });
 	const grepTool = (input: Record<string, unknown>) => ({ toolName: "grep", input });
 
@@ -1673,11 +1675,43 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		mkdirSync(skill, { recursive: true });
 		writeFileSync(join(skill, "SKILL.md"), "---\nname: demo\n---\n");
 		for (const c of ["git diff -- src", "git status", "git status --short", "git log --oneline", "git log --oneline -3 -- README.md", "git show HEAD --stat", "git diff --stat", "git diff", "git diff --cached",
-			"rg --hidden FAKE", "rg --hidden foo", "grep -rn foo src", "cat package.json 2>/dev/null; ls", `cd ${d} && git status --short && git diff -- src`]) {
+			"rg --hidden FAKE", "rg --hidden foo", "grep -rn foo src", "cat package.json 2>/dev/null; ls", `cd "${d}" && git status --short && git diff -- src`]) {
 			assert.ok(await ranNoCheck(c, crew, d), c);
+		}
+		if (links) {
+			// Claude Code's `cd "<project>"` with another spelling of the folder (a link here, the 8.3 name on Windows, #64).
+			symlinkSync(d, join(base, "p58-common-link"));
+			assert.ok(await ranNoCheck(`cd "${join(base, "p58-common-link")}" && git status --short && git diff -- src`, crew, d));
 		}
 		for (const tool of [read("src/a.ts"), read(join(skill, "SKILL.md")), grepTool({ pattern: "foo", path: "src" }), grepTool({ pattern: "foo", path: "." }), grepTool({ pattern: "name", path: skill })]) {
 			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
 		}
 	}));
+	test("#64: the ~/.ssh folder-glob rule on Windows path forms (separators, drive letter case), checked by segment", () => {
+		const winHome = "C:\\Users\\Furkan Kaya";
+		for (const p of ["C:\\Users\\Furkan Kaya\\.s*\\id_ed25519", "c:/Users/Furkan Kaya/.s*/id_ed25519", "C:\\Users/Furkan Kaya\\.s?h/id_ed25519", "C:\\USERS\\furkan kaya\\.[s]sh\\id_ecdsa", "C:/Users/Furkan Kaya/.netrc", "C:\\Users\\Furkan Kaya\\.ssh\\id_dsa"]) {
+			assert.equal(homeCredentialMatch(winHome, p, false), true, p);
+		}
+		for (const p of ["C:\\Users\\Furkan Kaya\\.s*\\known_hosts", "C:/Users/Furkan Kaya/.s*/x.pub", "C:\\Users\\Other\\.s*\\id_ed25519", "C:\\Users\\Furkan Kaya\\*\\id_ed25519", "C:\\Users\\Furkan Kaya\\.s*"]) {
+			assert.equal(homeCredentialMatch(winHome, p, false), false, p);
+		}
+	});
+	test("#64: another spelling of the home folder (a link here; Windows' 8.3 name works the same way) is resolved before matching", { skip: !links && "symlinks need admin rights on Windows" }, async () => {
+		const real = join(base, "p64-home");
+		mkdirSync(join(real, ".ssh"), { recursive: true });
+		for (const f of ["id_ed25519", "known_hosts"]) writeFileSync(join(real, ".ssh", f), "FAKE\n");
+		const link = join(base, "p64-home-link");
+		symlinkSync(real, link);
+		const d = join(base, "p64");
+		mkdirSync(d);
+		for (const [at, other] of [[real, link], [link, real]]) {
+			await withHome(async () => {
+				for (const c of [`cat ${other}/.s*/id_ed25519`, `cat ${other}/.ssh/id_ed25519`, `cat ${other}/.netrc`, `cat ${other}/.s?h/mykey`]) {
+					assert.notDeepEqual(homeCredentialPaths(c, d), [], `${at}: ${c}`);
+					assert.ok(await asPerson(c, d), `${at}: ${c}`);
+				}
+				for (const c of [`cat ${other}/.ssh/known_hosts`, `cat ${other}/.s*/*.pub`, `ls ${other}/.ssh`, `cat ${other}/notes.txt`]) assert.deepEqual(homeCredentialPaths(c, d), [], `${at}: ${c}`);
+			}, at);
+		}
+	});
 });

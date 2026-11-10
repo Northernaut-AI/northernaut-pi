@@ -818,8 +818,9 @@ export function environFileLink(cwd: string, words: string[], fsr = new RealPath
 
 /**
  * Whether a `cd` target (a shell word, quotes removed) is the project root itself: Claude Code's `cd "<project>" &&`. Not a subfolder,
- * which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`). No path transform: the
- * word is `.`, `./`, or `cwd` as given; on win32 also with `\` and `/` swapped, the drive letter in either case, or as git-bash's `/c/...`. A word with `@`,
+ * which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`). The word is `.`, `./`, or `cwd`
+ * as given; on win32 also with `\` and `/` swapped, the drive letter in either case, or as git-bash's `/c/...`; or, on the OS the gate runs
+ * on, an absolute path to a folder that exists whose real path (`realpathSync.native`: links, an 8.3 name) is `cwd`'s (#64). A word with `@`,
  * a leading `~` (bash expands it only there; `FURKAN~1` is literal) or `-`, `file:`, a glob or brace, `$`, a character outside printable ASCII, a `..` segment, or a segment that ends in a
  * dot or space never is (bash, Pi and Windows each read those their own way).
  */
@@ -828,7 +829,15 @@ function isProjectRoot(cwd: string, target: string, platform: NodeJS.Platform): 
 	if (/[@$*?[\]{}]|file:|^[-~]|[^\x20-\x7e]|(^|[\\/])\.\.([\\/]|$)|[. ]([\\/]|$)/i.test(target)) return false;
 	// Only the drive letter in any case: NTFS can make a folder case-sensitive, so the rest must match as given.
 	const win = (p: string) => p.replace(/\\/g, "/").replace(/^\/([a-z])(?=\/|$)/i, "$1:").replace(/^[a-z]:/i, (d) => d.toLowerCase());
-	return platform === "win32" ? win(target) === win(cwd) : target === cwd;
+	if (platform === "win32" ? win(target) === win(cwd) : target === cwd) return true;
+	// Another absolute spelling of the same folder, as the OS names both (#64): Windows' 8.3 `FURKAN~1` for the long name, a link above it.
+	// Only an absolute word (bash looks a relative one up in CDPATH), and only on the OS the gate runs on (`canonicalPath` reads its disk).
+	if (platform !== process.platform || !(platform === "win32" ? win32 : posix).isAbsolute(target)) return false;
+	try {
+		return realpathSync.native(target) === canonicalPath(cwd); // a folder that exists
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -858,8 +867,10 @@ function readOnlyParts(command: string): string[] | undefined {
 	let quote = "";
 	for (let i = 0; i < command.length; i++) {
 		const c = command[i];
-		// `$`, backticks and `\` are rejected inside double quotes too, where they still work; single quotes keep everything literal.
-		if (quote !== "'" && /[\r\n`$\\]/.test(c)) return undefined;
+		// `$`, backticks and `\` are rejected inside double quotes too, where they still work; single quotes keep everything literal. A `cd`
+		// target in double quotes may hold a `\` that bash keeps (not before `$`, a backtick, `"`, `\` or a newline): `cd "C:\Users\x"` (#64).
+		const literalBackslash = c === "\\" && quote === '"' && /^\s*cd\s+"[^"]*$/.test(cur) && !/["\\$`\r\n]/.test(command[i + 1] ?? "\n");
+		if (quote !== "'" && /[\r\n`$\\]/.test(c) && !literalBackslash) return undefined;
 		if (!quote && /[<>(){}]/.test(c)) return undefined;
 		if (quote) {
 			if (c === quote) quote = "";
@@ -1501,8 +1512,11 @@ function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): strin
 			else if (v === "~") hits.push(outside(v) ?? "");
 		}
 	}
-	// A search pattern names no path (#49), also here: `grep -rn '~/.npmrc' docs` reads docs only (#53 review I6).
-	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true, fsr, notPathWords(command), LONG_TEXT_OPTIONS)])];
+	// A search pattern names no path (#49), also here: `grep -rn '~/.npmrc' docs` reads docs only (#53 review I6). Nor does a `cd` to the
+	// project root in another spelling (`isProjectRoot`: an 8.3 name, a link, #64), which the text alone puts outside.
+	const words = shellWords(command);
+	const roots = words.filter((w, i) => i > 0 && CD_COMMANDS.has(commandName(words[i - 1])) && isProjectRoot(cwd, w, process.platform));
+	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true, fsr, new Set([...notPathWords(command), ...roots]), LONG_TEXT_OPTIONS)])];
 }
 
 /**
@@ -2835,6 +2849,8 @@ const HOME_CREDENTIALS = [".git-credentials", ".config/gh/hosts.yml", ".docker/c
 const HOME_NOT_CREDENTIAL = /^\.ssh\/(.*\/)?(known_hosts(\.old)?|[^/]*\.pub)$/;
 /** One file each `**` entry may hold, for globs and folders above them. */
 const HOME_CREDENTIAL_SAMPLES = [...HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db")), ".ssh/id_rsa", ".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_dsa"];
+/** Every folder and file name in those paths: a word without one names no home credential file, so it needs no resolving. */
+const HOME_CREDENTIAL_PARTS = new Set(HOME_CREDENTIALS.flatMap((c) => c.split("/")).filter((x) => x !== "**"));
 /** The home folder as a word may start with it: `~` or `~user` (read as the home folder, fails closed), `$HOME`, `${HOME}`, `%USERPROFILE%`, `$env:USERPROFILE`, `$env:HOME`. */
 const HOME_WORD = /^(~[^/\\]*|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:(USERPROFILE|HOME))(?=[\\/]|$)/i;
 
@@ -2844,13 +2860,27 @@ const HOME_WORD = /^(~[^/\\]*|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:(USERPROFILE
  * absolute glob above the home folder, `/home/*\/.netrc`), and with `folder` a folder above one (a recursive read's start, a folder tool).
  */
 export function isHomeCredentialPath(cwd: string | undefined, p: string, folder = false, expand = true): boolean {
-	const home = homedir().replace(/\\/g, "/");
+	const home = homedir();
 	// `~name/` is another user's home, read as ours: with `..` after it, or ending in a credential file, it counts anyway (#53 review R8).
 	const other = expand ? /^~[^/\\]+[/\\](.*)$/.exec(p)?.[1].replace(/\\/g, "/").toLowerCase() : undefined;
 	if (other !== undefined && (other.split("/").includes("..") || HOME_CREDENTIALS.some((c) => `/${other}`.endsWith(`/${c}`) || (c.endsWith("/**") && `/${other}`.includes(`/${c.slice(0, -2)}`))))) return true;
 	const v = piPath(expand ? p.replace(HOME_WORD, () => home) : p.startsWith("~") ? `./${p}` : p).replace(/\\/g, "/");
 	if (cwd === undefined && !isAbsolute(v)) return false;
-	const abs = resolve(cwd ?? "/", v).replace(/\\/g, "/");
+	const abs = resolve(cwd ?? "/", v);
+	// Also as the OS names the part before the first glob, against the home folder so named (`canonicalPath`): a link, or on Windows an
+	// 8.3 name (`C:\Users\FURKAN~1`) where homedir() gives the long one (#64).
+	// Only for a word that may name one (a glob, a folder, a credential file's name or folder): resolving costs file-system calls.
+	const segs = abs.split(/[\\/]/);
+	const k = segs.findIndex((x) => GLOB_CHARS.test(x));
+	if (homeCredentialMatch(home, abs, folder)) return true;
+	if (!folder && k < 0 && !segs.some((x) => HOME_CREDENTIAL_PARTS.has(x.toLowerCase()))) return false;
+	const real = k < 0 ? canonicalPath(abs) : `${canonicalPath(`${segs.slice(0, k).join("/")}/`)}/${segs.slice(k).join("/")}`;
+	return homeCredentialMatch(canonicalPath(home), real, folder);
+}
+
+/** `isHomeCredentialPath` for absolute `abs` and home folder `home`, either separator: a glob by segment, else the path from the home folder. */
+export function homeCredentialMatch(homeDir: string, absPath: string, folder: boolean): boolean {
+	const [home, abs] = [homeDir, absPath].map((x) => x.replace(/\\/g, "/").replace(/(.)\/+$/, "$1"));
 	if (GLOB_CHARS.test(abs)) {
 		// Segment by segment, as bash matches: a glob segment matches a dot name only when it starts with a dot (`/*/*` misses `.netrc`).
 		const pat = abs.split("/").map((x) => ({ x, g: segmentMatcher(x) }));
