@@ -2576,3 +2576,138 @@ describe("#79 fix round 1, group 7: xargs and parallel that feed a content reade
 		for (const c of ["ls | xargs echo", "ls | xargs -n1 mkdir -p", "parallel echo ::: a b"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
 	});
 });
+
+describe("#83 gap 1: a wildcard negation is matched against the credential rules, not against sample names", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-83a-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	test("the reviewer's probes (`.env.staging`, `.env.ci`, `[.]env.staging`) are refused", async () => {
+		const rows: [string, string, string, string][] = [
+			[".gitignore: .env.staging", ".ignore", "!*.staging", ".env.staging"],
+			[".gitignore: .env.staging", "s/.ignore", "![.]env.staging", "s/.env.staging"],
+			[".gitignore: .env.ci", "s/.ignore", "!*.ci", "s/.env.ci"],
+		];
+		for (const [, ignoreFile, line, file] of rows) {
+			const ignored = file.split("/").pop()!;
+			const d = fixRepo(base, `r${n++}`, { ".gitignore": `${ignored}\n`, [ignoreFile]: `${line}\n`, [file]: "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", ignoreFile, "a.ts"]).d;
+			assert.ok(await crewRefused("rg FAKE", d), `${ignoreFile} ${line}`);
+		}
+	});
+	test("more wildcard forms that can match a credential name are counted; names that cannot are not", async () => {
+		for (const line of ["!*.qa", "!.env.[a-z]*", "!.e?v.*", "!*v.stage", "!{*.a,*.b}", "!.*.eu", "!?env.eu"]) {
+			const d = fixRepo(base, `r${n++}`, { ".gitignore": ".env.eu\n.env.qa\n.env.a\n", "s/.ignore": `${line}\n`, "s/.env.eu": "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", "s/.ignore", "a.ts"]).d;
+			assert.ok(await crewRefused("rg FAKE", d), line);
+		}
+		for (const line of ["!*.ts", "!*.md", "!src/*.js", "!**/*.png", "!.env.example", "!src", "!*/"]) {
+			const d = fixRepo(base, `r${n++}`, { ".gitignore": ".env\n", "s/.ignore": `${line}\n`, "s/.env": "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", "s/.ignore", "a.ts"]).d;
+			assert.ok(await ranNoCheck("rg FAKE", crew, d), line);
+		}
+	});
+});
+
+describe("#83 gap 2: a folder that only git's own excludes hide is walked for ignore files", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-83b-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const files = (ex: Record<string, string>) => ({ ".gitignore": ".env\n", "sub/.ignore": "!.env\n", "sub/.env": "FAKE=1\n", "a.ts": "x\n", ...ex });
+	test("the reviewer's probe: `core.excludesFile` of the repository hides sub/, rg enters it", async () => {
+		const r = fixRepo(base, `r${n++}`, files({ ex: "sub/\n" }), [".gitignore", "ex", "a.ts"]);
+		r.git("config", "core.excludesFile", join(r.d, "ex"));
+		assert.ok(await crewRefused("rg FAKE", r.d));
+	});
+	test("#84 D: a `.git/info/exclude` line is no trigger (rg reads it): a large ignored folder is not walked, and `rg foo` runs", async () => {
+		const big: Record<string, string> = { ".gitignore": ".env\nbig/\n", "sub/.ignore": "# no negation\n" };
+		for (let i = 0; i < 8; i++) big[`big/f${i}`] = "x\n";
+		const r = fixRepo(base, `r${n++}`, files(big), [".gitignore", "a.ts"]);
+		mkdirSync(join(r.d, ".git", "info"), { recursive: true });
+		writeFileSync(join(r.d, ".git", "info", "exclude"), "*.swp\n");
+		assert.ok(await ranNoCheck("rg FAKE", crew, r.d));
+		assert.equal(recursiveCredentialRead(r.d, shellWords("rg FAKE"), new RealPaths(500), { left: 3 }), undefined);
+		// A repository `core.excludesFile` is a trigger: the same layout is walked, and over the budget it is unchecked.
+		const e = fixRepo(base, `r${n++}`, files({ ...big, ex: "*.swp\n" }), [".gitignore", "ex", "a.ts"]);
+		e.git("config", "core.excludesFile", join(e.d, "ex"));
+		assert.equal(recursiveCredentialRead(e.d, shellWords("rg FAKE"), new RealPaths(500), { left: 3 }), "unchecked");
+	});
+	test("without it, the same layout runs: sub/ is hidden by .gitignore and no `!` line names it", async () => {
+		const r = fixRepo(base, `r${n++}`, files({ ".gitignore": ".env\nsub/\n" }), [".gitignore", "a.ts"]);
+		assert.ok(await ranNoCheck("rg FAKE", crew, r.d));
+		const e = fixRepo(base, `r${n++}`, files({}), [".gitignore", "a.ts"]);
+		assert.ok(await ranNoCheck("rg FAKE src", crew, e.d));
+	});
+});
+
+describe("#83 gap 3: `git replace` relabels objects, and a replace ref makes history readers unchecked", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-83c-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const dangling = () => {
+		const r = fixRepo(base, `r${n++}`, { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n", "a.ts": "x\n" }, ["src/a.ts", ".gitignore", "a.ts"]);
+		r.git("add", "-f", ".env");
+		const x = r.git("ls-files", "-s", ".env").split(" ")[1];
+		r.git("rm", "-q", "--cached", ".env");
+		return { ...r, x, y: r.git("rev-parse", "HEAD:a.ts").trim() };
+	};
+	test("the reviewer's probe: `git replace [-f] <tracked blob> <dangling .env blob>` is refused for crew and asked for a person", async () => {
+		const { d, x, y } = dangling();
+		for (const c of [`git replace -f ${y} ${x}`, `git replace ${y} ${x}`, "git replace --edit HEAD:a.ts", "git replace --graft HEAD", "git replace --convert-graft-file", `git -C . replace ${y} ${x}`, `timeout 5 git replace ${y} ${x}`]) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block, true, c);
+		}
+		for (const c of ["git replace -l", "git replace --list", `git replace -d ${y}`]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict?.block === true, false, c);
+	});
+	test("with a replace ref in the repository, the history readers are refused for crew", async () => {
+		const { d, git, x, y } = dangling();
+		for (const c of ["git show HEAD:a.ts", `git show ${y}`, "git log -p", "git show HEAD", "git diff HEAD~0 --"]) assert.ok(await ranNoCheck(c, crew, d), `before: ${c}`);
+		git("replace", "-f", y, x);
+		assert.equal(git("show", "HEAD:a.ts").trim(), "FAKE=1"); // what real git prints
+		for (const c of ["git show HEAD:a.ts", `git show ${y}`, "git log -p", "git show HEAD", "git diff HEAD~0 --", "git cat-file -p HEAD:a.ts"]) assert.ok(await crewRefused(c, d), c);
+	});
+});
+
+describe("#84 A: any glob character in a `!` line counts, but a plain code, document or image extension", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-84a-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const fx = (line: string) => fixRepo(base, `r${n++}`, { ".gitignore": ".env*\n.npmrc\n", "s/.ignore": `${line}\n`, "s/.env": "FAKE=1\n", "s/.env.staging": "FAKE=1\n", "s/.npmrc": "FAKE=1\n", "s/.envrc": "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", "s/.ignore", "a.ts"]).d;
+	test("every probe of the review is refused", async () => {
+		for (const line of ["!.[a-z]nv*", "![!a]env.staging", "![^x]env.staging", "![,-/]env.staging", "!*c", "!.*c", "!*[c]", "!*.yml", "!*.yaml", "!*.json", "!*.toml", "!*.sh", "!*.txt", "!*.local.json", "!README*", "![a-z]*.txt", "!**/*.json", "!?"]) {
+			assert.ok(await crewRefused("rg FAKE", fx(line)), line);
+		}
+	});
+	test("`*.ts`-style lines and folder lines still let plain rg run", async () => {
+		for (const line of ["!*.ts", "!*.md", "!**/*.png", "!*/", "!src/", "!{*.ts,*.js}"]) assert.ok(await ranNoCheck("rg FAKE", crew, fx(line)), line);
+	});
+});
+
+describe("#84 B, C: replace refs that `replaceRefs` cannot see make history readers unchecked", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-84b-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const dangling = () => {
+		const r = fixRepo(base, `r${n++}`, { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n", "a.ts": "x\n" }, ["src/a.ts", ".gitignore", "a.ts"]);
+		r.git("add", "-f", ".env");
+		const x = r.git("ls-files", "-s", ".env").split(" ")[1];
+		r.git("rm", "-q", "--cached", ".env");
+		return { ...r, x, y: r.git("rev-parse", "HEAD:a.ts").trim() };
+	};
+	test("B: GIT_REPLACE_REF_BASE (assignment, export, env) and `-c core.useReplaceRefs` before a history reader are refused for crew", async () => {
+		const { d, git, x, y } = dangling();
+		git("tag", y, x); // the reviewer's step 1: a tag named as the blob, outside refs/replace/
+		for (const c of ["export GIT_REPLACE_REF_BASE=refs/tags/; git log -p", "GIT_REPLACE_REF_BASE=refs/tags/ git show HEAD:a.ts", "env GIT_REPLACE_REF_BASE=refs/tags/ git show HEAD", "declare -x GIT_REPLACE_REF_BASE=refs/tags/; git diff HEAD~0 --", "export GIT_REPLACE_''REF_BASE=refs/tags/; git log -p", "git -c core.useReplaceRefs=true log -p", "git -c core.useReplaceRefs=false show HEAD:a.ts", "bash -c 'export GIT_REPLACE_REF_BASE=refs/tags/; git log -p'"]) assert.ok(await crewRefused(c, d), c);
+		assert.ok(await ranNoCheck("git log -p", crew, d));
+	});
+	test("C: a reftable repository (a `.git/reftable` folder, or `extensions.refStorage = reftable`) is refused for history readers", async () => {
+		const a = dangling();
+		for (const c of ["git log -p", "git show HEAD:a.ts", "git show HEAD"]) assert.ok(await ranNoCheck(c, crew, a.d), `before: ${c}`);
+		mkdirSync(join(a.d, ".git", "reftable"));
+		for (const c of ["git log -p", "git show HEAD:a.ts", "git show HEAD", "git cat-file -p HEAD:a.ts"]) assert.ok(await crewRefused(c, a.d), c);
+		const b = dangling();
+		writeFileSync(join(b.d, ".git", "config"), `${readFileSync(join(b.d, ".git", "config"), "utf8")}[extensions]\n\trefStorage = reftable\n`);
+		assert.ok(await crewRefused("git log -p", b.d));
+	});
+});

@@ -478,21 +478,45 @@ function rgExcludesFile(): string | undefined {
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
 
-/** The `!` lines of ignore file `text` as names: the last segment, escapes removed, and whether the line is for folders only (a trailing `/`). An unreadable file (undefined) counts as `!*`. */
+/** The `!` lines of ignore file `text` as names: the last segment (`*` when a class holds a `/`), escapes removed, and whether the line is for folders only (a trailing `/`). An unreadable file (undefined) counts as `!*`. */
 function negations(text: string | undefined): { name: string; dirOnly: boolean }[] {
 	return (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => {
 		const body = l.slice(1).trim();
-		return { name: (body.replace(/\/+$/, "").split("/").pop() ?? "").replace(/\\(.)/g, "$1"), dirOnly: body.endsWith("/") };
+		// A `/` inside a class (`[,-/]`) is no separator: the line may match any name (`*`), #84 A.
+		return { name: /\[[^\]]*\/[^\]]*\]/.test(body) ? "*" : (body.replace(/\/+$/, "").split("/").pop() ?? "").replace(/\\(.)/g, "$1"), dirOnly: body.endsWith("/") };
 	});
 }
-/** Names a credential file may have, for a glob to be tried against: its `isCredentialName` forms and the usual `.env.<x>` ones. */
-const CREDENTIAL_NAMES = [".env", ".env.local", ".envrc", ".npmrc", ".env.production", ".env.test", ".env.development", ".env.prod.local"];
-/** Whether glob `name` (escapes removed, braces expanded) can match a credential name: it starts with `.env` or `.npmrc` (`isCredentialName`; not a template such as `.env.example`), or a wildcard in it matches one of `CREDENTIAL_NAMES`. Too many braces: it can (fails closed). */
+/** The only wildcard line that is no credential re-include (#84 A): `*.<ext>` with a code, document or image extension; `yml`, `yaml`, `json`, `toml`, `sh` and `txt` are not on it (`.env.yaml` is a credential file). */
+const PLAIN_EXTENSION = /^\*\.(ts|tsx|js|jsx|mjs|cjs|md|css|scss|html|py|go|rs|java|c|h|cpp|lock|svg|png|jpg|gif|pdf|log|map)$/i;
+/**
+ * Whether glob `name` (escapes removed, braces expanded) may let a credential file in: it starts with `.env` or `.npmrc` (not a template such as
+ * `.env.example`), or it has any glob character (`*`, `?`, `[`) and is no `PLAIN_EXTENSION` line. No name is tried one by one: what a wildcard may match is
+ * not worked out (#84 A). Too many braces: it may (fails closed).
+ */
 function couldBeCredential(name: string): boolean {
-	return (expandBraces(name) ?? ["*"]).some((a) => (/^\.(env|npmrc)/i.test(a) && !ENV_TEMPLATES.has(a.toLowerCase())) || (/[*?[]/.test(a) && CREDENTIAL_NAMES.some((c) => globMatcher(a, true).test(c))));
+	return (expandBraces(name) ?? ["*"]).some((a) => (/^\.(env|npmrc)/i.test(a) && !ENV_TEMPLATES.has(a.toLowerCase())) || (/[*?[]/.test(a) && !PLAIN_EXTENSION.test(a)));
 }
 /** Whether ignore file `text` has a `!` line that can let a credential file in (`couldBeCredential`); a folders-only line (`!dir/`) lets in no file; an unreadable file counts. */
 const letsInCredential = (text: string | undefined) => negations(text).some((n) => !n.dirOnly && couldBeCredential(n.name));
+
+/**
+ * Whether git may hide, in repository `root`, a folder that rg does not (#83 gap 2): a `core.excludesFile` that rg does not read (a repository's,
+ * or a global one `rgExcludesFile` reads differently). rg reads `.git/info/exclude` itself, so it is no trigger (#84 D). A git that fails counts (fails closed).
+ */
+function excludesBeyondRg(root: string): boolean {
+	try {
+		let lines: string[];
+		try {
+			lines = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^core\\.excludesfile$"]).split("\n").filter(Boolean);
+		} catch (e) {
+			if ((e as { status?: number }).status !== 1) return true;
+			lines = [];
+		}
+		return !(lines.length === 0 || (lines.length === 1 && /^global\tcore\.excludesfile /.test(lines[0]) && rgExcludesFile() === lines[0].slice(lines[0].indexOf(" ") + 1)));
+	} catch {
+		return true;
+	}
+}
 
 /**
  * For plain rg and ag (#75 item 1): the first ignore file below start folder `top` (not in `node_modules` or `.git`) with a `!` line that can let a
@@ -508,6 +532,8 @@ function ignoreNegationBelow(cwd: string, top: string, fsr: RealPaths, budget: {
 	const open = new Set(listed ? gitListing(fsr, top, false) ?? [] : []);
 	const hidden: string[] = [];
 	const entered = new Set<string>();
+	const root = listed ? gitRoot(top) : undefined;
+	const hiddenByGitOnly = !!root && excludesBeyondRg(root); // git hides folders that rg enters (#83 gap 2): all of them are walked
 	const walk = (dirs: string[]): boolean => {
 		for (const dir of dirs) {
 			let ents: Dirent[];
@@ -546,7 +572,7 @@ function ignoreNegationBelow(cwd: string, top: string, fsr: RealPaths, budget: {
 			if (letsInCredential(text)) return `${reportedName(cwd, files[done], fsr)} (lets in a credential file)`;
 			globs.push(...negations(text).map((n) => n.name));
 		}
-		const next = hidden.filter((d) => !entered.has(d) && globs.some((g) => (expandBraces(g) ?? ["*"]).some((a) => globMatcher(a, true).test(basename(d)))));
+		const next = hidden.filter((d) => !entered.has(d) && (hiddenByGitOnly || globs.some((g) => (expandBraces(g) ?? ["*"]).some((a) => globMatcher(a, true).test(basename(d))))));
 		if (!next.length) return undefined;
 		next.forEach((d) => entered.add(d));
 		if (!walk(next)) return "unchecked";
@@ -899,6 +925,34 @@ function namedObjects(root: string, words: string[], fsr: RealPaths, listsTrees 
 }
 
 /**
+ * Whether `command` moves or turns off git's replace refs (`GIT_REPLACE_REF_BASE` as an assignment, `export`, `env`..., `-c core.useReplaceRefs`) and one of
+ * `segments` is a git history reader: the refs are then somewhere `replaceRefs` does not look (#84 B). Quotes and backslashes are removed first.
+ */
+export function replaceRefsMoved(command: string, segments: string[][]): boolean {
+	if (!/GIT_REPLACE_REF_BASE|core\.usereplacerefs/i.test(command.replace(/['"\\]/g, ""))) return false;
+	return segments.some((w) => {
+		const ci = commandIndex(w);
+		return commandName(w[ci] ?? "") === "git" && GIT_HISTORY.has(w[subcommand(w, ci + 1, GIT_VALUE_OPTS)] ?? "");
+	});
+}
+
+/** Whether repository `root` has a `refs/replace/*` ref (loose or packed). A failure to tell counts as yes (fails closed). */
+function replaceRefs(root: string): boolean {
+	try {
+		const git = join(root, ".git");
+		if (!lstatSafe(git)?.isDirectory()) return gitIn(root, root, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"]).trim() !== "";
+		// A reftable repository keeps no loose or packed refs to read: the state is unknown (#84 C).
+		if (existsSync(join(git, "reftable")) || /^\s*refstorage\s*=\s*reftable/im.test(readRegularFile(join(git, "config")))) return true;
+		const loose = join(git, "refs", "replace");
+		if (existsSync(loose) && readdirSync(loose).length) return true;
+		const packed = join(git, "packed-refs");
+		return existsSync(packed) && readRegularFile(packed).includes(" refs/replace/");
+	} catch {
+		return true;
+	}
+}
+
+/**
  * For crew roles (#53): the first credential file (`isCredentialName`, not a template) that git tracks in the repository (`gitFiles`,
  * submodules included, listed once per call on `fsr`), or that any commit added on any ref or reflog (#55) or in a named revision none
  * reaches (`FETCH_HEAD`, #58), and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
@@ -934,6 +988,9 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (sub === "archive" && args.some((a) => a.startsWith("--rem"))) return "unchecked"; // another repository's tree, which is not read here
 	const root = gitRoot(dir);
 	if (!root) return undefined; // no repository: git prints nothing
+	// A replace ref (`git replace <tracked blob> <dangling .env blob>`) makes every reader print another object in place of one: nothing here can be trusted (#83 gap 3).
+	// Read from the files, with no git call, when `.git` is a folder; a `.git` file (a linked work tree) asks git, and a failure counts.
+	if (replaceRefs(root)) return "unchecked";
 	// `git archive --add-file <path>` (any unambiguous start of the option) packs a work-tree file: a credential file, or a link to one, is refused (#75 item 2).
 	if (sub === "archive") {
 		const added = args.flatMap((a, i) => (/^--a(d(d(-(f(i(le?)?)?)?)?)?)?(=|$)/.test(a) && "--add-file".startsWith(a.split("=")[0]) ? [a.includes("=") ? a.slice(a.indexOf("=") + 1) : args[i + 1] ?? ""] : []));
@@ -3285,7 +3342,7 @@ function globLetsInSkipped(globs: { glob: string; ignoreCase: boolean }[]): stri
  * repository at any depth, submodule configs under `.git/modules/` too (`gitConfigsBelow`, #55). Over a budget, a hit (fails closed).
  */
 /**
- * Whether a git command can label a blob it names as a path of its own (#79 review I5): `mktree`, `read-tree`, `fast-import`, `update-index
+ * Whether a git command can label a blob it names as a path of its own (#79 review I5): `mktree`, `read-tree`, `fast-import`, `replace`, `update-index
  * --cacheinfo|--index-info`, `notes add -C|-c`, `hash-object -w`. A dangling `.env` blob so labelled counts as held at that path, and a read
  * of it passes the object checks, so the gate refuses these for crew and asks a person.
  */
@@ -3295,6 +3352,7 @@ export function relabelsObjects(words: string[]): boolean {
 	const gi = subcommand(words, ci + 1, GIT_VALUE_OPTS);
 	const [sub, args] = [words[gi], words.slice(gi + 1)];
 	if (sub === "mktree" || sub === "read-tree" || sub === "fast-import") return true;
+	if (sub === "replace") return !args.some((a) => /^(-l|--list|-d|--delete)$/.test(a)); // `--edit`, `--graft`, `--convert-graft-file` too (#83 gap 3)
 	if (sub === "update-index") return args.some((a) => /^--(ca|index-i)/.test(a));
 	if (sub === "notes") return args.some((a) => /^-[A-Za-z]*[Cc]|^--re(u|e)/.test(a));
 	return sub === "hash-object" && args.some((a) => /^-[A-Za-z]*w|^--w/.test(a));
