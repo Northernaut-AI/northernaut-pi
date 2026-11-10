@@ -18,7 +18,11 @@ const gitPath = (p: string) => p.replace(/\\/g, "/");
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
 const noProc = process.platform === "win32" && "no /proc on Windows";
+// The gate reads Pi's shell settings (#75): none of the machine's own may change a test.
+const agentDir = mkdtempSync(join(tmpdir(), "gate-cred-agent-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
 after(() => rmSync(proj, { recursive: true, force: true }));
+after(() => rmSync(agentDir, { recursive: true, force: true }));
 
 /** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
 async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No"; tool?: { toolName: string; input: Record<string, unknown> } } = {}, cwd = proj) {
@@ -2260,4 +2264,67 @@ describe("gaps left after #74 (#75): negation below the start, archive --add-fil
 		}
 	});
 
+	describe("item 3: the dotfile rule follows Pi's shell settings", () => {
+		const dir = gitPath(join(base, "p75-dots")); // bash spelling: a `\` is its escape
+		mkdirSync(dir);
+		for (const f of [".env", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
+		const cwd = repo("p75-dots-proj", { "a.ts": "x\n" }, ["a.ts"]);
+		const withSettings = async (global: unknown, project: unknown, fn: () => Promise<void>) => {
+			const g = join(agentDir, "settings.json");
+			const p = join(cwd, ".pi/settings.json");
+			const text = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
+			if (global !== undefined) writeFileSync(g, text(global));
+			if (project !== undefined) {
+				mkdirSync(join(cwd, ".pi"), { recursive: true });
+				writeFileSync(p, text(project));
+			}
+			try {
+				await fn();
+			} finally {
+				rmSync(g, { force: true });
+				rmSync(join(cwd, ".pi"), { recursive: true, force: true });
+			}
+		};
+		const asked = async (c: string) => {
+			const yes = await gateWith("", {}, { ui: "Yes", rating: 0, tool: { toolName: "bash", input: { command: c } } }, cwd);
+			const no = await gateWith("", {}, { ui: "No", rating: 0, tool: { toolName: "bash", input: { command: c } } }, cwd);
+			return yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length;
+		};
+		const runs = async (c: string) => JSON.stringify(await gateWith("", {}, { tool: { toolName: "bash", input: { command: c } } }, cwd)) === JSON.stringify({ verdict: undefined, asked: [] });
+		const cmd = `cat ${dir}/*`;
+		test("default: no settings, a bash shellPath and a harmless prefix keep the rule (the `*` skips .env)", async () => {
+			assert.ok(await runs(cmd));
+			await withSettings({ shellPath: "/usr/bin/bash" }, undefined, async () => assert.ok(await runs(cmd)));
+			await withSettings({ shellPath: "C:\\Program Files\\Git\\bin\\bash.exe", shellCommandPrefix: "export CI=1" }, undefined, async () => assert.ok(await runs(cmd)));
+			await withSettings({ theme: "dark" }, { shellCommandPrefix: "" }, async () => assert.ok(await runs(cmd)));
+		});
+		test("a non-bash shellPath keeps dotfiles in: `cat dir/*` is asked about", async () => {
+			for (const shellPath of ["/bin/zsh", "/usr/bin/fish", "/bin/sh", "~/.local/bin/mybash", "C:\\msys\\zsh.exe"]) {
+				await withSettings({ shellPath }, undefined, async () => assert.ok(await asked(cmd), shellPath));
+			}
+			await withSettings({ shellPath: "/bin/bash" }, { shellPath: "/bin/zsh" }, async () => assert.ok(await asked(cmd), "the project's setting wins"));
+			await withSettings({ shellPath: "/bin/zsh" }, { shellPath: "/bin/bash" }, async () => assert.ok(await runs(cmd), "the project's setting wins, bash"));
+		});
+		test("a prefix that may change globbing keeps dotfiles in", async () => {
+			for (const prefix of ["shopt -s dotglob", "shopt -s expand_aliases\nsource ~/.bash_aliases", "export GLOBIGNORE=x", "set -o noglob", "setopt globdots", "source ~/.bashrc", "eval \"$(x)\"", "shopt -s dot''glob"]) {
+				await withSettings({ shellCommandPrefix: prefix }, undefined, async () => assert.ok(await asked(cmd), prefix));
+				await withSettings(undefined, { shellCommandPrefix: prefix }, async () => assert.ok(await asked(cmd), `project: ${prefix}`));
+			}
+		});
+		test("a settings file that cannot be read, or holds the keys as something else, keeps dotfiles in", async () => {
+			for (const bad of ["{not json", "[]", "null", { shellPath: 5 }, { shellCommandPrefix: ["shopt"] }]) {
+				await withSettings(bad, undefined, async () => assert.ok(await asked(cmd), JSON.stringify(bad)));
+				await withSettings(undefined, bad, async () => assert.ok(await asked(cmd), `project: ${JSON.stringify(bad)}`));
+			}
+		});
+		test("bashSkipsDotfiles itself, and a zsh or setopt in the command", () => {
+			assert.equal(bashSkipsDotfiles("cat *"), true);
+			assert.equal(bashSkipsDotfiles("cat *", { shellPath: "/bin/zsh" }), false);
+			assert.equal(bashSkipsDotfiles("cat *", { shellPath: "/usr/bin/bash.exe", shellCommandPrefix: "export A=1" }), true);
+			assert.equal(bashSkipsDotfiles("cat *", { shellCommandPrefix: "shopt -s dotglob" }), false);
+			assert.equal(bashSkipsDotfiles("cat *", null), false);
+			for (const c of ["zsh -c 'cat *(D)'", "zsh -o globdots -c 'cat *'", "bash -eO dot''glob -c 'cat *'", "setopt globdots; cat *", "set -o globdots; cat *", "fish -c 'cat *'", "ksh -c 'cat *'"]) assert.equal(bashSkipsDotfiles(c), false, c);
+			for (const c of ["rg foo *", "ls -a *", "cat src/*", "echo hello && cat *"]) assert.equal(bashSkipsDotfiles(c), true, c);
+		});
+	});
 });

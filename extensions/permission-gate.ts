@@ -40,6 +40,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { piShell } from "./lib/pi-shell.ts";
 import { FS_BUDGET, RealPaths, bashSkipsDotfiles, withNested, credentialReadIn, crewStateHit, environFileLink, gitConfigReads, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
@@ -95,7 +96,7 @@ export default function (pi: ExtensionAPI) {
 			let tier2: string[];
 			try {
 				const bash = event.toolName === "bash";
-				fsr.skipDotfiles = bash && bashSkipsDotfiles(command); // bash's `*` matches no dotfile (#66)
+				fsr.skipDotfiles = bash && bashSkipsDotfiles(command, piShell(ctx.cwd)); // Pi's shell settings decide too (#75); bash's `*` matches no dotfile (#66)
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr, !!role);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
