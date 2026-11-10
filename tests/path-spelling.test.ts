@@ -49,8 +49,8 @@ describe("the credential suites with a symlinked temp root (#62)", { skip }, () 
 	test("credential-readers and env-readers pass with TMPDIR at a link", () => {
 		const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: link };
 		delete env.NODE_TEST_CONTEXT; // set, the child would not start a test run of its own and pass with no test
-		const out = execFileSync(process.execPath, ["--test", "tests/credential-readers.test.ts", "tests/env-readers.test.ts"], { env, encoding: "utf8", timeout: 600_000 });
-		assert.match(out, /# tests [1-9]\d{2,}\b/, "the child ran the suites"); // a run with no test would pass too
+		const out = execFileSync(process.execPath, ["--test", "--test-reporter=tap", "tests/credential-readers.test.ts", "tests/env-readers.test.ts"], { env, encoding: "utf8", timeout: 600_000 });
+		assert.match(out, /# tests [1-9]\d{2,}\b/, "the child ran the suites"); // a run with no test would pass too; TAP asked for by name, since Node 23+ picks the spec reporter even on a pipe
 		assert.match(out, /# fail 0\b/);
 	});
 });
