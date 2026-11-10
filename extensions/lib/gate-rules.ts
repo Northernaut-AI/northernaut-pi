@@ -2840,10 +2840,10 @@ function withSubmodules(dir: string, fsr: RealPaths): string[] | undefined {
 	return [root, ...files.filter((f) => f.endsWith("/.git")).map((f) => join(root, f.slice(0, -5)))];
 }
 
-/** The `-g`, `--glob` and `--iglob` values of an rg command, in order; `--glob-case-insensitive` makes every one case-insensitive. */
+/** The `-g`, `--glob` and `--iglob` values of an rg command, in order; `--glob-case-insensitive` makes every one case-insensitive, unless any `--no-glob-case-insensitive` is there too (rg obeys the last; fails closed, #71 review N1). */
 const rgGlobs = (reader: string[]) => {
 	const opts = searchArgs(reader, "rg").opts;
-	const all = opts.some(([n]) => n === "--glob-case-insensitive");
+	const all = opts.some(([n]) => n === "--glob-case-insensitive") && !opts.some(([n]) => n === "--no-glob-case-insensitive");
 	return opts.filter(([n]) => ["-g", "--glob", "--iglob"].includes(n)).map(([n, glob]) => ({ glob, ignoreCase: all || n === "--iglob" }));
 };
 

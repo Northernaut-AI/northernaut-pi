@@ -280,6 +280,8 @@ describe("#68: a positive rg glob that can match node_modules or .git", () => {
 	test("rg with such a glob is asked about (person) and refused (crew)", async () => {
 		for (const g of refusedGlobs) await both(bash(`rg ${g} FAKE`), d, g);
 		await both(bash("rg -g '*' FAKE src"), d, "with a start");
+		// #71 review N1: rg obeys the last of --glob-case-insensitive / --no-glob-case-insensitive, so a later --no- keeps !NODE_MODULES case-sensitive.
+		await both(bash("rg --glob-case-insensitive --no-glob-case-insensitive -g '*' -g '!NODE_MODULES' -g '!.git' FAKE"), d, "--no-glob-case-insensitive last");
 	});
 	test("Pi's grep tool with such a glob", async () => {
 		for (const glob of ["*", "n*", ".*", "{node_modules,x}", "**", "src/**"]) await both(grep({ pattern: "FAKE", glob }), d, glob);
@@ -306,3 +308,4 @@ describe("#68: a positive rg glob that can match node_modules or .git", () => {
 		for (const tool of [read(skill), grep({ pattern: "name", path: join(base, "skills") }), grep({ pattern: "name", path: skill })]) assert.ok(await runs(tool, d), JSON.stringify(tool));
 	});
 });
+
