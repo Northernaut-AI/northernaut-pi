@@ -1477,4 +1477,23 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 			assert.ok(await ranNoCheck(c, {}, d), c);
 		}
 	}));
+	test("#61: in a person session a shell reader of a credential file outside the project is asked about, as Pi's read tool is (same decision)", () => withHome(async () => {
+		const out = join(base, "p61-other");
+		mkdirSync(join(out, "sub"), { recursive: true });
+		for (const f of [".env", ".env.production", ".npmrc", "sub/.envrc"]) writeFileSync(join(out, f), "FAKE=1\n");
+		for (const f of [".env.example", "notes.txt"]) writeFileSync(join(out, f), "x\n");
+		const d = join(base, "p61");
+		mkdirSync(d);
+		for (const f of ["../p61-other/.env", join(out, ".env"), "../p61-other/.env.production", "../p61-other/.npmrc", "../p61-other/sub/.envrc", "../p61-other/sub/../.env"]) {
+			for (const c of [`cat ${f}`, `head -n 1 ${f}`, `grep FAKE ${f}`, `cd ${d} && cat ${f}`]) assert.ok(await asPerson(c, d), c);
+			assert.ok(await asPerson("", d, read(f)), `read ${f}`);
+			assert.ok(await crewRefused(`cat ${f}`, d), f);
+			assert.ok(await crewRefused("", d, read(f)), f);
+		}
+		// A template and a plain file outside the project: neither form asks a person.
+		for (const f of ["../p61-other/.env.example", "../p61-other/notes.txt"]) {
+			assert.ok(await ranNoCheck(`cat ${f}`, {}, d), f);
+			assert.deepEqual(await gateWith("", {}, { tool: read(f) }, d), { verdict: undefined, asked: [] }, f);
+		}
+	}));
 });

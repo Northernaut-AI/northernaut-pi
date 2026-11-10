@@ -161,8 +161,8 @@ const isEnvTemplate = (cwd: string, rel: string, noLink: boolean) => {
 
 /**
  * A reader's file operands (`fileOperands` of `words`, the command word first; globs expanded, a plain word without `.` or `/`
- * included) resolved through every link: one whose basename, as given or where it leads, is a credential file (`isCredentialName`; a
- * regular-file template such as `.env.example` is not), or that leads through a link outside the project or to a Tier 2 path. A word
+ * included) resolved through every link: one whose basename, as given or where it leads, is a credential file, in the project or outside it
+ * (`isCredentialName`; a regular-file template such as `.env.example` is not), or that leads through a link outside the project or to a Tier 2 path. A word
  * with no link keeps its rules: `cat package.json` stays read-only, and a person may still read `../x` (crew roles get the outside
  * check). A glob or a resolver over its budget counts (crew#221 review).
  */
@@ -173,7 +173,8 @@ export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths
 			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
 				const [given, ...real] = candidatePaths(cwd, p, fsr);
 				const noLink = real.every((c) => c.rel === given.rel);
-				const credential = [given, ...real].some((c) => !c.outside && isCredentialName(c.rel));
+				// Outside the project too: a person's `cat ../other/.env` is asked about, as Pi's read tool is (#61).
+				const credential = [given, ...real].some((c) => isCredentialName(c.rel));
 				if (credential && !isEnvTemplate(cwd, given.rel, noLink)) hits.add(`${v} (a credential file)`);
 				else if (given.outside || noLink) continue;
 				else if (real.some((c) => c.outside)) hits.add(`${v} (a link that leads outside the project)`);
@@ -2852,7 +2853,6 @@ export function toolReadsCredential(cwd: string, tool: string, input: Record<str
 	if (tool === "read" || !fsr.entries(real)) {
 		const hit = readerLinkHits(cwd, ["cat", piPath(raw)], fsr).find((h) => / \((a credential file|too large to check|a link that leads outside the project)\)$/.test(h));
 		if (hit) return hit;
-		if (candidatePaths(cwd, raw, fsr).some((c) => c.outside && isCredentialName(c.rel))) return `${raw} (a credential file outside the project)`;
 	}
 	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", "-e", "x", "--", raw] : ["read", raw], fsr);
 	if (config || !crew || tool !== "grep") return config;
