@@ -2351,7 +2351,7 @@ function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
 
 /**
  * Whether bash expands `*` and `?` in `command` without dotfiles (its default): no `dotglob`, `GLOBIGNORE`, `shopt`, `-O`, `BASHOPTS`, `SHELLOPTS`, no
- * `source`, `eval` or `.` that may set one, no arithmetic that may assign one from an expanded word, no other shell started in it (`zsh -c 'cat *(D)'`, `setopt`, `globdots`), and none set in the
+ * `source`, `eval` or `.` that may set one, nothing that sets a variable from data (`read`, `mapfile`, `let`, arithmetic, subscripts, `${x:..}`, `declare -i`), no other shell started in it (`zsh -c 'cat *(D)'`, `setopt`, `globdots`), and none set in the
  * environment (`BASH_ENV` runs a file). Set `RealPaths.skipDotfiles` from it (#66). `shell`: Pi's settings (`piShells`); the rule holds only when
  * `shellPath` is bash (or unset, Pi's default) and `shellCommandPrefix`, run before every command, passes the same rule; null (a settings
  * file that cannot be read) never holds (#75 item 3).
@@ -2362,9 +2362,11 @@ export const bashSkipsDotfiles = (command: string, shell: { shellPath?: string; 
 	const bare = command.replace(/['"\\]/g, "");
 	// A builtin that sets a variable from a quoted or expanded word (`export "$n"=x`, `printf -v "$n" x`) may set an off-switch: unsure, so dotfiles stay in.
 	const setsUnseen = command.split(/[;&|\n(]/).some((seg) => /(^|\s)(declare|export|typeset|local|readonly|printf\s+-v|read|mapfile|readarray|let)(\s|$)/.test(seg.replace(/['"\\]/g, "")) && /[$'"`\\]/.test(seg));
-	// An arithmetic command or expansion assigns too: `(( ${a}IGNORE=1 ))` builds the name from a word the gate cannot read (#75 comment item 1).
-	const arithmeticUnseen = /\(\([^]*[$\\'"`]/.test(command);
-	return !setsUnseen && !arithmeticUnseen && !/dotglob|globignore|shopt|bashopts|shellopts|setopt|globdots/i.test(bare) && !/(^|[\s;&|(])-O/.test(bare) && !/(^|[\s;&|(])set\s+[-+]o/.test(bare)
+	// Anything that can set a variable from data or by indirection may set an off-switch under a name the gate cannot read: `read v < f; (( v ))`
+	// evaluates the file's text as an assignment, as do `a[v]=0`, `[[ v -eq 0 ]]`, `${y:v}`, `$[v]`, `declare -i`, `let` and a nameref (#79 review C4).
+	// So the rule holds only when none of these forms is in the command, not when a list of known ones is absent.
+	const dataSets = /\(\(|\$\[|\[\[|\$\{|\w\[|(^|[\s;&|(])(read|mapfile|readarray|let)(\s|$)|(^|[\s;&|(])(declare|typeset|local)\s+-\w*[in]/.test(bare);
+	return !setsUnseen && !dataSets && !/dotglob|globignore|shopt|bashopts|shellopts|setopt|globdots/i.test(bare) && !/(^|[\s;&|(])-O/.test(bare) && !/(^|[\s;&|(])set\s+[-+]o/.test(bare)
 		&& !/(^|[\s;&|(])(zsh|ksh|fish|csh|tcsh|pwsh|powershell)(\s|$)/i.test(bare)
 		&& !/(^|[\s;&|(])(source|eval)(\s|$)|(^|[;&|(])\s*\.\s/.test(bare) && !process.env.GLOBIGNORE && !process.env.BASH_ENV && !process.env.BASHOPTS && !process.env.SHELLOPTS;
 };

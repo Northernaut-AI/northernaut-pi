@@ -2345,7 +2345,7 @@ describe("follow-ups of the #74 re-review (#75 comment items)", () => {
 	test("item 1: the arithmetic forms that build GLOBIGNORE keep dotfiles in, by the reader itself", async () => {
 		for (const c of ["a=GLOB; (( ${a}IGNORE=1 )); cat *", "(( ${a}IGNORE=1 )); cat *", "a=GLOB; (( ${a}IGNORE = 1 )); cat *", "a=GLOB; x=$(( ${a}IGNORE=1 )); cat *", "x=$(( ${a}IGNORE=1 )); cat *", "(( $a=1 )); cat *",
 			"for (( i=0; i<${n}; i++ )); do cat *; done", "(( GLOBIGNORE=1 )); cat *"]) assert.equal(bashSkipsDotfiles(c), false, c);
-		for (const c of ["cat *", "x=$(( 1 + 1 )); cat *", "(( i++ )); cat *", "echo $((2*3)) && cat src/*"]) assert.equal(bashSkipsDotfiles(c), true, c);
+		for (const c of ["cat *", "echo hi && cat src/*"]) assert.equal(bashSkipsDotfiles(c), true, c);
 		// At the gate: a `.env` in a folder outside the project is read by `cat dir/*` once the off-switch is set, so the command is asked about.
 		const dir = gitPath(join(base, "dots"));
 		mkdirSync(dir);
@@ -2447,5 +2447,34 @@ describe("#79 fix round 1, group 2: ignore files below the start (C1, C2, M5)", 
 		const f = fx({ ".gitignore": "sub/\n", ".ignore": "!sub/\n", "sub/a.txt": "x\n", "sub/b.txt": "x\n" });
 		assert.equal(recursiveCredentialRead(f, shellWords("rg FAKE"), new RealPaths(500), { left: 3 }), "unchecked");
 		assert.equal(recursiveCredentialRead(f, shellWords("rg FAKE"), new RealPaths(500), { left: 1000 }), undefined);
+	});
+});
+
+describe("#79 fix round 1, group 3: the dotfile rule holds only for a command that sets no variable from data (C4)", () => {
+	const FORMS = ["read v < f; (( v )); cat *", "read v < f; a[v]=0; cat *", "read v < f; [[ v -eq 0 ]]; cat *", "mapfile v < f; (( v )); cat *", "readarray v < f; (( v )); cat *", "rea''d v < f; (( v )); cat *",
+		"x=GLOB; a[${x}IGNORE=1]=0; cat *", "x=GLOB; : $[${x}IGNORE=1]; cat *", "x=GLOB; [[ ${x}IGNORE=1 -eq 1 ]]; cat *", "x=GLOB; [[ 1 -eq ${x}IGNORE=1 ]]; cat *", "x=GLOB; : ${y:${x}IGNORE=1}; cat *",
+		"x=GLOB; : ${y[${x}IGNORE=1]}; cat *", "x=GLOB; declare -i v; v=${x}IGNORE=1; cat *", "typeset -i v; v=1; cat *", "local -i v; cat *", "declare -n r=x; cat *", "x=GLOB; arr=([${x}IGNORE=1]=z); cat *", "let v=1; cat *",
+		"x=GLOB; (( ${x}IGNORE=1 )); cat *", "x=$(( 1 )); cat *", "(( i++ )); cat *", "echo ${HOME}; cat *", "[[ -f x ]] && cat *"];
+	test("every form is false at the reader itself", () => {
+		for (const c of FORMS) assert.equal(bashSkipsDotfiles(c), false, c);
+		for (const c of ["cat *", "echo hi && cat src/*", "cd \"/x\" && git status", "export FOO=1; cat *", "rg foo src; ls -a", "for f in a b; do cat $f; done"]) assert.equal(bashSkipsDotfiles(c), true, c);
+	});
+	test("at the gate a `.env` outside the project that `cat dir/*` may reach is asked about for each form", async () => {
+		const base = mkdtempSync(join(tmpdir(), "gate-79c-"));
+		try {
+			const dir = gitPath(join(base, "dots"));
+			mkdirSync(dir);
+			for (const f of [".env", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
+			const cwd = join(base, "proj");
+			mkdirSync(cwd);
+			writeFileSync(join(cwd, "f"), "GLOBIGNORE=x\n");
+			for (const c of FORMS.filter((x) => !x.includes("[[ -f")).map((x) => x.replace("cat *", `cat ${dir}/*`))) {
+				const yes = await gateWith(c, {}, { ui: "Yes", rating: 0 }, cwd);
+				const no = await gateWith(c, {}, { ui: "No", rating: 0 }, cwd);
+				assert.ok(yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length, c);
+			}
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
 	});
 });
