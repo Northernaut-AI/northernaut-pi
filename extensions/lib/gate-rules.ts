@@ -341,6 +341,13 @@ function canonicalPath(p: string): string {
 		return dirname(resolve(p)) === resolve(p) ? resolve(p) : join(canonicalPath(dirname(resolve(p))), basename(p));
 	}
 }
+/**
+ * The name a refusal reports for `abs`: relative to `cwd`, both through `canonicalPath` (the parent only, so a link named `.env` keeps its
+ * own name), so a temp folder reached by a link or an 8.3 name gives `.env`, not `../../x/.env` (#62). The decision never reads it.
+ */
+function reportedName(cwd: string, abs: string, fsr: RealPaths): string {
+	return relative(fsr.canonical(cwd), join(fsr.canonical(dirname(abs)), basename(abs))).replace(/\\/g, "/");
+}
 /** The largest gitfile, ignore file, git or risk-map file the gate reads (#66 item 4): a real one is a few KB. */
 export const MAX_GATE_FILE = 1 << 20;
 /**
@@ -490,7 +497,7 @@ function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | unde
 				text = undefined; // unreadable: it may let in anything (fails closed)
 			}
 			const lets = (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => l.slice(1).trim().replace(/\/$/, "").split("/").pop() ?? "");
-			if (lets.some((g) => CREDENTIAL_SAMPLES.some((c) => globMatcher(g, true).test(c)))) return `${relative(cwd, join(dir, f)).replace(/\\/g, "/")} (lets in a credential file)`;
+			if (lets.some((g) => CREDENTIAL_SAMPLES.some((c) => globMatcher(g, true).test(c)))) return `${reportedName(cwd, join(dir, f), fsr)} (lets in a credential file)`;
 		}
 		const up = dirname(dir);
 		if (up === dir) return undefined;
@@ -628,7 +635,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 						if (open && !open.has(rel) && root && rgSkipsIgnored(root, join(top, rel), fsr)) continue; // rg never enters it (review I6)
 						queue.push(join(top, rel));
 						if (open && !open.has(rel)) ignoredDirs.push(join(top, rel));
-					} else if (hit(join(top, ...parts.slice(0, -1)), parts.at(-1) ?? "", rel) && !skipped(rel, join(top, rel))) return relative(cwd, join(top, rel)).replace(/\\/g, "/");
+					} else if (hit(join(top, ...parts.slice(0, -1)), parts.at(-1) ?? "", rel) && !skipped(rel, join(top, rel))) return reportedName(cwd, join(top, rel), fsr);
 				}
 				if (!listed) {
 					if (plain) continue; // outside git: rg and ag skip dotfiles; only the negation rule above counts
@@ -649,7 +656,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 					for (const e of ents) {
 						const path = join(dir, e.name);
 						const rel = relative(top, path).replace(/\\/g, "/");
-						const found = relative(cwd, path).replace(/\\/g, "/");
+						const found = reportedName(cwd, path, fsr);
 						if (e.isSymbolicLink()) {
 							if (!follow) {
 								if (isCredentialName(e.name) && reads(rel, e.name)) return found;
@@ -925,7 +932,7 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	// `cat-file --batch` and `--batch-command` print any object, a blob no ref lists too, for names from stdin (#66 item 1): not bounded (fails closed).
 	// `--ba` is any start of them (git takes one); `--batch-check` and `--batch-all-objects` print no content.
 	if (f === undefined && sub === "cat-file" && args.some((a) => a.startsWith("--ba") && !/^--batch-(check|all-objects)(=|$)/.test(a))) return "unchecked";
-	return f === undefined ? undefined : f.endsWith("/") ? "unchecked" : relative(cwd, join(root, f)).replace(/\\/g, "/");
+	return f === undefined ? undefined : f.endsWith("/") ? "unchecked" : reportedName(cwd, join(root, f), fsr);
 }
 
 /**
