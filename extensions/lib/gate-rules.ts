@@ -485,11 +485,27 @@ function negations(text: string | undefined): { name: string; dirOnly: boolean }
 		return { name: (body.replace(/\/+$/, "").split("/").pop() ?? "").replace(/\\(.)/g, "$1"), dirOnly: body.endsWith("/") };
 	});
 }
-/** Names a credential file may have, for a glob to be tried against: its `isCredentialName` forms and the usual `.env.<x>` ones. */
-const CREDENTIAL_NAMES = [".env", ".env.local", ".envrc", ".npmrc", ".env.production", ".env.test", ".env.development", ".env.prod.local"];
-/** Whether glob `name` (escapes removed, braces expanded) can match a credential name: it starts with `.env` or `.npmrc` (`isCredentialName`; not a template such as `.env.example`), or a wildcard in it matches one of `CREDENTIAL_NAMES`. Too many braces: it can (fails closed). */
+const PLAIN_EXTENSION = /\.(ts|tsx|js|jsx|mjs|cjs|md|txt|json|css|scss|html|py|go|rs|java|c|h|cpp|yml|yaml|toml|lock|svg|png|jpg|gif|pdf|log|map|sh)$/i;
+/**
+ * Whether glob `name` (escapes removed, braces expanded) can match a credential name (#83 R1): it starts with `.env` or `.npmrc`, or a name that
+ * the glob matches and `isCredentialName` accepts (not a template such as `.env.example`) can be built from it: each `*` as nothing, `x` or a piece of `.env.`/`.envrc`/`.npmrc`, `?` as `x`, `.` or a letter of them, a class as each of its characters. Too many braces or too many forms: it can (fails closed).
+ */
 function couldBeCredential(name: string): boolean {
-	return (expandBraces(name) ?? ["*"]).some((a) => (/^\.(env|npmrc)/i.test(a) && !ENV_TEMPLATES.has(a.toLowerCase())) || (/[*?[]/.test(a) && CREDENTIAL_NAMES.some((c) => globMatcher(a, true).test(c))));
+	const globs = expandBraces(name);
+	if (!globs) return true;
+	return globs.some((a) => {
+		if (/^\.(env|npmrc)/i.test(a) && !ENV_TEMPLATES.has(a.toLowerCase())) return true;
+		if (!/[*?[]/.test(a)) return false;
+		let forms = [""];
+		for (const t of a.match(/\*+|\?|\[[^\]]*\]|[^*?[]+|\[/g) ?? []) {
+			const fills = t[0] === "*" ? ["", "x", ".env", ".env.", "env", "env.", "nv", "nv.", "v", "rc", "npmrc", "envrc"] : t === "?" ? ["x", ".", "n", "e", "v", "p", "m", "r", "c"] : t.length > 2 && t[0] === "[" ? [...new Set(["x", ...t.slice(1, -1).replace(/^[!^]/, "")])] : [t];
+			forms = forms.flatMap((f) => fills.map((x) => f + x));
+			if (forms.length > 5000) return true;
+		}
+		const matches = globMatcher(a, true);
+		// shortcut: `*.ts` can match `.env.ts`, but a source, document or image extension is not read as one (`!*.ts` is common); add one here if a project's credential file ends in it.
+		return forms.some((f) => isCredentialName(f) && !ENV_TEMPLATES.has(f.toLowerCase()) && !PLAIN_EXTENSION.test(f) && matches.test(f));
+	});
 }
 /** Whether ignore file `text` has a `!` line that can let a credential file in (`couldBeCredential`); a folders-only line (`!dir/`) lets in no file; an unreadable file counts. */
 const letsInCredential = (text: string | undefined) => negations(text).some((n) => !n.dirOnly && couldBeCredential(n.name));

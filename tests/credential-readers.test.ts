@@ -2576,3 +2576,32 @@ describe("#79 fix round 1, group 7: xargs and parallel that feed a content reade
 		for (const c of ["ls | xargs echo", "ls | xargs -n1 mkdir -p", "parallel echo ::: a b"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
 	});
 });
+
+describe("#83 gap 1: a wildcard negation is matched against the credential rules, not against sample names", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-83a-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	test("the reviewer's probes (`.env.staging`, `.env.ci`, `[.]env.staging`) are refused", async () => {
+		const rows: [string, string, string, string][] = [
+			[".gitignore: .env.staging", ".ignore", "!*.staging", ".env.staging"],
+			[".gitignore: .env.staging", "s/.ignore", "![.]env.staging", "s/.env.staging"],
+			[".gitignore: .env.ci", "s/.ignore", "!*.ci", "s/.env.ci"],
+		];
+		for (const [, ignoreFile, line, file] of rows) {
+			const ignored = file.split("/").pop()!;
+			const d = fixRepo(base, `r${n++}`, { ".gitignore": `${ignored}\n`, [ignoreFile]: `${line}\n`, [file]: "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", ignoreFile, "a.ts"]).d;
+			assert.ok(await crewRefused("rg FAKE", d), `${ignoreFile} ${line}`);
+		}
+	});
+	test("more wildcard forms that can match a credential name are counted; names that cannot are not", async () => {
+		for (const line of ["!*.qa", "!.env.[a-z]*", "!.e?v.*", "!*v.stage", "!{*.a,*.b}", "!.*.eu", "!?env.eu"]) {
+			const d = fixRepo(base, `r${n++}`, { ".gitignore": ".env.eu\n.env.qa\n.env.a\n", "s/.ignore": `${line}\n`, "s/.env.eu": "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", "s/.ignore", "a.ts"]).d;
+			assert.ok(await crewRefused("rg FAKE", d), line);
+		}
+		for (const line of ["!*.ts", "!*.md", "!src/*.js", "!README*", "!.env.example", "![a-z]*.txt"]) {
+			const d = fixRepo(base, `r${n++}`, { ".gitignore": ".env\n", "s/.ignore": `${line}\n`, "s/.env": "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", "s/.ignore", "a.ts"]).d;
+			assert.ok(await ranNoCheck("rg FAKE", crew, d), line);
+		}
+	});
+});
