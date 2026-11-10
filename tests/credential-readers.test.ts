@@ -2195,7 +2195,7 @@ describe("readers wrapped in timeout, env, bash -c and the like (#72)", () => {
 		for (const c of ["bash -c '$CMD --hidden FAKE'", "eval \"$x\"", "pwsh -EncodedCommand abc"]) assert.ok(await crewRefused(c, d), c);
 	});
 	test("the common reads still run: rg with a pattern and git status, wrapped or not, go to Jev as before", async () => {
-		for (const c of ["timeout 5 rg FAKE src", "bash -c 'git status'", "nice -n 5 rg FAKE src", "timeout 5 git log --oneline", "timeout 5 git status --short", "sh -c 'ls -a'", "bash -c 'rg FAKE src'", "echo x | xargs rg FAKE src"]) {
+		for (const c of ["timeout 5 rg FAKE src", "bash -c 'git status'", "nice -n 5 rg FAKE src", "timeout 5 git log --oneline", "timeout 5 git status --short", "sh -c 'ls -a'", "bash -c 'rg FAKE src'"]) {
 			assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
 		}
 		for (const c of ["rg FAKE src", "git log --oneline", "git status", "ls -a", "cat src/*"]) assert.ok(await ranNoCheck(c, crew, d), c);
@@ -2556,5 +2556,23 @@ describe("#79 fix round 1, group 6: an option a wrapper is not known to take mak
 			const ok = `${w} rg FAKE src`;
 			assert.equal((await gateWith(ok, crew, { rating: 0 }, d)).verdict, undefined, ok);
 		}
+	});
+});
+
+describe("#79 fix round 1, group 7: xargs and parallel that feed a content reader are unchecked (I3, I4)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79g-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	const d = fixRepo(base, "r", { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n" }, ["src/a.ts", ".gitignore"]).d;
+	const FEEDS = ["ls -a | xargs grep FAKE", "fd -H . | xargs cat", "git ls-files -o | xargs cat", "ls | xargs -I{} cat {}", "ls | xargs -n1 head", "ls | xargs -0 rg FAKE", "echo x | xargs rg FAKE src", "ls | timeout 5 xargs cat", "ls | xargs git show",
+		"parallel rg --hidden ::: FAKE", "parallel -j1 rg --hidden ::: FAKE", "parallel --jobs 1 rg --hidden ::: FAKE", "parallel cat ::: .env", "ls | parallel grep FAKE", "parallel -j 2 cat :::: list"];
+	test("each is refused for crew and asked for a person", async () => {
+		for (const c of FEEDS) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block, true, c);
+		}
+	});
+	test("xargs and parallel that run no reader still run", async () => {
+		for (const c of ["ls | xargs echo", "ls | xargs -n1 mkdir -p", "parallel echo ::: a b"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
 	});
 });

@@ -2003,6 +2003,18 @@ function commandIndex(words: string[]): number {
 	return walkWrappers(words).index;
 }
 
+const CONTENT_READERS = new Set(["cat", "type", "head", "tail", "od", "hexdump", "xxd", "sort", "grep", "egrep", "fgrep", "rg", "ag", "ack", "wc", "git", "less", "more", "nl", "tac", "strings", "sed", "awk", "cut", "paste", "diff", "cmp", "bat"]);
+
+/**
+ * Whether a simple command is `xargs` or `parallel` running a program that reads the files it is given (`ls -a | xargs grep FAKE`, `parallel rg
+ * --hidden ::: FAKE`): the files come from stdin or after `:::`, which is not read here, so the command is unchecked (#79 review I3, I4).
+ */
+export function feedsContentReader(words: string[]): boolean {
+	const { index, wrappers } = walkWrappers(words);
+	if (wrappers.includes("xargs")) return CONTENT_READERS.has(commandName(words[index] ?? ""));
+	return commandName(words[index] ?? "") === "parallel" && words.slice(index + 1).some((w) => CONTENT_READERS.has(commandName(w)));
+}
+
 /** Whether a simple command passes an option a wrapper is not known to take (`walkWrappers`). */
 export function hasUnknownWrapperOption(words: string[]): boolean {
 	return walkWrappers(words).unknown;
