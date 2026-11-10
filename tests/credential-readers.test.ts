@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, homeCredentialPaths, isOutbound, isReadOnly, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, homeCredentialPaths, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -491,6 +491,8 @@ describe("remote URLs that hold a token (#53, ruling 1)", () => {
 	test("`-C` is read from its folder; `--git-dir`, `--work-tree` and `GIT_*=` count; without `cwd` a listing is not read-only", () => {
 		assert.equal(printsRemoteUrl(plain, "git -C . remote -v"), false);
 		assert.equal(printsRemoteUrl(plain, "git -C ../token remote -v"), true);
+		// From `cwd`, not the process's folder (review R7): the test runs in the worktree, whose config holds no token.
+		for (const c of ["git -C . remote -v", "git -C src/.. remote -v", "git -C . config --get remote.ci.url"]) assert.equal(printsRemoteUrl(leaky.token, c), true, c);
 		for (const c of ["git --git-dir=../x/.git remote -v", "git --work-tree=x remote -v", "GIT_DIR=../x/.git git remote -v", "env GIT_CONFIG_GLOBAL=x git remote -v"]) assert.equal(printsRemoteUrl(plain, c), true, c);
 		assert.equal(isReadOnly("git remote -v"), false);
 		assert.equal(isReadOnly("git remote"), true);
@@ -637,10 +639,16 @@ describe("git diff, log -p and show on a tracked credential file, for crew roles
 		"git log -p -1", "git log --cc", "git log --patch-with-stat", "git log -p -- .env", "git log -1 -pR", "git log -1 -Rp", "git log -1 -up", "git log -1 -sp", "git log --binary -1", "git log -p --author t src", "git whatchanged -1 -pw",
 		"git diff HEAD~1 -- '.e\\nv'", "git log -p -1 -- '.e\\nv'", "git show", "git show HEAD", "git show --stat HEAD:.env", "git whatchanged -p", "git format-patch --stdout -1", "git stash show -p", "git stash show", "git stash list -p",
 		"git cat-file -p HEAD:.env", "git cat-file --batch-all-objects --batch", "git diff-tree -p HEAD", "git diff-index -p HEAD~1", "git grep FAKE", "git grep -n FAKE -- .", "git -c alias.l='log -p' l -1", "git -C ../tracked diff HEAD~1",
+		// Review R3: objects that are no `<rev>:<path>` blob print content, whatever the pathspec; and the forms that open files.
+		"git show :/c2", "git show :/c1", "git show HEAD~1:src/a.ts :/c2", "git show 'main@{2020-01-01 10:00}'", "git show :0:.env", "git show 'HEAD^{/a:b}'", "git show :0:.env -- src", "git cat-file -p :0:.env",
+		"git cat-file blob :.env", "git grep -l -Ocat FAKE", "git stash show --stat -p",
 	];
 	const STAY = [
 		"git diff HEAD~1 -- src", "git diff HEAD -- src/a.ts", "git log -p -- src", "git show HEAD -- src", "git log --oneline", "git log --stat", "git log --oneline --graph --decorate -n 5", "git log --format=%H%n%B -3", "git whatchanged",
 		"git format-patch -1", "git status", "git diff HEAD~1 --stat", "git diff HEAD~1 --name-only", "git show --stat", "git diff HEAD~1 src/a.ts", "git show HEAD:src/a.ts", "git cat-file -t HEAD", "git grep FAKE src", "git diff", "git diff --cached", "git -C . diff",
+		// Review rulings: a blob by `<rev>:<path>`, attached `-S`/`-G` before a pathspec, git grep's name and count forms, `stash show --stat`.
+		"git cat-file blob HEAD:src/a.ts", "git cat-file -p HEAD~1:src/a.ts", "git log -p -Sx src", "git log -p -Gx src", "git grep -l FAKE", "git grep -c FAKE", "git grep -il FAKE", "git grep --count FAKE", "git grep -q FAKE",
+		"git grep --files-without-match FAKE", "git stash show --stat", "git stash show --name-only",
 	];
 	for (const c of READERS) test(`reaches .env: ${c}`, () => assert.equal(reach(c, c.includes("../tracked") ? clean : repo), c.includes("../tracked") ? "../tracked/.env" : ".env"));
 	for (const c of STAY) test(`reaches none: ${c}`, () => assert.equal(reach(c), undefined));
@@ -680,5 +688,125 @@ describe("git diff, log -p and show on a tracked credential file, for crew roles
 	});
 	test("a person session keeps today's behaviour: `git diff` and `git log -p` are read-only", async () => {
 		for (const c of ["git diff HEAD~1", "git log -p"]) assert.ok(await ranNoCheck(c, {}, repo), c);
+	});
+});
+
+describe("#53 re-review: the exact repros (R1 to R10), and the narrowed stops", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-cred-r2-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "ignore" });
+	const repo = (name: string, url: string, files: string[] = ["src/a.ts"]) => {
+		const d = join(base, name);
+		mkdirSync(join(d, "src"), { recursive: true });
+		git(d, "init", "-q");
+		git(d, "remote", "add", "origin", url);
+		for (const f of files) writeFileSync(join(d, f), f.includes(".env") ? "FAKE=1\n" : "x\n");
+		git(d, "add", "-f", ".");
+		git(d, "commit", "-qm", "init");
+		return d;
+	};
+	const token = repo("token", "https://FAKE@example.invalid/r.git");
+	const plain = repo("plain", "https://example.invalid/r.git");
+	const env = repo("env", "https://example.invalid/r.git", ["src/a.ts", ".env"]);
+	const home = homedir();
+
+	test("R1: `-t`/`-m` values are text only for git and gh: `cat -t ~/.netrc` names the file, in person and crew sessions", async () => {
+		for (const c of ["cat -t ~/.netrc", "cat -t ~/.aws/credentials", "pr -m ~/.netrc", "less -m ~/.netrc"]) assert.notDeepEqual(homeCredentialPaths(c, proj), [], c);
+		for (const c of ["git commit -m ~/.netrc", "gh issue create -t ~/.netrc"]) assert.deepEqual(homeCredentialPaths(c, proj), [], c);
+		for (const c of ["cat -t ~/.netrc", "pr -m ~/.netrc"]) {
+			assert.ok(await asPerson(c), c);
+			assert.ok(await crewRefused(c), c);
+		}
+	});
+	test("R2: a pattern that repeats an operand of the same command hides nothing (home rule, outside-path scan, Tier 2 scan)", async () => {
+		for (const c of ["grep -e ~/.netrc -e '' ~/.netrc", "grep -e ~/.aws/credentials -e '' ~/.aws/credentials"]) {
+			assert.notDeepEqual(homeCredentialPaths(c, proj), [], c);
+			assert.ok(await asPerson(c), c);
+			assert.ok(await crewRefused(c), c);
+		}
+		for (const c of ["grep -e /etc/hostname -e '' /etc/hostname", "rg -e /etc/hostname -e '' /etc/hostname"]) {
+			assert.notDeepEqual(outsidePathsInCommand(proj, c), [], c);
+			assert.ok(await crewRefused(c), c);
+		}
+		assert.notDeepEqual(tier2PathsInCommand(proj, "grep -e .env -e '' .env"), []);
+		// A pattern alone still names no path (#49, review I6).
+		assert.deepEqual(outsidePathsInCommand(proj, "grep -rn -e /etc/hostname -e x src"), []);
+		assert.deepEqual(homeCredentialPaths("grep -e ~/.netrc -e '' docs", proj), []);
+	});
+	test("R3: `git show :/text`, `:0:.env`, `@{...}` and `cat-file -p :0:.env` are no blob: crew refused before Jev", async () => {
+		for (const c of ["git show :/init", "git show HEAD~1:src/a.ts :/init", "git show 'main@{2020-01-01 10:00}'", "git show :0:.env", "git show 'HEAD^{/a:b}'", "git cat-file -p :0:.env", "git show :0:.env -- src"]) {
+			assert.equal(recursiveCredentialRead(env, shellWords(c), new RealPaths(500)), ".env", c);
+			assert.ok(await crewRefused(c, env), c);
+		}
+		assert.ok(await ranNoCheck("git show HEAD:src/a.ts", { CREW_ROLE: "worker" }, env));
+	});
+	test("R4: a recursive read from a folder that holds a .git with a token URL is a remote listing; a plain repository stays read-only", async () => {
+		for (const c of ["grep -rn url .", "grep -rn FAKE", "rg --hidden url", "rg -uuu url", "rg -uu url", "rg -g '*' url", "ag -u url", "find . -type f -exec cat {} +"]) {
+			assert.equal(isReadOnly(c, token, true), false, c);
+			assert.ok(await asPerson(c, token), c);
+			assert.ok(await crewRefused(c, token), c);
+		}
+		for (const input of [{ pattern: "url", path: "." }, { pattern: "url", path: ".git" }, { pattern: "url" }, { pattern: "*", path: "." }]) {
+			const toolName = "path" in input && input.pattern === "*" ? "find" : "grep";
+			assert.ok(await asPerson("", token, { toolName, input }), JSON.stringify(input));
+			assert.ok(await crewRefused("", token, { toolName, input }), JSON.stringify(input));
+		}
+		// The .git folder is not read: plain rg, `-u` (no-ignore only), grep's --exclude-dir, a start below the root, ack.
+		for (const c of ["rg url", "rg -u url", "grep -rn --exclude-dir=.git url .", "grep -rn url src"]) assert.equal(isReadOnly(c, token, true), true, c);
+		for (const e of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
+			assert.ok(await ranNoCheck("grep -rn url .", e, plain), JSON.stringify(e));
+			assert.deepEqual(await gateWith("", e, { tool: { toolName: "grep", input: { pattern: "url", path: "." } } }, plain), { verdict: undefined, asked: [] });
+		}
+	});
+	test("R5: parallel and rush with no command run each input line: `echo 'gh auth token' | parallel` is a printer", () => {
+		for (const c of ["echo 'gh auth token' | parallel", "parallel", "parallel -j 4", "echo 'gh auth token' | rush", "echo x | xargs timeout 5"]) assert.equal(printsCredentials(c), true, c);
+		for (const c of ["ls | parallel -j4 wc -l", "parallel gzip ::: a.log", "xargs", "xargs -0"]) assert.equal(printsCredentials(c), false, c);
+	});
+	test("R6: a printer or the replacement string counts at a program position only: past wrappers, their options and values", () => {
+		for (const c of ["echo gh | xargs -I{} timeout 5 {} auth token", "echo gh | xargs -I% sudo % auth token", "xargs nice -n 5 gh auth", "xargs sudo -u bob gh auth", "xargs env -u X gh auth"]) assert.equal(printsCredentials(c), true, c);
+		for (const c of ["xargs grep -l git", "find . -name '*.ts' | xargs grep -l git", "ls | xargs grep -l npm", "xargs -I{} grep -l gh {}", "xargs timeout 5 grep -c npm"]) assert.equal(printsCredentials(c), false, c);
+	});
+	test("R7: `git -C <dir>` remote listings are read from the session folder (see the remote URL suite)", () => {
+		assert.equal(printsRemoteUrl(token, "git -C . remote -v"), true);
+		assert.equal(printsRemoteUrl(plain, "git -C . remote -v"), false);
+		assert.equal(printsRemoteUrl(plain, `git -C ${relative(plain, token)} remote -v`), true);
+	});
+	test("R8: `~user/..` and another user's credential file count", () => {
+		for (const c of [`cat ~root/../${home.replace(/^\//, "")}/.netrc`, `cat ~root/..${home}/.netrc`, "cat ~someone/sub/.aws/credentials", "cat ~x/a/.config/gcloud/adc.json"]) assert.notDeepEqual(homeCredentialPaths(c, proj), [], c);
+		assert.deepEqual(homeCredentialPaths("cat ~someone/notes.txt", proj), []);
+	});
+	test("R9: a bare repository's config is a git config file", async () => {
+		const bare = join(token, "mirror.git");
+		mkdirSync(bare);
+		git(bare, "init", "-q", "--bare");
+		git(bare, "remote", "add", "origin", "https://FAKE@example.invalid/m.git");
+		try {
+			assert.equal(isReadOnly("cat mirror.git/config", token, true), false);
+			assert.ok(await asPerson("cat mirror.git/config", token));
+			assert.ok(await crewRefused("cat mirror.git/config", token));
+			assert.ok(await asPerson("", token, { toolName: "read", input: { path: "mirror.git/config" } }));
+		} finally {
+			rmSync(bare, { recursive: true, force: true });
+		}
+	});
+	test("R10: after a `cd`, no pathspec leaves a tracked .env out (a planted `HEAD` file is no pathspec there)", async () => {
+		writeFileSync(join(env, "HEAD"), "planted\n");
+		try {
+			assert.ok(await crewRefused("cd src && git log -p HEAD", env));
+			assert.equal(recursiveCredentialRead(env, shellWords("git log -p -- a.ts"), new RealPaths(500), undefined, true), ".env");
+			assert.equal(recursiveCredentialRead(env, shellWords("git log -p -- src"), new RealPaths(500)), undefined);
+		} finally {
+			rmSync(join(env, "HEAD"));
+		}
+	});
+	test("ruling 3: Pi's grep tool (rg --hidden) reaching a tracked .env: crew refused before Jev; a person and other folders run", async () => {
+		assert.ok(await crewRefused("", env, { toolName: "grep", input: { pattern: "FAKE", path: "." } }));
+		assert.ok(await crewRefused("", env, { toolName: "grep", input: { pattern: "FAKE" } }));
+		assert.deepEqual(await gateWith("", {}, { tool: { toolName: "grep", input: { pattern: "FAKE", path: "." } } }, env), { verdict: undefined, asked: [] });
+		assert.deepEqual(await gateWith("", { CREW_ROLE: "worker" }, { tool: { toolName: "grep", input: { pattern: "FAKE", path: "src" } } }, env), { verdict: undefined, asked: [] });
+	});
+	test("narrowed stops: attached `-Sx`, git grep `-l`/`-c`, `stash show --stat` no longer stop a crew role", async () => {
+		for (const c of ["git log -p -Sx src", "git log -p -Gx src"]) assert.ok(await ranNoCheck(c, { CREW_ROLE: "worker" }, env), c);
+		for (const c of ["git grep -l FAKE", "git grep -c FAKE", "git stash show --stat"]) assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }, env), { verdict: undefined, asked: [c] }, c);
 	});
 });
