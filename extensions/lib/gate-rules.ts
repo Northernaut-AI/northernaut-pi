@@ -357,7 +357,8 @@ function gitIn(root: string, cwd: string, args: string[], timeout = 5000): strin
  * config. So it counts as skipped only when no folder from `root` down to the file holds a `.ignore` or `.rgignore` or a `.gitignore` with
  * a `!` line or (below `root`) a `.git` (a submodule or nested repository: its own config decides), `.git` is a folder, no config scope
  * git reads but the global one sets `core.excludesFile`, the global one as rg reads it (`rgExcludesFile`), and none has an
- * `[include]`/`[includeIf]` (the system config too). A file that cannot be read, or a git that fails, counts as read (fails closed).
+ * `[include]`/`[includeIf]` (the system config too); with `core.ignorecase`, git must also ignore it with case (#60). A file that cannot
+ * be read, or a git that fails, counts as read (fails closed).
  */
 function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 	for (let dir = dirname(abs); ; dir = dirname(dir)) {
@@ -379,11 +380,25 @@ function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 	if (!lstatSafe(join(root, ".git"))?.isDirectory() || process.env.GIT_CONFIG_GLOBAL) return false; // rg reads ~/.gitconfig, not that file
 	// One call over every scope git reads (system, global, local, worktree, command; GIT_CONFIG_NOSYSTEM and GIT_CONFIG_SYSTEM as git
 	// takes them): rg reads only the global `core.excludesFile`, and no include.
+	let lines: string[];
 	try {
-		const set = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^(core\\.excludesfile|include(if)?\\..*)$"]).split("\n").filter(Boolean);
-		return set.length === 1 && /^global\tcore\.excludesfile /.test(set[0]) && rgExcludesFile() === set[0].slice(set[0].indexOf(" ") + 1);
+		lines = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^(core\\.excludesfile|core\\.ignorecase|include(if)?\\..*)$"]).split("\n").filter(Boolean);
 	} catch (e) {
-		return (e as { status?: number }).status === 1 && rgExcludesFile() === ""; // 1: none set, and rg must find none either
+		if ((e as { status?: number }).status !== 1) return false;
+		lines = []; // 1: none set
+	}
+	const ignoreCase = lines.filter((l) => /^\w+\tcore\.ignorecase( |$)/.test(l));
+	const set = lines.filter((l) => !ignoreCase.includes(l));
+	if (!(set.length === 0 ? rgExcludesFile() === "" : set.length === 1 && /^global\tcore\.excludesfile /.test(set[0]) && rgExcludesFile() === set[0].slice(set[0].indexOf(" ") + 1))) return false;
+	// With `core.ignorecase` (Windows' and macOS's default) git ignores `.ENV` lines without case, rg with case (#60): trust the skip only
+	// when git also ignores the file with case. Any value but a plain false counts as true (fails closed).
+	if (!ignoreCase.some((l) => !/ (false|no|off|0)$/i.test(l))) return true;
+	try {
+		fsr.count();
+		gitIn(root, root, ["-c", "core.ignorecase=false", "check-ignore", "-q", "--no-index", "--", relative(canonicalPath(root), canonicalPath(abs)).replace(/\\/g, "/")]);
+		return true;
+	} catch {
+		return false; // not ignored with case (exit 1), or git failed
 	}
 }
 /**

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
@@ -1495,5 +1495,26 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 			assert.ok(await ranNoCheck(`cat ${f}`, {}, d), f);
 			assert.deepEqual(await gateWith("", {}, { tool: read(f) }, d), { verdict: undefined, asked: [] }, f);
 		}
+	}));
+	test("#60: with core.ignorecase=true the rg skip holds only when git ignores the file with case too; both settings", () => withHome(async () => {
+		const tool = grepTool({ pattern: "FAKE", path: "." });
+		for (const ic of ["true", "false"]) {
+			// `.ENV` ignores `.env` only without case: rg reads it. With ignorecase=false git does not ignore it either (listed, refused).
+			const upper = repo(`p60-upper-${ic}`, { ".gitignore": ".ENV\nDIST/\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+			const dist = repo(`p60-dist-${ic}`, { ".gitignore": "DIST/\n", "dist/.env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+			const same = repo(`p60-same-${ic}`, { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+			for (const d of [upper, dist, same]) git(d, "config", "core.ignorecase", ic);
+			for (const d of [upper, dist]) {
+				assert.ok(await crewRefused("rg --hidden FAKE", d), `${ic}: ${d}`);
+				assert.ok(await crewRefused("", d, tool), `${ic}: ${d} (Pi grep)`);
+			}
+			// The ignore line matches with case: rg skips it too, so both forms run.
+			assert.ok(await ranNoCheck("rg --hidden FAKE", crew, same), ic);
+			assert.deepEqual(await gateWith("", crew, { tool }, same), { verdict: undefined, asked: [] }, ic);
+		}
+		// A bare `ignorecase` key (no value) is true.
+		const bare = repo("p60-bare", { ".gitignore": ".ENV\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		writeFileSync(join(bare, ".git", "config"), `${readFileSync(join(bare, ".git", "config"), "utf8")}[core]\n\tignorecase\n`);
+		assert.ok(await crewRefused("rg --hidden FAKE", bare));
 	}));
 });
