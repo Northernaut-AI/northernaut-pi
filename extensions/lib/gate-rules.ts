@@ -2326,7 +2326,7 @@ function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
 /**
  * Whether bash expands `*` and `?` in `command` without dotfiles (its default): no `dotglob`, `GLOBIGNORE`, `shopt`, `-O`, `BASHOPTS`, `SHELLOPTS`, no
  * `source`, `eval` or `.` that may set one, no arithmetic that may assign one from an expanded word, no other shell started in it (`zsh -c 'cat *(D)'`, `setopt`, `globdots`), and none set in the
- * environment (`BASH_ENV` runs a file). Set `RealPaths.skipDotfiles` from it (#66). `shell`: Pi's settings (`piShell`); the rule holds only when
+ * environment (`BASH_ENV` runs a file). Set `RealPaths.skipDotfiles` from it (#66). `shell`: Pi's settings (`piShells`); the rule holds only when
  * `shellPath` is bash (or unset, Pi's default) and `shellCommandPrefix`, run before every command, passes the same rule; null (a settings
  * file that cannot be read) never holds (#75 item 3).
  */

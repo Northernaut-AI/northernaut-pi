@@ -2303,7 +2303,14 @@ describe("gaps left after #74 (#75): negation below the start, archive --add-fil
 				await withSettings({ shellPath }, undefined, async () => assert.ok(await asked(cmd), shellPath));
 			}
 			await withSettings({ shellPath: "/bin/bash" }, { shellPath: "/bin/zsh" }, async () => assert.ok(await asked(cmd), "the project's setting wins"));
-			await withSettings({ shellPath: "/bin/zsh" }, { shellPath: "/bin/bash" }, async () => assert.ok(await runs(cmd), "the project's setting wins, bash"));
+			// A project file never turns the rule on: Pi loads it only for a trusted project, so the agent folder's settings decide (C6).
+			await withSettings({ shellPath: "/bin/zsh" }, { shellPath: "/bin/bash" }, async () => assert.ok(await asked(cmd), "a project bash does not undo a global zsh"));
+			await withSettings({ shellPath: "/bin/zsh" }, { shellPath: "" }, async () => assert.ok(await asked(cmd), "a project empty shellPath does not undo it"));
+			await withSettings({ shellCommandPrefix: "shopt -s dotglob" }, { shellCommandPrefix: "" }, async () => assert.ok(await asked(cmd), "a project empty prefix does not undo a global one"));
+			await withSettings({ shellCommandPrefix: "shopt -s dotglob" }, { shellCommandPrefix: "true" }, async () => assert.ok(await asked(cmd), "nor does a harmless one"));
+			await withSettings({ shellCommandPrefix: "shopt -s dotglob" }, undefined, async () => assert.ok(await asked(cmd), "global alone"));
+			await withSettings({ shellPath: "/bin/bash" }, { theme: "dark" }, async () => assert.ok(await runs(cmd), "a project file with no shell key changes nothing"));
+			await withSettings(undefined, "{not json", async () => assert.ok(await asked(cmd), "an unreadable project file"));
 		});
 		test("a prefix that may change globbing keeps dotfiles in", async () => {
 			for (const prefix of ["shopt -s dotglob", "shopt -s expand_aliases\nsource ~/.bash_aliases", "export GLOBIGNORE=x", "set -o noglob", "setopt globdots", "source ~/.bashrc", "eval \"$(x)\"", "shopt -s dot''glob"]) {
