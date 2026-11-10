@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, homeCredentialPaths, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -1121,5 +1121,22 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		assert.ok(await crewRefused("git show HEAD~1", d));
 		assert.ok(await ranNoCheck("git log --stat", crew, d));
 		assert.ok(await ranNoCheck("git log -p", {}, d)); // a person session keeps today's rule
+	});
+	test("#55 follow-up: a redirection's target is never a recursive read's start; an input file is still read", async () => {
+		const d = repo("redirect", { ".env": "FAKE=1\n", "src/a.ts": "foo\n" }, ["src/a.ts"]);
+		const FORMS = ["grep -r KEY > out", "grep -r KEY >> out", "grep -r KEY >out", "grep -r KEY 2> err", "grep -r KEY 2>err", "grep -r KEY &> out", "grep -r KEY &>> out", "grep -r KEY >| out",
+			"grep -r KEY 2>&1 > out", "grep -r KEY > out 2>&1", "grep -r KEY {fd}>out", "grep -r KEY < src/a.ts", "grep -r KEY <<EOF\nx\nEOF", "grep -r KEY <<< x", "grep -r KEY | tee x", "rg --hidden KEY > out", "rg -uu KEY 2>&1 >out"];
+		for (const c of FORMS) assert.ok(await crewRefused(c, d), c);
+		assert.deepEqual(shellSegments("grep -r KEY 2>&1 > out", false), [["grep", "-r", "KEY"]]);
+		assert.deepEqual(shellSegments("cat < .git/config", false), [["cat", ".git/config"], ["cat"]]);
+		assert.deepEqual(shellSegments("diff <(cat .env) x", false), shellSegments("diff <(cat .env) x"));
+		// The read-only side as today: a clean start with a redirection goes to Jev; `2>/dev/null` stays read-only.
+		for (const c of ["grep -rn foo src > out", "grep -rn foo src 2>&1 | tee x", "grep -rn foo src >> out 2>&1"]) assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		assert.ok(await ranNoCheck("grep -rn foo src 2>/dev/null", crew, d));
+		// An input file is still read: `cat < .git/config` with a token URL is asked about (person) and refused (crew).
+		const token = repo("redirect-token", {}, []);
+		git(token, "config", "remote.origin.url", "https://FAKE@example.invalid/r.git");
+		assert.ok(await asPerson("cat < .git/config", token));
+		assert.ok(await crewRefused("cat < .git/config", token));
 	});
 });

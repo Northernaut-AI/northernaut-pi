@@ -1489,25 +1489,47 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
  * Commands that send work outside the machine. Crew roles (CREW_ROLE set) may never run them:
  * the crew itself pushes, after a human approves.
  */
-/** Splits a command line into simple commands at ; && || | & and newlines, honouring quotes. */
-export function shellSegments(command: string): string[][] {
+/**
+ * Splits a command line into simple commands at ; && || | & and newlines, honouring quotes. A redirection's target stays a word, unless
+ * `redirects` is false: then an output target (`>`, `>>`, `>|`, `&>`, `>&`, an fd number or `{var}` before it) is dropped, so it is never
+ * read as a search start (`grep -r KEY > out` searches `.`), and an input file (`<`, `<>`) becomes its own `cat <file>` command, which the
+ * readers' checks still see; a here-document's word is dropped (#55 follow-up).
+ */
+export function shellSegments(command: string, redirects = true): string[][] {
 	const segments: string[][] = [];
 	let words: string[] = [];
 	let cur = "";
 	let quote: string | undefined;
 	let inWord = false;
+	let quoted = false; // the current word holds a quote: not an fd number
+	let target: "out" | "in" | "doc" | undefined; // the next word is a redirection's target
 	const endWord = () => {
-		if (inWord) words.push(cur);
+		if (inWord && target === "in") segments.push(["cat", cur]);
+		else if (inWord && !target) words.push(cur);
+		if (inWord) target = undefined;
 		cur = "";
 		inWord = false;
+		quoted = false;
 	};
 	const endSegment = () => {
 		endWord();
 		if (words.length) segments.push(words);
 		words = [];
+		target = undefined;
 	};
 	let escaped = false;
-	for (const ch of command) {
+	const chars = [...command];
+	for (let i = 0; i < chars.length; i++) {
+		const ch = chars[i];
+		// A redirection operator (`<(...)` and `>(...)` are process substitutions, read as before).
+		if (!redirects && !escaped && !quote && (/[<>]/.test(ch) || (ch === "&" && chars[i + 1] === ">")) && chars[i + 1] !== "(") {
+			if (inWord && !quoted && /^(\d+|\{\w+\})$/.test(cur)) [cur, inWord] = ["", false]; // `2>`, `{fd}>`: no word
+			endWord();
+			let op = ch;
+			while (/[<>&]/.test(chars[i + 1] ?? "") || (op === ">" && chars[i + 1] === "|") || (op === "<<" && chars[i + 1] === "-")) op += chars[++i];
+			target = op.startsWith("<<") ? "doc" : op === "<" || op === "<>" ? "in" : "out";
+			continue;
+		}
 		if (escaped) {
 			escaped = false;
 			if (ch !== "\n") {
@@ -1522,6 +1544,7 @@ export function shellSegments(command: string): string[][] {
 		} else if (ch === "'" || ch === '"') {
 			quote = ch;
 			inWord = true;
+			quoted = true;
 		} else if (/[;|&\n()]/.test(ch)) endSegment();
 		// Only bash's blanks: \r, \v, U+00A0 and the like are part of the word, as bash reads them.
 		else if (/[ \t<>]/.test(ch)) endWord();

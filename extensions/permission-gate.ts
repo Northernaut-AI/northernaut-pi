@@ -108,7 +108,8 @@ export default function (pi: ExtensionAPI) {
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			// A word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text;
 			// and a recursive read that starts at `/`, `/proc` or below it (`grep -r KEY /proc/self`, `rg KEY /`).
-			const segments = shellSegments(command);
+			// A redirection's target is never a search start (`grep -r KEY > out` searches `.`); an input file stays a read (#55 follow-up).
+			const segments = shellSegments(command, false);
 			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
 			const recursive = segments.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
 			// Before the grants: what is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a
