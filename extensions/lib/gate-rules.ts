@@ -2069,7 +2069,7 @@ function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
 	return [...new Set([word, piPath(word)])].flatMap((form) => {
 		const found = globTargets(cwd, form, [], { left: GLOB_BUDGET }, fsr);
 		if (typeof found === "string") throw new Error(found);
-		return found.length ? found : [form]; // bash passes a glob that matches nothing on as the word itself: `cat app/[slug]/.env`
+		return [...found, form]; // also the word itself: bash passes a glob that matches nothing on as it is, and a quoted `[x]` is literal
 	});
 }
 
@@ -2840,20 +2840,32 @@ function withSubmodules(dir: string, fsr: RealPaths): string[] | undefined {
 	return [root, ...files.filter((f) => f.endsWith("/.git")).map((f) => join(root, f.slice(0, -5)))];
 }
 
+/** The `-g`, `--glob` and `--iglob` values of an rg command, in order; `--glob-case-insensitive` makes every one case-insensitive. */
+const rgGlobs = (reader: string[]) => {
+	const opts = searchArgs(reader, "rg").opts;
+	const all = opts.some(([n]) => n === "--glob-case-insensitive");
+	return opts.filter(([n]) => ["-g", "--glob", "--iglob"].includes(n)).map(([n, glob]) => ({ glob, ignoreCase: all || n === "--iglob" }));
+};
+
 /**
  * The first `WALK_SKIP` folder name that a positive rg glob lets in (#68): the walk never lists `node_modules` or `.git`, so a glob that can
  * match one reads there unchecked. In order, the last glob that matches a name decides (rg's rule); a positive glob with `/` counts by its last
- * segment (`src/**` matches any name), braces expanded. A `!` glob leaves a name out only as a bare name, `**\/name` or `name/**` (one
- * with a path may leave out only some folders of that name). A glob with `\` or too many braces may match anything.
+ * segment (`src/**` matches any name), braces expanded, case ignored (fails closed). A `!` glob leaves the folders out at every depth only as
+ * a bare name (`!node_modules`, `!node_modules/`) or `!**\/name`, `!**\/name/**`: rg anchors a glob with another `/`, so `!node_modules/**`
+ * and `!/node_modules` leave out only the root folder, and a `src/node_modules` stays in. A `!` glob matches with case unless `ignoreCase`
+ * (`--iglob`, `--glob-case-insensitive`). A glob with `\` or too many braces may match anything.
  */
-function globLetsInSkipped(globs: string[]): string | undefined {
+function globLetsInSkipped(globs: { glob: string; ignoreCase: boolean }[]): string | undefined {
 	return [...WALK_SKIP].find((name) => {
 		let walked = false;
-		for (const g of globs) {
+		for (const { glob: g, ignoreCase } of globs) {
 			const neg = g.startsWith("!");
 			const alts = g.includes("\\") ? undefined : expandBraces((neg ? g.slice(1) : g).replace(/\/+$/, ""));
 			if (!alts) walked ||= !neg; // may match anything: a `!` one is not counted (fails closed)
-			else if (alts.some((a) => globMatcher(neg ? a.replace(/^\*\*\//, "").replace(/\/\*\*$/, "") : (a.split("/").pop() ?? ""), true).test(name))) walked = !neg;
+			else if (neg) {
+				const bare = (a: string) => /^\*\*\/([^/]+)(\/\*\*)?$/.exec(a)?.[1] ?? a;
+				if (alts.some((a) => !bare(a).includes("/") && (ignoreCase ? globMatcher(bare(a), true).test(name) : fnmatch(bare(a), name)))) walked = false;
+			} else if (alts.some((a) => globMatcher(a.split("/").pop() ?? "", true).test(name))) walked = true;
 		}
 		return walked;
 	});
@@ -2879,7 +2891,7 @@ export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths
 			}
 		}
 		const reader = words.slice(commandIndex(words));
-		const letIn = commandName(reader[0] ?? "") === "rg" ? globLetsInSkipped(searchArgs(reader, "rg").opts.filter(([n]) => ["-g", "--glob", "--iglob"].includes(n)).map(([, v]) => v)) : undefined;
+		const letIn = commandName(reader[0] ?? "") === "rg" ? globLetsInSkipped(rgGlobs(reader)) : undefined;
 		if (letIn) return `${letIn} (a glob that lets rg into a folder the gate does not walk)`;
 		const walked = new Set(gitDirWalkStarts(reader));
 		const follow = !!recursiveStarts(reader)?.follow;

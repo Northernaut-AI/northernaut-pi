@@ -118,6 +118,15 @@ describe("#67: a tool path is literal, never a glob", () => {
 		assert.ok(await runs(grep({ pattern: "x", path: "app/[slug]/page.tsx" }), d));
 		assert.ok(await asked(grep({ pattern: "x", path: "app/[slug]/.env" }), d), "grep on the file itself");
 	});
+	test("a quoted bracket word is also checked as the literal path, though the glob matches a sibling", { skip: !links && "symlinks need admin rights on Windows" }, async () => {
+		put(d, "app/s/key", "x\n");
+		put(d, "cfg/x/.git/config", "[core]\n");
+		const c = join(d, "cfg/[x]");
+		mkdirSync(c, { recursive: true });
+		git(c, "init", "-q");
+		git(c, "config", "remote.origin.url", "https://u:FAKE@example.invalid/c.git");
+		for (const cmd of ["cat 'app/[slug]/key'", "grep url 'cfg/[x]/.git/config'", "cat 'cfg/[x]/.git/config'"]) await both(bash(cmd), d, cmd);
+	});
 	test("shell command words stay globs", async () => {
 		// A glob that matches nothing is passed on as the word itself: bash reads app/[slug]/.env for the first.
 		for (const c of ["cat app/*/.env", "cat app/[slug]/.env", "cat app/[[]slug]/.env"]) assert.ok(await asked(bash(c), d), c);
@@ -267,7 +276,7 @@ describe("#68: a positive rg glob that can match node_modules or .git", () => {
 	git(ignored, "add", ".gitignore", "src/a.ts");
 	git(ignored, "commit", "-qm", "one");
 
-	const refusedGlobs = ["-g '*'", "-g 'n*'", "-g '.*'", "-g '{node_modules,x}'", "--glob '*'", "--glob=*", "--iglob 'N*'", "-g'*'", "-g '!x' -g '*'", "-g '*' -g '!src'", "-g 'src/**'", "-g '**'", "-g 'node_modules'", "-g 'node_modules/'", "-g '*.ts' -g '*'", "--hidden -g '*'", "-g '!node_modules' -g '*'", "-g '*' -g '!src/node_modules' -g '!.git'", "-g '*' -g '!node_modules' -g '!src/.git'", "-g '{n*,.git}'", "-g 'app/*'", "-g 'a\\b' ", "-g '.g[i]t'"];
+	const refusedGlobs = ["-g '*'", "-g 'n*'", "-g '.*'", "-g '{node_modules,x}'", "--glob '*'", "--glob=*", "--iglob 'N*'", "-g'*'", "-g '!x' -g '*'", "-g '*' -g '!src'", "-g 'src/**'", "-g '**'", "-g 'node_modules'", "-g 'node_modules/'", "-g '*.ts' -g '*'", "--hidden -g '*'", "-g '!node_modules' -g '*'", "-g '*' -g '!src/node_modules' -g '!.git'", "-g '*' -g '!node_modules' -g '!src/.git'", "-g '{n*,.git}'", "-g '*' -g '!node_modules/**' -g '!.git/**'", "-g '*' -g '!/node_modules' -g '!/.git'", "-g '*' -g '!NODE_MODULES' -g '!.git'", "-g '*' -g '!Node_Modules' -g '!.GIT'", "-g '*' -g '!node_modules/*' -g '!.git/*'", "-g 'app/*'", "-g 'a\\b' ", "-g '.g[i]t'"];
 	test("rg with such a glob is asked about (person) and refused (crew)", async () => {
 		for (const g of refusedGlobs) await both(bash(`rg ${g} FAKE`), d, g);
 		await both(bash("rg -g '*' FAKE src"), d, "with a start");
@@ -277,7 +286,7 @@ describe("#68: a positive rg glob that can match node_modules or .git", () => {
 		await both(grep({ pattern: "FAKE", glob: "*", path: "src" }), d, "with a path");
 	});
 	test("globs that cannot reach those folders run: *.ts, src/*.ts, negatives, the last match wins", async () => {
-		for (const g of ["-g '*.ts'", "-g 'src/*.ts'", "-g '**/*.ts'", "-g '!node_modules'", "-g '*' -g '!node_modules' -g '!.git'", "-g '*.ts' -g '!*.min.js'", "-g '*' -g '!**/node_modules' -g '!.git/'", "-g '*' -g '!node_modules/**' -g '!.git/**'", "-g '{*.ts,*.tsx}'"]) {
+		for (const g of ["-g '*.ts'", "-g 'src/*.ts'", "-g '**/*.ts'", "-g '!node_modules'", "-g '*' -g '!node_modules' -g '!.git'", "-g '*.ts' -g '!*.min.js'", "-g '*' -g '!**/node_modules' -g '!.git/'", "-g '*' -g '!**/node_modules/**' -g '!.git'", "--glob-case-insensitive -g '*' -g '!NODE_MODULES' -g '!.git'", "--iglob '*' --iglob '!NODE_MODULES' --iglob '!.GIT'", "-g '{*.ts,*.tsx}'"]) {
 			assert.ok(await runs(bash(`rg ${g} FAKE`), d), g);
 		}
 		for (const glob of ["*.ts", "src/*.ts", "**/*.ts"]) assert.ok(await runs(grep({ pattern: "FAKE", glob }), d), glob);
