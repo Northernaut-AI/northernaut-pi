@@ -1600,4 +1600,67 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		assert.deepEqual([verdict?.block, asked], [true, []]);
 		assert.ok(await ranNoCheck("grep -rn url src", {}, d));
 	}));
+	test("#58 item 1: a named revision no ref or reflog reaches (FETCH_HEAD, a dangling commit) counts its history; `rev:path` with a credential name is refused directly", () => withHome(async () => {
+		const reach = (c: string, cwd: string, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+		const src = repo("p58-fetch-src", { "a.ts": "x\n" }, ["a.ts"]);
+		git(src, "checkout", "-qb", "side");
+		writeFileSync(join(src, ".env"), "FAKE=1\n");
+		git(src, "add", "-f", ".env");
+		git(src, "commit", "-qm", "env");
+		git(src, "checkout", "-q", "main");
+		const d = join(base, "p58-fetch");
+		git(base, "clone", "-q", "--single-branch", "-b", "main", src, d);
+		git(d, "fetch", "-q", src, "side"); // FETCH_HEAD only: no ref, no reflog
+		for (const c of ["git log -p FETCH_HEAD", "git show FETCH_HEAD", "git diff HEAD FETCH_HEAD", "git log -p HEAD..FETCH_HEAD", "git diff FETCH_HEAD -- .", "git grep FAKE FETCH_HEAD"]) {
+			assert.equal(reach(c, d), ".env", c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git log -p", "git log --oneline FETCH_HEAD", "git show FETCH_HEAD --stat", "git log -p FETCH_HEAD -- a.ts", "git log -p --author t -- a.ts", "git log -p nosuchrev -- a.ts"]) assert.equal(reach(c, d), undefined, c);
+		assert.ok(await ranNoCheck("git log --oneline FETCH_HEAD", crew, d));
+		// A dangling commit (made by commit-tree, reached by no ref or reflog).
+		writeFileSync(join(d, ".env"), "FAKE=2\n");
+		git(d, "add", "-f", ".env");
+		const tree = execFileSync("git", ["write-tree"], { cwd: d }).toString().trim();
+		const dangling = execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit-tree", tree, "-p", "HEAD", "-m", "x"], { cwd: d }).toString().trim();
+		git(d, "rm", "-q", "--cached", ".env");
+		rmSync(join(d, ".env"));
+		for (const c of [`git log -p ${dangling}`, `git show ${dangling}`]) assert.equal(reach(c, d), ".env", c);
+		// Over the budget the named history cannot be read: it counts; so do revisions from stdin or alternates.
+		const one = new RealPaths(500);
+		reach("git log -p", d, one); // fills the --all list
+		one.calls = one.budget;
+		assert.equal(reach("git log -p FETCH_HEAD", d, one), "unchecked");
+		for (const c of ["git log -p --stdin", "git log -p --alternate-refs"]) assert.equal(reach(c, d), "unchecked", c);
+		// `<rev>:<path>` and an index path with a credential name, for every history reader, tracked or not.
+		const clean = repo("p58-revpath", { "a.ts": "x\n" }, ["a.ts"]);
+		for (const c of ["git diff HEAD:.env HEAD:a.ts", "git show :.env", "git show :0:.env", "git cat-file -p :.env", "git log -p HEAD:.env", "git diff --stat HEAD:.npmrc x"]) {
+			assert.ok(reach(c, clean) !== undefined, c);
+			assert.ok(await crewRefused(c, clean), c);
+		}
+		for (const c of ["git show HEAD:a.ts", "git show :a.ts", "git log --oneline --since 10:00"]) assert.equal(reach(c, clean), undefined, c);
+	}));
+	test("#58 item 2: a staged deletion counts for `git diff --cached`/`--staged`; other forms and a clean index still run", () => withHome(async () => {
+		const reach = (c: string, cwd: string, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+		const d = repo("p58-staged", { ".env": "FAKE=1\n", "src/a.ts": "x\n", ".env.example": "KEY=\n" }, [".env", "src/a.ts", ".env.example"]);
+		git(d, "rm", "-q", "--cached", ".env");
+		for (const c of ["git diff --cached", "git diff --staged", "git diff --cached -- .env", "git diff --cached .env"]) {
+			assert.equal(reach(c, d), ".env", c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git diff --cached --stat", "git diff --cached -- src", "git diff", "git status"]) assert.ok(await ranNoCheck(c, crew, d), c);
+		// Over the budget a staged deletion cannot be ruled out: it counts.
+		const spent = new RealPaths(500);
+		spent.calls = spent.budget;
+		assert.equal(reach("git diff --cached", d, spent), "unchecked");
+		// A staged template deletion is no credential file; a clean index runs.
+		const tpl = repo("p58-staged-tpl", { ".env.example": "KEY=\n", "src/a.ts": "x\n" }, [".env.example", "src/a.ts"]);
+		git(tpl, "rm", "-q", "--cached", ".env.example");
+		const clean = repo("p58-staged-clean", { "src/a.ts": "x\n" }, ["src/a.ts"]);
+		writeFileSync(join(clean, "src/a.ts"), "y\n");
+		git(clean, "add", "src/a.ts");
+		for (const r of [tpl, clean]) {
+			assert.equal(reach("git diff --cached", r), undefined, r);
+			assert.ok(await ranNoCheck("git diff --cached", crew, r), r);
+		}
+	}));
 });

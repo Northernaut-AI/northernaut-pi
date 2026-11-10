@@ -619,8 +619,9 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
  * The credential files (not templates) that `git log --name-status -z` output names as added, and the names each was renamed to (a
  * rename chain is followed), so `git log -p -- npmrc.bak` after `git mv .npmrc npmrc.bak` counts (review M4).
  */
+/** A credential file by name, not a template: for names git prints from history or the index, whose file may not exist. */
+const credential = (f: string) => isCredentialName(f) && !ENV_TEMPLATES.has(basename(f).toLowerCase());
 function historyCredentials(out: string): string[] {
-	const credential = (f: string) => isCredentialName(f) && !ENV_TEMPLATES.has(basename(f).toLowerCase());
 	const t = out.split("\0").filter(Boolean);
 	const found = new Set<string>();
 	const renames: [string, string][] = [];
@@ -693,14 +694,16 @@ function gitWorkDir(cwd: string, words: string[], k: number, si: number): string
 
 /**
  * For crew roles (#53): the first credential file (`isCredentialName`, not a template) that git tracks in the repository (`gitFiles`,
- * submodules included, listed once per call on `fsr`), or that a commit on any ref deleted (#55; renames read as deletions), and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
+ * submodules included, listed once per call on `fsr`), or that any commit added on any ref or reflog (#55) or in a named revision none
+ * reaches (`FETCH_HEAD`, #58), and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
  * `diff-files`, `format-patch --stdout`, `stash`, `cat-file` or plain `grep` may print (`gitPrintsContent`). A pathspec that names none of
  * them leaves it out: the words after `--`; else, when every option takes no value (`GIT_FLAG`), the first word that exists on disk and
  * every word after it (git refuses a word that is both a path and a revision). One with `:` magic, a glob or `\` leaves nothing out, and
  * none does after a `cd` (`moved`). A `<rev>:<path>` word (plain revision) of `show` or `cat-file` prints only that blob; any other word
- * with `:` (`:/text`, `:0:path`, `@{...}`) is read as a revision whose content counts, whatever the pathspec. A plain `git diff [--cached]` whose credential files did not change
- * prints none of them: one more git call checks that, within the resolver's budget. `unchecked` when git cannot list the files or is
- * pointed at another repository (`gitWorkDir`).
+ * with `:` (`:/text`, `:0:path`, `@{...}`) is read as a revision whose content counts, whatever the pathspec; for every subcommand a credential
+ * name after `<rev>:`, `:` or `:<n>:` counts (#58). A plain `git diff [--cached]` whose credential files did not change prints none of them:
+ * one more git call checks that, within the resolver's budget; `--cached` also counts a staged deletion (#58). `unchecked` when git cannot
+ * list the files or is pointed at another repository (`gitWorkDir`).
  */
 function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: number, fsr: RealPaths, moved = false): string | undefined {
 	const [sub, args] = [words[gi], words.slice(gi + 1)];
@@ -715,6 +718,9 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	const colon = sub === "show" || sub === "cat-file" ? before.filter((o) => !o.startsWith("-") && o.includes(":")) : [];
 	const blob = colon.map(blobPath).find((p) => p !== undefined && (isCredentialName(p) || GLOB_CHARS.test(p)));
 	if (blob !== undefined) return blob; // `git show HEAD:.env` prints that blob in any format
+	// For every subcommand, a credential name after `<rev>:` or an index's `:` / `:<n>:` (`git diff HEAD:.env x`, `git show :.env`, #58).
+	const named = before.filter((o) => !o.startsWith("-")).map((o) => blobPath(o) ?? /^:(?:[0-3]:)?(?!\/)(.+)$/.exec(o)?.[1]).find((p) => p !== undefined && isCredentialName(p));
+	if (named !== undefined) return named;
 	const unclear = colon.some((o) => blobPath(o) === undefined); // a pathspec does not limit such an object (`git show :0:.env -- src`)
 	if ((sub === "diff" && args.includes("--no-index")) || !gitPrintsContent(sub, args)) return undefined;
 	const dir = gitWorkDir(cwd, words, ci, gi);
@@ -744,38 +750,45 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	const norm = specs?.map((p) => (/^:|[*?[\\]/.test(p) ? "" : relative(root, resolve(dir, p)).replace(/\\/g, "/").toLowerCase()));
 	// History may hold a credential file deleted since (#55): unless the command reads only the work tree and index (a plain `git diff`
 	// or `git grep`), one `git log --all --diff-filter=D` per repository and tool call, within the budget; on error it counts.
-	const deletedKey = `${root}\0deleted`;
 	const history = !((sub === "diff" || sub === "grep") && !revs.length);
-	if (history && !fsr.gitLists.has(deletedKey)) {
-		let gone: string[] | undefined;
-		try {
-			fsr.count();
-			// Pinned against the config (review 2 N4): root commits shown, renames (not copies) found, each merge against each parent.
-			gone = historyCredentials(gitIn(root, root, ["-c", "log.showSignature=false", "-c", "log.showRoot=true", "-c", "diff.renames=true", "log", "--all", "--reflog", "--diff-merges=separate",
-				"--diff-filter=ACR", "--name-status", "--no-relative", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff"], 30_000));
-		} catch {
-			gone = undefined;
+	// Each list once per tool call, within the budget; on an error it counts (`unchecked`).
+	const fromLog = (key: string, range: string[]) => {
+		if (!fsr.gitLists.has(key)) {
+			let names: string[] | undefined;
+			try {
+				fsr.count();
+				// Pinned against the config (review 2 N4): root commits shown, renames (not copies) found, each merge against each parent.
+				names = historyCredentials(gitIn(root, root, ["-c", "log.showSignature=false", "-c", "log.showRoot=true", "-c", "diff.renames=true", "log", "--ignore-missing", ...range, "--diff-merges=separate",
+					"--diff-filter=ACR", "--name-status", "--no-relative", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff", "--"], 30_000));
+			} catch {
+				names = undefined;
+			}
+			fsr.gitLists.set(key, names);
 		}
-		fsr.gitLists.set(deletedKey, gone);
-	}
-	const deleted = history ? fsr.gitLists.get(deletedKey) : [];
-	if (!deleted) return "unchecked";
-	let hits = [...files, ...deleted].filter((f) => {
-		const lower = f.toLowerCase();
-		const listed = f.endsWith("/") || (isCredentialName(f) && !isEnvTemplate(root, f, true)) || deleted.includes(f); // history names are credential files already
-		return listed && (!norm || norm.some((s) => s === "" || lower === s || lower.startsWith(`${s}/`) || (f.endsWith("/") && s.startsWith(lower))));
-	});
-	// A plain `git diff` or `git diff --cached` prints only what changed: one more git call, if the budget allows it.
+		return fsr.gitLists.get(key);
+	};
+	// History may hold a credential file deleted since or on another ref (#55): one `git log --all --reflog` per repository; and a named
+	// revision no ref or reflog reaches (`FETCH_HEAD`, a dangling commit) adds its own history (#58; a word that is no revision is skipped).
+	// Revisions from stdin or alternates cannot be read (fails closed).
+	const all = history ? fromLog(`${root}\0deleted`, ["--all", "--reflog"]) : [];
+	const beyond = history && revs.length ? fromLog(`${root}\0named\0${revs.join("\0")}`, [...revs, "--not", "--all", "--reflog"]) : [];
+	if (!all || !beyond || (history && args.some((a) => a === "--stdin" || a === "--alternate-refs"))) return "unchecked";
+	const deleted = [...all, ...beyond];
+	const inSpec = (f: string) => !norm || norm.some((s) => s === "" || f.toLowerCase() === s || f.toLowerCase().startsWith(`${s}/`) || (f.endsWith("/") && s.startsWith(f.toLowerCase())));
+	// History names are credential files already.
+	let hits = [...files, ...deleted].filter((f) => (f.endsWith("/") || (isCredentialName(f) && !isEnvTemplate(root, f, true)) || deleted.includes(f)) && inSpec(f));
+	// A plain `git diff` or `git diff --cached` prints only what changed: one more git call, if the budget allows it. `--cached` also prints
+	// a staged deletion (`git rm --cached .env`), which no listing holds: every changed name is read, and a credential name counts (#58).
 	// A file in a submodule (a folder with its own `.git` below the root) is kept: the superproject's diff-files does not see it.
 	const inSubmodule = (f: string) => f.split("/").slice(0, -1).some((_, n, a) => existsSync(join(root, ...a.slice(0, n + 1), ".git")));
-	if (hits.length && !hits.some((f) => f.endsWith("/") || inSubmodule(f)) && sub === "diff" && !revs.length && fsr.calls < fsr.budget) {
-		fsr.calls++;
+	const cached = args.includes("--cached") || args.includes("--staged");
+	if (sub === "diff" && !revs.length && (hits.length || cached) && !hits.some((f) => f.endsWith("/") || inSubmodule(f))) {
 		try {
-			const cached = args.includes("--cached") || args.includes("--staged");
-			const changed = new Set(gitIn(root, root, [...(cached ? ["diff-index", "--cached"] : ["diff-files"]), "--name-only", "-z", ...(cached ? ["HEAD"] : []), "--", ...hits.map((f) => `:(literal)${f}`)]).split("\0"));
-			hits = hits.filter((f) => changed.has(f));
+			fsr.count();
+			const changed = gitIn(root, root, [...(cached ? ["diff-index", "--cached", "--name-only", "-z", "HEAD", "--"] : ["diff-files", "--name-only", "-z", "--", ...hits.map((f) => `:(literal)${f}`)])]).split("\0");
+			hits = changed.filter((f) => hits.includes(f) || (cached && credential(f) && inSpec(f)));
 		} catch {
-			// git failed: keep every hit (fails closed)
+			if (cached) return "unchecked"; // a staged deletion cannot be ruled out (over the budget, git failed, no commit yet); else every hit stays
 		}
 	}
 	const f = hits[0];
