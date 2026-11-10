@@ -338,8 +338,8 @@ function gitIn(root: string, cwd: string, args: string[]): string {
  * Whether rg (Pi's grep tool, `--hidden`) surely skips git-ignored file `abs` in repository `root` (#53 re-review 2, I1). rg's rules are
  * not git's: it also reads `.ignore` and `.rgignore`, and neither the repository's `core.excludesFile` nor an `[include]` in the global
  * config. So it counts as skipped only when no folder from `root` down to the file holds a `.ignore` or `.rgignore` or a `.gitignore` with
- * a `!` line, `.git` is a folder whose config sets no `core.excludesFile`, and the global config has no `[include]`/`[includeIf]`. A file
- * that cannot be read, or a git that fails, counts as read (fails closed).
+ * a `!` line, `.git` is a folder, and no config scope git reads but the global one sets `core.excludesFile` and none has an
+ * `[include]`/`[includeIf]` (the system config too). A file that cannot be read, or a git that fails, counts as read (fails closed).
  */
 function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 	for (let dir = dirname(abs); ; dir = dirname(dir)) {
@@ -352,16 +352,15 @@ function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 		}
 		if (dir === root || dirname(dir) === dir) break;
 	}
-	if (!lstatSafe(join(root, ".git"))?.isDirectory()) return false;
-	const unset = (args: string[]) => {
-		try {
-			execFileSync("git", ["config", ...args], { cwd: root, timeout: 5000, stdio: ["ignore", "ignore", "ignore"] });
-			return false;
-		} catch (e) {
-			return (e as { status?: number }).status === 1; // 1: no such key
-		}
-	};
-	return unset(["--file", join(root, ".git", "config"), "--get", "core.excludesFile"]) && unset(["--global", "--get-regexp", "^include(if)?\\."]);
+	if (!lstatSafe(join(root, ".git"))?.isDirectory() || process.env.GIT_CONFIG_GLOBAL) return false; // rg reads ~/.gitconfig, not that file
+	// One call over every scope git reads (system, global, local, worktree, command; GIT_CONFIG_NOSYSTEM and GIT_CONFIG_SYSTEM as git
+	// takes them): rg reads only the global `core.excludesFile`, and no include.
+	try {
+		const set = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^(core\\.excludesfile|include(if)?\\..*)$"]);
+		return set.split("\n").filter(Boolean).every((l) => /^global\tcore\.excludesfile /.test(l));
+	} catch (e) {
+		return (e as { status?: number }).status === 1; // 1: none set
+	}
 }
 
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
@@ -1229,8 +1228,9 @@ function notPathWords(command: string): Set<string> {
 		// By position (#53 review R2): `grep -e ~/.netrc -e '' ~/.netrc` reads the file it also gives as a pattern.
 		const words = seg.map((t) => t.word);
 		const patterns = notPathsOf(words);
-		const count = (list: string[], w: string) => list.filter((x) => x === w).length;
-		for (const t of seg) for (const w of [t.word, t.raw]) (count(patterns, t.word) >= count(words, t.word) ? dropped : kept).add(w);
+		const counts = (list: string[]) => list.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map<string, number>()); // one pass: long commands
+		const [inPatterns, inWords] = [counts(patterns), counts(words)];
+		for (const t of seg) for (const w of [t.word, t.raw]) ((inPatterns.get(t.word) ?? 0) >= (inWords.get(t.word) ?? 0) ? dropped : kept).add(w);
 		seg = [];
 	};
 	const toks = lexShell(command);

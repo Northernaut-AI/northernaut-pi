@@ -836,14 +836,19 @@ describe("#53 re-review 2: N1 to N4", () => {
 	// A fixture home: the global git config decides rule (c) of `rgSkipsIgnored`; the real one is not read.
 	const home = join(base, "home");
 	mkdirSync(home);
+	// The system config is a fixture file too (GIT_CONFIG_SYSTEM), so the machine's /etc/gitconfig does not decide the tests.
+	const system = join(home, "system-gitconfig");
+	writeFileSync(system, "");
+	const KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] as const;
 	const withHome = async (fn: () => Promise<void>) => {
-		const saved = [process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_GLOBAL];
-		[process.env.HOME, process.env.XDG_CONFIG_HOME] = [home, join(home, ".config")];
+		const saved = KEYS.map((k) => process.env[k]);
+		[process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, join(home, ".config"), system];
 		delete process.env.GIT_CONFIG_GLOBAL;
+		delete process.env.GIT_CONFIG_NOSYSTEM;
 		try {
 			await fn();
 		} finally {
-			(["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] as const).forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+			KEYS.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
 		}
 	};
 	test("N2: Pi's grep tool obeys .gitignore: an ignored untracked .env runs for crew; a tracked, not ignored or let-in one is refused", () => withHome(async () => {
@@ -889,6 +894,24 @@ describe("#53 re-review 2: N1 to N4", () => {
 		} finally {
 			writeFileSync(join(home, ".gitconfig"), "");
 		}
+	}));
+	test("I1: the system config counts as git reads it: a system core.excludesFile or include keeps the full listing; GIT_CONFIG_NOSYSTEM drops it", () => withHome(async () => {
+		writeFileSync(join(home, "gi"), ".env\n");
+		const d = repo("i1-system", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, ["src/a.ts"]);
+		const plainIgnored = repo("i1-system-plain", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		const runs = async () => JSON.stringify(await gateWith("", { CREW_ROLE: "worker" }, { tool: grepTool({ pattern: "FAKE", path: "." }) }, plainIgnored)) === JSON.stringify({ verdict: undefined, asked: [] });
+		try {
+			writeFileSync(system, `[core]\n\texcludesFile = ${join(home, "gi")}\n`);
+			assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), "system core.excludesFile");
+			writeFileSync(system, `[includeIf "gitdir:/"]\n\tpath = ${join(home, "none")}\n`);
+			assert.ok(await crewRefused("", plainIgnored, grepTool({ pattern: "FAKE", path: "." })), "system includeIf");
+			process.env.GIT_CONFIG_NOSYSTEM = "1";
+			assert.ok(await runs(), "GIT_CONFIG_NOSYSTEM: the system config is not read");
+		} finally {
+			writeFileSync(system, "");
+			delete process.env.GIT_CONFIG_NOSYSTEM;
+		}
+		assert.ok(await runs(), "an empty system config");
 	}));
 	test("xargs: formatters and linters end the scan; a replacement string as the program still counts", async () => {
 		const c = "git ls-files | xargs -I{} npx prettier --check {}";
