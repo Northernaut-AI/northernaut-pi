@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, readerLinkHits, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -1947,5 +1947,59 @@ describe("rarer gate gaps (#65, #66)", () => {
 		} finally {
 			process.env.PATH = saved;
 		}
+	}));
+	test("#66 item 4: a FIFO or a file over MAX_GATE_FILE where the gate reads a config, ignore or risk-map file cannot hang it: it counts (fails closed)", { skip: process.platform === "win32" && "mkfifo", timeout: 60_000 }, () => withHome(async () => {
+		const fifo = (path: string) => execFileSync("mkfifo", [path]);
+		const big = "#".repeat(MAX_GATE_FILE + 1);
+		const quick = async <T>(f: () => T | Promise<T>) => {
+			const t = Date.now();
+			const r = await f();
+			assert.ok(Date.now() - t < 3000, `took ${Date.now() - t} ms`);
+			return r;
+		};
+		// A git config file that is a FIFO or too large: a recursive read below it, or `cat` of it, counts as a token (the file cannot be read).
+		const d = repo("p66-fifo", { "a.ts": "foo\n" }, ["a.ts"]);
+		mkdirSync(join(d, "x", ".git"), { recursive: true });
+		fifo(join(d, "x", ".git", "config"));
+		assert.ok(await quick(() => gitConfigReads(d, shellWords("cat x/.git/config"))));
+		rmSync(join(d, "x", ".git", "config"));
+		writeFileSync(join(d, "x", ".git", "config"), big);
+		assert.ok(gitConfigReads(d, shellWords("cat x/.git/config")), "a config file over the limit");
+		writeFileSync(join(d, "x", ".git", "config"), "[core]\n\tbare = false\n");
+		assert.equal(gitConfigReads(d, shellWords("cat x/.git/config")), undefined, "a small plain config is no token");
+		// An ignore file that is a FIFO or too large: plain rg may be let in a credential file by it.
+		fifo(join(d, ".ignore"));
+		assert.ok(await quick(() => reach("rg foo", d)), "a FIFO .ignore");
+		rmSync(join(d, ".ignore"));
+		writeFileSync(join(d, ".ignore"), big);
+		assert.ok(reach("rg foo", d), "an .ignore over the limit");
+		writeFileSync(join(d, ".ignore"), "dist/\n");
+		assert.equal(reach("rg foo", d), undefined, "a small .ignore with no ! line");
+		rmSync(join(d, ".ignore"));
+		// A `.gitignore` below the repository root that is over the limit: the rg skip of an ignored `.env` does not trust it (git itself waits on a FIFO one).
+		const g = repo("p66-big-gi", { ".gitignore": ".env\n", "a.ts": "foo\n", "sub/.env": "FAKE=1\n", "sub/b.ts": "foo\n" }, [".gitignore", "a.ts", "sub/b.ts"]);
+		const rgHidden = () => recursiveCredentialRead(g, shellWords("rg --hidden FAKE"), new RealPaths(500), undefined, false, true);
+		assert.equal(rgHidden(), undefined);
+		writeFileSync(join(g, "sub", ".gitignore"), "*.log\n");
+		assert.equal(rgHidden(), undefined, "a small .gitignore with no ! line");
+		writeFileSync(join(g, "sub", ".gitignore"), `*.log\n${big}`);
+		assert.equal(rgHidden(), "sub/.env", "a .gitignore over the limit");
+		// A risk-map.yml that is a FIFO or too large: the Tier 2 globs cannot be read, so every path check throws and the gate asks.
+		const t = repo("p66-fifo-map", { "a.ts": "x\n" }, ["a.ts"]);
+		fifo(join(t, "risk-map.yml"));
+		assert.throws(() => tier2Globs(t));
+		const { verdict } = await quick(() => gateWith("", {}, { ui: "No", tool: { toolName: "edit", input: { path: "a.ts" } } }, t));
+		assert.match(verdict?.reason ?? "", /could not be checked/);
+		rmSync(join(t, "risk-map.yml"));
+		writeFileSync(join(t, "risk-map.yml"), `tier2:\n  - src/**\n#${big}\n`);
+		assert.throws(() => tier2Globs(t));
+		writeFileSync(join(t, "risk-map.yml"), "tier2:\n  - src/**\n");
+		assert.deepEqual(tier2Globs(t).slice(-1), ["src/**"]);
+		// A `.git` gitfile over the limit throws where the walk reads it (fails closed).
+		const u = repo("p66-big-gitfile", { "a.ts": "foo\n", "v/z.ts": "foo\n" }, ["a.ts"]);
+		writeFileSync(join(u, "v", ".git"), `gitdir: ../.git\n#${big}`);
+		assert.ok(gitConfigReads(u, shellWords("grep -rn foo .")), "a gitfile over the limit");
+		writeFileSync(join(u, "v", ".git"), "gitdir: ../.git\n");
+		assert.equal(gitConfigReads(u, shellWords("grep -rn foo v")), undefined);
 	}));
 });

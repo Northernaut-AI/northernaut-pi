@@ -3,7 +3,7 @@
  * without Pi. See tests/gate-rules.test.ts. Lives in lib/ so Pi does not load it as an extension.
  */
 
-import { type Dirent, existsSync, globSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { type Dirent, closeSync, constants, existsSync, fstatSync, globSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
@@ -330,6 +330,26 @@ function canonicalPath(p: string): string {
 		return dirname(resolve(p)) === resolve(p) ? resolve(p) : join(canonicalPath(dirname(resolve(p))), basename(p));
 	}
 }
+/** The largest gitfile, ignore file, git or risk-map file the gate reads (#66 item 4): a real one is a few KB. */
+export const MAX_GATE_FILE = 1 << 20;
+/**
+ * `path` as text, for a file the worker can write: it opens without blocking (a FIFO opens at once instead of waiting for a writer), reads only a
+ * regular file of at most `MAX_GATE_FILE` bytes, and throws for anything else, so a FIFO, a device or a huge file cannot hang or slow the gate (#66
+ * item 4). Every caller counts a throw as unreadable (fails closed).
+ */
+function readRegularFile(path: string): string {
+	const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+	try {
+		if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
+		const buf = Buffer.alloc(MAX_GATE_FILE + 1);
+		let n = 0;
+		for (let r = 1; r > 0 && n <= MAX_GATE_FILE; n += r) r = readSync(fd, buf, n, MAX_GATE_FILE + 1 - n, null);
+		if (n > MAX_GATE_FILE) throw new Error(`${path} is over ${MAX_GATE_FILE} bytes`);
+		return buf.toString("utf8", 0, n);
+	} finally {
+		closeSync(fd);
+	}
+}
 const lstatSafe = (p: string) => {
 	try {
 		return lstatSync(p);
@@ -368,7 +388,7 @@ function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 		const names = fsr.names(dir);
 		if (!names || names.includes(".ignore") || names.includes(".rgignore") || (dir !== root && names.includes(".git"))) return false;
 		try {
-			if (names.includes(".gitignore") && /^\s*!/m.test(readFileSync(join(dir, ".gitignore"), "utf8"))) return false;
+			if (names.includes(".gitignore") && /^\s*!/m.test(readRegularFile(join(dir, ".gitignore")))) return false;
 		} catch {
 			return false;
 		}
@@ -429,7 +449,7 @@ function ignoredWithCase(root: string, abs: string, fsr: RealPaths): boolean {
 function rgExcludesFile(): string | undefined {
 	const files = [join(homedir(), ".gitconfig"), join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "git", "config")];
 	try {
-		const lines = files.flatMap((f) => (existsSync(f) ? (readFileSync(f, "utf8").match(/^\s*excludesfile\s*=.*$/gim) ?? []) : []));
+		const lines = files.flatMap((f) => (existsSync(f) ? (readRegularFile(f).match(/^\s*excludesfile\s*=.*$/gim) ?? []) : []));
 		const v = lines[0]?.replace(/^\s*excludesfile\s*=/i, "").trim() ?? "";
 		return lines.length > 1 || (lines.length === 1 && !/^[^\s";#]+$/.test(v)) ? undefined : v;
 	} catch {
@@ -454,7 +474,7 @@ function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | unde
 		for (const f of names.filter((x) => IGNORE_FILES.has(x) && !(above && x === ".gitignore"))) {
 			let text: string | undefined;
 			try {
-				text = readFileSync(join(dir, f), "utf8").slice(0, 65_536);
+				text = readRegularFile(join(dir, f));
 			} catch {
 				text = undefined; // unreadable: it may let in anything (fails closed)
 			}
@@ -1188,7 +1208,7 @@ export function tier2Globs(cwd: string, extra: Tier2Extra = []): string[] {
 	}
 	const globs: string[] = [...ALWAYS_TIER2, ...add];
 	let inTier2 = false;
-	for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+	for (const line of readRegularFile(file).split(/\r?\n/)) {
 		if (/^\S/.test(line)) inTier2 = /^tier2\s*:/.test(line);
 		const item = inTier2 ? line.match(/^\s*-\s*["']?([^"'#]+?)["']?\s*(#.*)?$/) : null;
 		if (item) globs.push(item[1].trim());
@@ -2849,6 +2869,7 @@ const SECRET_USERINFO = /^[a-z][\w+.-]*:\/\/[^/@\s:]*:[^/@\s]*@|^([\w.-]+\+)?(ht
  */
 function configHoldsUserinfo(cwd: string, file?: string): boolean {
 	try {
+		if (file) readRegularFile(file); // a FIFO or a huge file would hang or slow git here: it counts (#66 item 4)
 		const config = execFileSync("git", ["config", ...(file ? ["--file", file] : []), "-z", "--get-regexp", "^(remote\\..*\\.(push)?url|url\\..*\\.(push)?insteadof|submodule\\..*\\.url)$"], { cwd, timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).toString("utf8");
 		return config.split("\0").some((e) => {
 			const [key, value] = [e.split("\n")[0], e.slice(e.indexOf("\n") + 1)];
@@ -2937,7 +2958,7 @@ function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: {
 		const st = lstatSafe(g);
 		if (follow ? isGitDir(g) : st?.isDirectory()) addGitDir(g);
 		else if (st?.isFile()) {
-			const to = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(g, "utf8"))?.[1];
+			const to = /^gitdir:\s*(.+?)\s*$/m.exec(readRegularFile(g))?.[1];
 			if (to === undefined) throw new Error(`${g} names no gitdir`);
 			addGitDir(resolve(folder, to));
 		}
