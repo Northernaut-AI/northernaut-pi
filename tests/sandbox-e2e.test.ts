@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,8 @@ import { dockerExecArgs } from "../extensions/lib/sandbox-args.ts";
 import { GATE_BLOCK, needPi, pi, spawnPi } from "./e2e/run-pi.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const tmp = mkdtempSync(join(tmpdir(), "sandbox-e2e-"));
+// Pi reports its folder as the OS names it, and `dockerExecArgs` compares it with CREW_SANDBOX_ROOT as given (a link above the temp folder would differ).
+const tmp = mkdtempSync(join(realpathSync(tmpdir()), "sandbox-e2e-"));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 /**
