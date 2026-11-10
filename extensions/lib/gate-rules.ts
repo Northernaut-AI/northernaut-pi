@@ -904,7 +904,19 @@ function isProjectRoot(cwd: string, target: string, platform: NodeJS.Platform): 
 	// Only an absolute word (bash looks a relative one up in CDPATH), and only on the OS the gate runs on (`canonicalPath` reads its disk).
 	if (platform !== process.platform || !(platform === "win32" ? win32 : posix).isAbsolute(target)) return false;
 	try {
-		return realpathSync.native(target) === canonicalPath(cwd); // a folder that exists
+		const real = canonicalPath(cwd);
+		if (realpathSync.native(target) !== real) return false; // a folder that exists
+		// Only a link above the project (its parent folder's: `/home/link/proj`) or an 8.3 name, not a link the worker can write that leads to the
+		// project itself (`<project>/self`, `/tmp/l/root`): a background process could repoint it between this check and bash's `cd` (#66 item 5).
+		const { root } = parse(target);
+		let cur = root;
+		for (const seg of target.slice(root.length).split(/[\\/]+/).filter(Boolean)) {
+			cur = join(cur, seg);
+			if (!lstatSafe(cur)?.isSymbolicLink()) continue;
+			const to = realpathSync.native(cur);
+			if (to === real || !isUnder(real, to)) return false;
+		}
+		return true;
 	} catch {
 		return false;
 	}

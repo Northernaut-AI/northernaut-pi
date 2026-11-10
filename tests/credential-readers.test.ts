@@ -1679,9 +1679,12 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 			assert.ok(await ranNoCheck(c, crew, d), c);
 		}
 		if (links) {
-			// Claude Code's `cd "<project>"` with another spelling of the folder (a link here, the 8.3 name on Windows, #64).
+			// Claude Code's `cd "<project>"` with another spelling of the folder (a link above it here, the 8.3 name on Windows, #64).
+			symlinkSync(base, join(base, "p58-common-up"));
+			assert.ok(await ranNoCheck(`cd "${join(base, "p58-common-up", "p58-common")}" && git status --short && git diff -- src`, crew, d));
+			// A link the worker can write to the project itself is not the root (#66 item 5): the path is outside the project, so a crew role is refused.
 			symlinkSync(d, join(base, "p58-common-link"));
-			assert.ok(await ranNoCheck(`cd "${join(base, "p58-common-link")}" && git status --short && git diff -- src`, crew, d));
+			assert.equal((await gateWith(`cd "${join(base, "p58-common-link")}" && git status`, crew, {}, d)).verdict?.block, true);
 		}
 		for (const tool of [read("src/a.ts"), read(join(skill, "SKILL.md")), grepTool({ pattern: "foo", path: "src" }), grepTool({ pattern: "foo", path: "." }), grepTool({ pattern: "name", path: skill })]) {
 			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
