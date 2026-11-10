@@ -108,17 +108,19 @@ export default function (pi: ExtensionAPI) {
 			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
 			// A word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text;
 			// and a recursive read that starts at `/`, `/proc` or below it (`grep -r KEY /proc/self`, `rg KEY /`).
-			// A redirection's target is never a search start (`grep -r KEY > out` searches `.`); an input file stays a read (#55 follow-up).
-			const segments = shellSegments(command, false);
+			const segments = shellSegments(command);
+			// For the recursive readers a redirection's target is never a search start (`grep -r KEY > out` searches `.`); an input file
+			// stays a read (#55 follow-up). The link checks keep every target: `echo x > dangle` writes through a dangling link (review I4).
+			const searches = shellSegments(command, false);
 			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
-			const recursive = segments.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
+			const recursive = searches.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
 			// Before the grants: what is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a
 			// command that only prints the environment. A dangling link counts here only as a reader's file operand.
 			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => readsFileOperands(w, process.platform)).flatMap((w) => w.slice(1)), fsr);
 			// Crew roles: a recursive read that reaches a credential file in the project (`grep -r KEY .` with a .env), #48.
-			const credentialRead = !!role && segments.some((w, n) => recursiveCredentialRead(ctx.cwd, w, fsr, undefined, segments.slice(0, n).some(changesFolder)) !== undefined);
+			const credentialRead = !!role && searches.some((w, n) => recursiveCredentialRead(ctx.cwd, w, fsr, undefined, searches.slice(0, n).some(changesFolder)) !== undefined);
 			// In every session: a remote URL listing, or a read of a git config file, when a URL there holds a token (#53).
-			const remote = printsRemoteUrl(ctx.cwd, command) || segments.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined);
+			const remote = printsRemoteUrl(ctx.cwd, command) || searches.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined);
 			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command) || remote) return ask(ctx, "Unchecked command", command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;

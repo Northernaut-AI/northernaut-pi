@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, WALK_ENTRIES, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -746,11 +746,12 @@ describe("#53 re-review: the exact repros (R1 to R10), and the narrowed stops", 
 			assert.ok(await asPerson(c, token), c);
 			assert.ok(await crewRefused(c, token), c);
 		}
-		for (const input of [{ pattern: "url", path: "." }, { pattern: "url", path: ".git" }, { pattern: "url" }, { pattern: "*", path: "." }]) {
-			const toolName = "path" in input && input.pattern === "*" ? "find" : "grep";
-			assert.ok(await asPerson("", token, { toolName, input }), JSON.stringify(input));
-			assert.ok(await crewRefused("", token, { toolName, input }), JSON.stringify(input));
+		for (const input of [{ pattern: "url", path: "." }, { pattern: "url", path: ".git" }, { pattern: "url" }]) {
+			assert.ok(await asPerson("", token, { toolName: "grep", input }), JSON.stringify(input));
+			assert.ok(await crewRefused("", token, { toolName: "grep", input }), JSON.stringify(input));
 		}
+		// Pi's find tool runs fd, which prints names only (#55 review M2): it runs.
+		assert.deepEqual(await gateWith("", { CREW_ROLE: "worker" }, { tool: { toolName: "find", input: { pattern: "*", path: "." } } }, token), { verdict: undefined, asked: [] });
 		// The .git folder is not read: plain rg, `-u` (no-ignore only), grep's --exclude-dir, a start below the root, ack.
 		for (const c of ["rg url", "rg -u url", "grep -rn --exclude-dir=.git url .", "grep -rn url src"]) assert.equal(isReadOnly(c, token, true), true, c);
 		for (const e of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
@@ -1016,10 +1017,12 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		// A positive glob overrides .gitignore in Pi's grep tool too (a #53 gap): refused.
 		assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: ".", glob: ".env" })));
 		assert.deepEqual(await gateWith("", crew, { tool: grepTool({ pattern: "FAKE", path: ".", glob: "*.ts" }) }, d), { verdict: undefined, asked: [] });
-		// A config file may add `--no-ignore`: with RIPGREP_CONFIG_PATH set, the full listing.
+		// A config file may add `--no-ignore`: with RIPGREP_CONFIG_PATH set, shell rg takes the full listing; `--no-config` and Pi's grep
+		// tool (which runs rg with `--no-config`) do not read it (review M1).
 		process.env.RIPGREP_CONFIG_PATH = join(home, "rgrc");
 		assert.ok(await crewRefused("rg --hidden FAKE", d));
-		assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })));
+		assert.ok(await ranNoCheck("rg --no-config --hidden FAKE", crew, d));
+		assert.deepEqual(await gateWith("", crew, { tool: grepTool({ pattern: "FAKE", path: "." }) }, d), { verdict: undefined, asked: [] });
 		delete process.env.RIPGREP_CONFIG_PATH;
 		// A person session keeps today's rule.
 		assert.ok(await ranNoCheck("rg --hidden FAKE", {}, d));
@@ -1112,7 +1115,7 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		git(renamed, "commit", "-qm", "move");
 		const reach = (c: string, cwd = d, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
 		for (const c of ["git log -p", "git log -p --all", "git show HEAD", "git show HEAD~1", "git diff HEAD~1 HEAD", "git grep FAKE HEAD~1", "git format-patch --stdout -2", "git whatchanged -p"]) assert.equal(reach(c), ".env", c);
-		assert.equal(reach("git log -p", renamed), ".npmrc");
+		assert.ok([".npmrc", "npmrc.bak"].includes(reach("git log -p", renamed) ?? ""), "renamed away (round 1 M4 also names the new path)");
 		for (const c of ["git diff", "git diff --cached", "git grep FAKE", "git log --stat", "git log -p -- src", "git show HEAD -- src", "git log --oneline", "git log -p -- old"]) assert.equal(reach(c), undefined, c);
 		assert.equal(reach("git log -p", d, new RealPaths(0)), "unchecked"); // over the budget: fails closed
 		const clean = repo("history-clean", { "src/a.ts": "x\n" }, ["src/a.ts"]);
@@ -1152,10 +1155,11 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 			assert.ok(await crewRefused("", d, read(path)), path);
 			if (!path.startsWith("@")) assert.ok(await asPerson(`cat ${path}`, d), `cat ${path}`); // the shell rule it matches (`@` is Pi's own prefix)
 		}
-		for (const tool of [grepTool({ pattern: "FAKE", path: ".env" }), { toolName: "find", input: { pattern: "*", path: "sub/.env" } }]) {
-			assert.ok(await asPerson("", d, tool), JSON.stringify(tool));
-			assert.ok(await crewRefused("", d, tool), JSON.stringify(tool));
-		}
+		const tool = grepTool({ pattern: "FAKE", path: ".env" });
+		assert.ok(await asPerson("", d, tool));
+		assert.ok(await crewRefused("", d, tool));
+		// Pi's find tool prints names only (review M2).
+		assert.deepEqual(await gateWith("", crew, { tool: { toolName: "find", input: { pattern: "*", path: "sub/.env" } } }, d), { verdict: undefined, asked: [] });
 		for (const path of [".env.example", "notes.txt"]) for (const env of [{}, crew] as Record<string, string>[]) assert.deepEqual(await gateWith("", env, { tool: read(path) }, d), { verdict: undefined, asked: [] }, path);
 		assert.deepEqual(await gateWith("", {}, { tool: { toolName: "ls", input: { path: ".env" } } }, d), { verdict: undefined, asked: [] });
 	});
@@ -1173,4 +1177,133 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		assert.equal(ro("git diff"), false, "a changed tracked .env");
 		assert.equal(ro("git diff -- src"), true, "the pathspec leaves it out");
 	});
+	const links = process.platform !== "win32";
+	test("round 1 C1: a recursive read that starts inside an ignored folder walks it for clones and bare repositories", () => withHome(async () => {
+		const d = repo("r1-c1", { ".gitignore": "vendor/\nmirrors/\n", "src/a.ts": "url\n" }, [".gitignore", "src/a.ts"]);
+		const x = repo("vendor/x", { "z.ts": "url\n" }, ["z.ts"], d);
+		git(x, "config", "remote.origin.url", "https://u:FAKE@example.invalid/x.git");
+		mkdirSync(join(d, "mirrors", "m"), { recursive: true });
+		git(join(d, "mirrors", "m"), "init", "-q", "--bare");
+		git(join(d, "mirrors", "m"), "config", "remote.origin.url", "https://FAKE@example.invalid/m.git");
+		for (const c of ["grep -rn url vendor", "grep -rn url vendor/", "grep -rn url ./vendor", "rg --hidden url vendor", "grep -rn url mirrors"]) {
+			assert.ok(await asPerson(c, d), c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		assert.ok(await crewRefused("", d, grepTool({ pattern: "url", path: "vendor" })));
+		assert.ok(await ranNoCheck("grep -rn url src", crew, d));
+	}));
+	test("round 1 I1, I2, M4: a credential file added by any commit counts (merge, amended away, another branch, renamed); `git reflog -p` is a history reader", () => withHome(async () => {
+		const reach = (c: string, cwd: string) => recursiveCredentialRead(cwd, shellWords(c), new RealPaths(500));
+		const merged = repo("r1-merge", { "a.ts": "x\n" }, ["a.ts"]);
+		git(merged, "checkout", "-qb", "side");
+		writeFileSync(join(merged, ".env"), "FAKE=1\n");
+		git(merged, "add", "-f", ".env");
+		git(merged, "commit", "-qm", "side");
+		git(merged, "checkout", "-q", "main");
+		git(merged, "merge", "-q", "--no-ff", "--no-commit", "side");
+		git(merged, "rm", "-q", "--cached", ".env");
+		git(merged, "commit", "-qm", "merge");
+		git(merged, "branch", "-qD", "side");
+		rmSync(join(merged, ".env"));
+		assert.equal(reach("git log -p", merged), ".env", "a deletion made in a merge");
+		// A .env that only a merge commit adds (in neither parent), later deleted: only `-m` shows it.
+		const evil = repo("r1-evil", { "a.ts": "x\n" }, ["a.ts"]);
+		git(evil, "checkout", "-qb", "side");
+		writeFileSync(join(evil, "b.ts"), "y\n");
+		git(evil, "add", "b.ts");
+		git(evil, "commit", "-qm", "side");
+		git(evil, "checkout", "-q", "main");
+		git(evil, "merge", "-q", "--no-ff", "--no-commit", "side");
+		writeFileSync(join(evil, ".env"), "FAKE=1\n");
+		git(evil, "add", "-f", ".env");
+		git(evil, "commit", "-qm", "merge");
+		git(evil, "rm", "-q", ".env");
+		git(evil, "commit", "-qm", "drop");
+		assert.equal(reach("git log -p -m", evil), ".env", "added only in a merge commit");
+		const amended = repo("r1-amend", { ".env": "FAKE=1\n", "c.ts": "x\n" }, [".env", "c.ts"]);
+		git(amended, "rm", "-q", "--cached", ".env");
+		git(amended, "commit", "-q", "--amend", "-m", "c");
+		rmSync(join(amended, ".env"));
+		for (const c of ["git log -g -p", "git log --reflog -p", "git log -p -g main", "git reflog -p"]) assert.equal(reach(c, amended), ".env", c);
+		assert.equal(reach("git reflog", amended), undefined);
+		assert.ok(await crewRefused("git reflog -p", amended));
+		const other = repo("r1-branch", { "a.ts": "x\n" }, ["a.ts"]);
+		git(other, "checkout", "-qb", "other");
+		writeFileSync(join(other, ".env"), "FAKE=1\n");
+		git(other, "add", "-f", ".env");
+		git(other, "commit", "-qm", "other");
+		git(other, "checkout", "-q", "main");
+		assert.equal(reach("git log -p other", other), ".env", "on another branch, never deleted");
+		const renamed = repo("r1-rename", { ".npmrc": "FAKE=1\n", "a.ts": "x\n" }, [".npmrc", "a.ts"]);
+		git(renamed, "mv", ".npmrc", "npmrc.bak");
+		git(renamed, "commit", "-qm", "mv");
+		git(renamed, "mv", "npmrc.bak", "old.txt");
+		git(renamed, "commit", "-qm", "mv2");
+		writeFileSync(join(renamed, "old.txt"), "");
+		git(renamed, "commit", "-qam", "empty");
+		for (const c of ["git log -p -- npmrc.bak", "git log -p -- old.txt"]) assert.ok(reach(c, renamed) !== undefined, c);
+		assert.equal(reach("git log -p -- a.ts", renamed), undefined);
+	}));
+	test("round 1 I3: Pi's read tool on a credential file outside the project, or through a link that leads out, is asked about", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const out = join(base, "r1-outside");
+		mkdirSync(out);
+		writeFileSync(join(out, ".env"), "FAKE=1\n");
+		writeFileSync(join(out, "notes.txt"), "x\n");
+		const d = join(base, "r1-i3");
+		mkdirSync(d);
+		symlinkSync(join(out, ".env"), join(d, "envlink"));
+		symlinkSync(join(out, "notes.txt"), join(d, "noteslink"));
+		const read = (path: string) => ({ toolName: "read", input: { path } });
+		for (const path of [join(out, ".env"), "../r1-outside/.env", "envlink", "noteslink"]) {
+			assert.ok(await asPerson("", d, read(path)), path);
+			assert.ok(await crewRefused("", d, read(path)), path);
+		}
+		// A plain file outside the project still runs: Pi loads skills with the read tool from outside the project.
+		for (const env of [{}, crew] as Record<string, string>[]) assert.deepEqual(await gateWith("", env, { tool: read(join(out, "notes.txt")) }, d), { verdict: undefined, asked: [] });
+	}));
+	test("round 1 I4: a write through a dangling link or a link loop is asked about before Jev, as before the redirect change", { skip: !links && "symlinks need admin rights on Windows" }, async () => {
+		const d = join(base, "r1-i4");
+		mkdirSync(join(d, "src"), { recursive: true });
+		writeFileSync(join(d, "src/a.ts"), "a\n");
+		symlinkSync("/nonexistent-r1/x", join(d, "dangle"));
+		symlinkSync("loop2", join(d, "loop1"));
+		symlinkSync("loop1", join(d, "loop2"));
+		for (const c of ["echo x > dangle", "echo x >> loop1", "sed s/a/b/ src/a.ts > dangle"]) {
+			assert.ok(await asPerson(c, d), c);
+			const { verdict, asked } = await gateWith(c, crew, { rating: 0 }, d); // as on main: after the grants (step 6b), never Jev
+			assert.ok(verdict?.block === true && !asked.length, c);
+		}
+	});
+	test("round 1 I5: an .ignore or .rgignore above the repository voids the rg skip", () => withHome(async () => {
+		for (const [name, up] of [[".ignore", 1], [".rgignore", 2]] as [string, number][]) {
+			const top = join(base, `r1-i5-${up}`);
+			const d = repo(join(...Array(up).fill("x"), "proj"), { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"], top);
+			writeFileSync(join(top, name), "!.env\n");
+			assert.ok(await crewRefused("rg --hidden FAKE", d), name);
+			assert.ok(await crewRefused("rg FAKE .", d), `${name}: plain rg`);
+			assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), `${name}: Pi grep`);
+		}
+	}));
+	test("round 1 I6: a large ignored folder (only folders count) does not ask a person or stop crew `rg --hidden`", () => withHome(async () => {
+		const d = repo("r1-i6", { ".gitignore": ".venv/\n", "src/a.ts": "foo\n" }, [".gitignore", "src/a.ts"]);
+		git(d, "config", "remote.origin.url", "https://example.invalid/r.git");
+		mkdirSync(join(d, ".venv"));
+		for (let i = 0; i < WALK_ENTRIES + 500; i++) writeFileSync(join(d, ".venv", `f${i}`), "");
+		for (const c of ["grep -rn foo .", "rg --hidden foo"]) assert.ok(await ranNoCheck(c, {}, d), c);
+		assert.deepEqual(await gateWith("", {}, { tool: grepTool({ pattern: "foo", path: "." }) }, d), { verdict: undefined, asked: [] });
+		assert.ok(await ranNoCheck("rg --hidden foo", crew, d));
+		rmSync(join(d, ".venv"), { recursive: true, force: true });
+	}));
+	test("round 1 M2, M5, M6: rg -g '!.git' skips .git; a custom rg type outside git; NTFS ::$DATA", () => withHome(async () => {
+		const token = repo("r1-m2", { "a.ts": "url\n" }, ["a.ts"]);
+		git(token, "config", "remote.origin.url", "https://FAKE@example.invalid/r.git");
+		assert.ok(await ranNoCheck("rg --hidden -g '!.git' url", {}, token));
+		assert.ok(await asPerson("rg --hidden -g '!src' url", token));
+		const plainDir = join(base, "r1-m5");
+		mkdirSync(plainDir);
+		writeFileSync(join(plainDir, ".env"), "FAKE=1\n");
+		assert.ok(await crewRefused("rg --type-add c:.env -tc FAKE", plainDir));
+		assert.ok(await ranNoCheck("rg -t ts FAKE", crew, plainDir));
+		assert.ok(await crewRefused("", plainDir, { toolName: "read", input: { path: ".env::$DATA" } }));
+	}));
 });

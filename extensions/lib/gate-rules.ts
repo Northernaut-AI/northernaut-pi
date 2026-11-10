@@ -124,7 +124,7 @@ export function readsFileOperands(words: string[], platform: NodeJS.Platform = p
 }
 
 /** A credential file by its last path segment: `.env`, `.env.<anything>`, `.envrc` (direnv) or `.npmrc`, in any case; not `process.env` or `foo.env`. */
-const isCredentialName = (rel: string) => /^(\.env(\..*)?|\.envrc|\.npmrc)$/i.test((rel.split("/").pop() ?? "").replace(/[. ]+$/, "") || ".");
+const isCredentialName = (rel: string) => /^(\.env(\..*)?|\.envrc|\.npmrc)$/i.test((rel.split("/").pop() ?? "").replace(/::?\$data$/i, "").replace(/[. ]+$/, "") || "."); // `::$DATA`: NTFS's default stream
 
 /**
  * A reader's file operands: every word after the command (after `git show` or `git diff`) but, for `grep` and `rg`, the search pattern, which is the first word that is
@@ -339,12 +339,12 @@ function gitRoot(dir: string): string | undefined {
 }
 
 /** git on repository `root`, `.git` and work tree given explicitly (GIT_DIR and GIT_WORK_TREE removed), with no fsmonitor, no hooks and a 5 s timeout. */
-function gitIn(root: string, cwd: string, args: string[]): string {
+function gitIn(root: string, cwd: string, args: string[], timeout = 5000): string {
 	const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
 	delete env.GIT_DIR;
 	delete env.GIT_WORK_TREE;
 	return execFileSync("git", [`--git-dir=${join(root, ".git")}`, `--work-tree=${root}`, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
-		cwd, timeout: 5000, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], env,
+		cwd, timeout, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], env,
 	}).toString("utf8");
 }
 /**
@@ -365,6 +365,12 @@ function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 			return false;
 		}
 		if (dir === root || dirname(dir) === dir) break;
+	}
+	// rg reads `.ignore` and `.rgignore` in every folder above the repository too, up to the file-system root (review I5).
+	for (let dir = dirname(root); dir !== root; dir = dirname(dir)) {
+		const names = fsr.names(dir);
+		if (!names || names.includes(".ignore") || names.includes(".rgignore")) return false;
+		if (dirname(dir) === dir) break;
 	}
 	if (!lstatSafe(join(root, ".git"))?.isDirectory() || process.env.GIT_CONFIG_GLOBAL) return false; // rg reads ~/.gitconfig, not that file
 	// One call over every scope git reads (system, global, local, worktree, command; GIT_CONFIG_NOSYSTEM and GIT_CONFIG_SYSTEM as git
@@ -403,9 +409,10 @@ const CREDENTIAL_SAMPLES = [".env", ".env.local", ".envrc", ".npmrc"];
  * not seen. `unchecked` past 64 folders up.
  */
 function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | undefined {
-	for (let dir = top, n = 0; n < 64; n++) {
+	for (let dir = top, n = 0, above = false; n < 64; n++) {
 		const names = fsr.names(dir) ?? [];
-		for (const f of names.filter((x) => IGNORE_FILES.has(x))) {
+		// Above the git root rg still reads `.ignore` and `.rgignore` (review I5), not `.gitignore`.
+		for (const f of names.filter((x) => IGNORE_FILES.has(x) && !(above && x === ".gitignore"))) {
 			let text: string | undefined;
 			try {
 				text = readFileSync(join(dir, f), "utf8").slice(0, 65_536);
@@ -416,7 +423,8 @@ function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | unde
 			if (lets.some((g) => CREDENTIAL_SAMPLES.some((c) => globMatcher(g, true).test(c)))) return `${relative(cwd, join(dir, f)).replace(/\\/g, "/")} (lets in a credential file)`;
 		}
 		const up = dirname(dir);
-		if (names.includes(".git") || up === dir) return undefined;
+		if (up === dir) return undefined;
+		above ||= names.includes(".git");
 		dir = up;
 	}
 	return "unchecked";
@@ -493,12 +501,13 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 		skipDir = (base) => WALK_SKIP.has(base) || dirs.some((g) => fnmatch(g, base));
 	} else if (name === "rg") {
 		const all = has("-.", "-u") || raw.some((w) => w.startsWith("--no-ignore")) || ["--hidden", "--unrestricted", "--no-ignore"].some((f) => hasLong("rg", raw, f)); // `-u` is `--no-ignore`, `-uu` adds `--hidden`
-		const globs = args.opts.filter(([n, v]) => ["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!"))
+		// A custom type (`--type-add c:.env -tc`) selects files as a glob does, and beats the hidden-file rule outside git (review M5).
+		const globs = args.opts.filter(([n, v]) => (["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!")) || n === "--type-add").map(([n, v]) => [n, n === "--type-add" ? "{" : v] as const)
 			.map(([, v]) => (/[{}\\]/.test(v) ? { test: () => true } : globMatcher(v, true))); // braces and escapes are not read: such a glob may match anything
 		plain = !all && !globs.length;
 		ignores = plain;
 		// A positive glob overrides every ignore rule, and a config file (RIPGREP_CONFIG_PATH) may add `--no-ignore` (#56).
-		rgIgnores = !plain && !globs.length && keepsIgnores && !process.env.RIPGREP_CONFIG_PATH && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore"))
+		rgIgnores = !plain && !globs.length && keepsIgnores && (!process.env.RIPGREP_CONFIG_PATH || hasLong("rg", raw, "--no-config")) && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore"))
 			&& !["--no-ignore", "--unrestricted"].some((f) => hasLong("rg", raw, f));
 		if (globs.length) reads = (rel, base) => globs.some((g) => g.test(base) || g.test(rel));
 	} else if (name === "ag") {
@@ -537,6 +546,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 					if (parts.some((x) => WALK_SKIP.has(x)) || parts.slice(0, -1).some(skipDir)) continue;
 					if (rel.endsWith("/")) {
 						if (skipDir(parts.at(-1) ?? "")) continue;
+						if (open && !open.has(rel) && root && rgSkipsIgnored(root, join(top, rel), fsr)) continue; // rg never enters it (review I6)
 						queue.push(join(top, rel));
 						if (open && !open.has(rel)) ignoredDirs.push(join(top, rel));
 					} else if (hit(join(top, ...parts.slice(0, -1)), parts.at(-1) ?? "", rel) && !skipped(rel, join(top, rel))) return relative(cwd, join(top, rel)).replace(/\\/g, "/");
@@ -582,8 +592,28 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	return undefined;
 }
 
+/**
+ * The credential files (not templates) that `git log --name-status -z` output names as added, and the names each was renamed to (a
+ * rename chain is followed), so `git log -p -- npmrc.bak` after `git mv .npmrc npmrc.bak` counts (review M4).
+ */
+function historyCredentials(out: string): string[] {
+	const t = out.split("\0").filter(Boolean);
+	const found = new Set<string>();
+	const renames: [string, string][] = [];
+	for (let i = 0; i < t.length; i++) {
+		if (/^[RC]\d*$/.test(t[i])) renames.push([t[++i] ?? "", t[++i] ?? ""]);
+		else if (t[i] === "A" && isCredentialName(t[i + 1] ?? "") && !ENV_TEMPLATES.has(basename(t[i + 1]).toLowerCase())) found.add(t[++i]);
+		else if (/^[A-Z]$/.test(t[i])) i++;
+	}
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const [from, to] of renames) if ((found.has(from) || (isCredentialName(from) && !ENV_TEMPLATES.has(basename(from).toLowerCase()))) && !found.has(to)) (found.add(to), (grew = true));
+	}
+	return [...found];
+}
+
 /** git subcommands that print file contents from the index or history, and `grep`, which reads tracked files (#53). */
-const GIT_HISTORY = new Set(["diff", "diff-tree", "diff-index", "diff-files", "show", "log", "whatchanged", "format-patch", "stash", "cat-file", "grep"]);
+const GIT_HISTORY = new Set(["diff", "diff-tree", "diff-index", "diff-files", "show", "log", "whatchanged", "format-patch", "stash", "cat-file", "grep", "reflog"]);
 /** Options that print no file content (#53 review C1): names, counts, graph, format, revision limits. Any other option counts as content. */
 const GIT_NO_CONTENT = /^(--oneline|--stat(=.*)?|--numstat|--shortstat|--dirstat(=.*)?|--name-only|--name-status|--raw|--summary|--compact-summary|-s|--no-patch|--quiet|--exit-code|--graph|--decorate(=.*)?|--no-decorate|--abbrev(-commit|=\d+)?|--no-abbrev(-commit)?|--all|--branches(=.*)?|--tags(=.*)?|--remotes(=.*)?|--reverse|--first-parent|--no-merges|--merges|--topo-order|--date-order|--author-date-order|--date=.*|--relative-date|--colou?r(=.*)?|--no-colou?r|--(pretty|format)(=.*)?|-n\d+|-\d+|--max-count=\d+|--skip=\d+|--(since|after|until|before|author|committer|grep)=.*|--cached|--staged|--no-renames|--no-ext-diff|--no-textconv|--parents|--children|--left-right|--boundary|--mailmap|--use-mailmap|--follow|-z|-r|-t|--root)$/;
 /** Of those, the ones whose value is the next word. */
@@ -696,8 +726,7 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 		let gone: string[] | undefined;
 		try {
 			fsr.count();
-			gone = gitIn(root, root, ["-c", "log.showSignature=false", "log", "--all", "--no-renames", "--diff-filter=D", "--name-only", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff"])
-				.split("\0").filter((f) => isCredentialName(f) && !ENV_TEMPLATES.has(basename(f).toLowerCase()));
+			gone = historyCredentials(gitIn(root, root, ["-c", "log.showSignature=false", "log", "--all", "--reflog", "-m", "--diff-filter=AR", "--name-status", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff"], 30_000));
 		} catch {
 			gone = undefined;
 		}
@@ -707,7 +736,7 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (!deleted) return "unchecked";
 	let hits = [...files, ...deleted].filter((f) => {
 		const lower = f.toLowerCase();
-		const listed = f.endsWith("/") || (isCredentialName(f) && !isEnvTemplate(root, f, true));
+		const listed = f.endsWith("/") || (isCredentialName(f) && !isEnvTemplate(root, f, true)) || deleted.includes(f); // history names are credential files already
 		return listed && (!norm || norm.some((s) => s === "" || lower === s || lower.startsWith(`${s}/`) || (f.endsWith("/") && s.startsWith(lower))));
 	});
 	// A plain `git diff` or `git diff --cached` prints only what changed: one more git call, if the budget allows it.
@@ -1309,7 +1338,7 @@ const SEARCH_OPTS: Record<string, { flags: string; values: string; long: string[
 		bools: ["--recursive", "--dereference-recursive", "--line-number", "--ignore-case", "--invert-match", "--word-regexp", "--line-regexp", "--count", "--files-with-matches", "--files-without-match", "--only-matching", "--quiet", "--silent", "--no-messages", "--with-filename", "--no-filename", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--text", "--null", "--color", "--colour"] },
 	rg: { flags: "abcFHIiLlNnoPpqSsUuvwxz0.", values: "efgtTmABCMjErd", programs: ["--pre", "--pre-glob", "--hostname-bin"],
 		long: ["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--max-count", "--after-context", "--before-context", "--context", "--max-columns", "--threads", "--encoding", "--replace", "--max-depth", "--max-filesize", "--ignore-file", "--sort", "--sortr", "--color", "--colors", "--engine"],
-		bools: ["--hidden", "--no-ignore", "--follow", "--files-with-matches", "--count", "--count-matches", "--fixed-strings", "--ignore-case", "--smart-case", "--case-sensitive", "--line-number", "--no-line-number", "--only-matching", "--json", "--vimgrep", "--heading", "--no-heading", "--word-regexp", "--line-regexp", "--invert-match", "--multiline", "--pcre2", "--text", "--null", "--unrestricted", "--no-messages", "--quiet", "--column", "--with-filename", "--no-filename", "--trim", "--stats"] },
+		bools: ["--hidden", "--no-ignore", "--follow", "--files-with-matches", "--count", "--count-matches", "--fixed-strings", "--ignore-case", "--smart-case", "--case-sensitive", "--line-number", "--no-line-number", "--only-matching", "--json", "--vimgrep", "--heading", "--no-heading", "--word-regexp", "--line-regexp", "--invert-match", "--multiline", "--pcre2", "--text", "--null", "--unrestricted", "--no-messages", "--quiet", "--column", "--with-filename", "--no-filename", "--trim", "--stats", "--no-config"] },
 	ag: { flags: "acfHiLlQsSUuvwtz0", values: "ABCGgmp", programs: ["--pager"],
 		long: ["--after", "--before", "--context", "--file-search-regex", "--ignore", "--ignore-dir", "--max-count", "--depth", "--path-to-ignore"],
 		bools: ["--hidden", "--literal", "--case-sensitive", "--ignore-case", "--smart-case", "--count", "--files-with-matches", "--follow", "--unrestricted", "--word-regexp", "--nocolor", "--noheading", "--nogroup", "--column", "--vimgrep", "--silent", "--stats", "--all-text", "--invert-match"] },
@@ -2597,7 +2626,8 @@ function gitDirWalkStarts(words: string[]): string[] {
 	const n = (o: string) => sa.opts.filter(([x]) => x === o).length;
 	const walks = sa.unknown || (name === "grep" ? !sa.opts.some(([x, v]) => x === "--exclude-dir" && fnmatch(v, ".git"))
 		: name === "ag" ? n("-u") > 0 || ["--hidden", "--unrestricted"].some((f) => hasLong("ag", raw, f))
-		: n("-.") > 0 || n("-u") > 1 || ["--hidden", "--unrestricted"].some((f) => hasLong("rg", raw, f)) || sa.opts.some(([x, v]) => ["-g", "--glob", "--iglob"].includes(x) && !v.startsWith("!")));
+		: n("-.") > 0 || n("-u") > 1 || ["--hidden", "--unrestricted"].some((f) => hasLong("rg", raw, f)) || sa.opts.some(([x, v]) => ["-g", "--glob", "--iglob"].includes(x) && !v.startsWith("!")))
+		&& !(name === "rg" && sa.opts.some(([x, v]) => ["-g", "--glob", "--iglob"].includes(x) && /^!(\*\*\/)?\.git(\/(\*\*)?)?$/.test(v))); // `-g '!.git'` skips it (review M2)
 	const starts = sa.unknown ? [...sa.operands, "."] : sa.given ? sa.operands : sa.operands.slice(1);
 	return walks ? (starts.length ? starts : ["."]) : [];
 }
@@ -2618,7 +2648,8 @@ function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: {
 		} catch {
 			ents = []; // not a folder, gone or unreadable: the reader reads nothing there either
 		}
-		if ((budget.left -= ents.length + 1) < 0) throw new Error("too large to check");
+		// Only a folder can hold a `.git`: files do not count (review I6), so a large ignored `.venv` stays within the budget.
+		if ((budget.left -= ents.filter((e) => e.isDirectory()).length + 1) < 0) throw new Error("too large to check");
 		return ents;
 	};
 	// A git folder's own config, then its `modules/` (a module name may hold `/`, so a folder that is no git folder is walked).
@@ -2653,7 +2684,8 @@ function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: {
 			else if (parts.at(-1) === ".git" && lstatSafe(abs)?.isDirectory()) addGitDir(abs); // a submodule's own .git folder
 			else if (parts.at(-1) === "config" && isGitDir(dirname(abs))) configs.add(abs); // an untracked bare repository
 		}
-		if (listed) continue;
+		// From inside an ignored folder git lists only `./`: that folder is walked (review C1).
+		if (listed && !listed.some((rel) => join(dir, rel.replace(/\/$/, "")) === dir)) continue;
 		for (const e of list(dir)) {
 			if (e.name === "node_modules" || e.name === ".git") continue;
 			if (e.isDirectory()) queue.push(join(dir, e.name));
@@ -2782,8 +2814,8 @@ export function homeCredentialPaths(command: string, cwd?: string): string[] {
 /**
  * For Pi's `read`, `grep`, `find` and `ls` tools (#53 review C4): a `path` (Pi's `~` and `@` rules, through links) that is a credential
  * file in the project as `cat` counts one (`read`, and `grep`/`find` on the file itself, #55 follow-up), or in the home folder (`isHomeCredentialPath`; for `grep` and `find` also a folder above one), or a git config file whose URLs hold a
- * token (`gitConfigReads`: for `read` the file; for `grep` and `find`, which run `rg --hidden` and `fd --hidden`, also a start in such a
- * repository, review R4). For a `crew` role, also a `grep` that reaches a credential file in the project (`recursiveCredentialRead` as
+ * token (`gitConfigReads`: for `read` the file; for `grep`, which runs `rg --hidden`, also a start in such a repository, review R4;
+ * `find` runs `fd`, which prints names, so only the home rule applies to it, #55 review M2). For a `crew` role, also a `grep` that reaches a credential file in the project (`recursiveCredentialRead` as
  * `rg --hidden`, which obeys .gitignore: an ignored `.env` is not read, #48 and re-review N2). The gate asks: a person decides, a crew role is refused.
  */
 export function toolReadsCredential(cwd: string, tool: string, input: Record<string, unknown>, fsr = new RealPaths(), crew = false): string | undefined {
@@ -2793,15 +2825,19 @@ export function toolReadsCredential(cwd: string, tool: string, input: Record<str
 	const real = fsr.real(resolve(cwd, piPath(raw)));
 	if (isHomeCredentialPath(cwd, raw, folder) || isHomeCredentialPath(undefined, real, folder)) return `${raw} (a credential file in the home folder)`;
 	if (tool === "ls") return undefined;
-	// A project credential file (`.env`, `.env.production`, through a link; not a template) as `cat` reads it (`readerLinkHits`, #55 follow-up).
+	// Pi's `find` runs `fd`, which prints names, not content (review M2): only the home rule above applies to it.
+	if (tool === "find") return undefined;
+	// A credential file (`.env`, `.env.production`; not a template) as `cat` reads it, through a link (`readerLinkHits`, #55 follow-up), also
+	// outside the project, given or real (review I3), and a link in the project that leads out of it.
 	if (tool === "read" || !fsr.entries(real)) {
-		const hit = readerLinkHits(cwd, ["cat", piPath(raw)], fsr).find((h) => / \((a credential file|too large to check)\)$/.test(h));
+		const hit = readerLinkHits(cwd, ["cat", piPath(raw)], fsr).find((h) => / \((a credential file|too large to check|a link that leads outside the project)\)$/.test(h));
 		if (hit) return hit;
+		if (candidatePaths(cwd, raw, fsr).some((c) => c.outside && isCredentialName(c.rel))) return `${raw} (a credential file outside the project)`;
 	}
-	const config = gitConfigReads(cwd, folder ? ["rg", "--hidden", "-e", "x", raw] : ["read", raw], fsr);
+	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", "-e", "x", raw] : ["read", raw], fsr);
 	if (config || !crew || tool !== "grep") return config;
 	const glob = typeof input.glob === "string" ? ["--glob", input.glob] : [];
-	return recursiveCredentialRead(cwd, ["rg", "--hidden", ...glob, "-e", String(input.pattern ?? ""), piPath(raw)], fsr, undefined, false, true);
+	return recursiveCredentialRead(cwd, ["rg", "--hidden", "--no-config", ...glob, "-e", String(input.pattern ?? ""), piPath(raw)], fsr, undefined, false, true);
 }
 
 /**
