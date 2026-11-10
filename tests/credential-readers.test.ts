@@ -2496,3 +2496,42 @@ describe("#79 fix round 1, group 4: a script a shell runs gets the dotfile, glob
 		for (const c of ["bash -c 'cat src/*'", "sh -c 'ls src'", "bash -O dotglob -c 'cat src/*'", "bash -c 'cat *'"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
 	});
 });
+
+describe("#79 fix round 1, group 5: a blob relabelled by a tree, a note or the index is no path (C5, I5)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79e-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	// A repository whose `.env` blob is dangling: added with `git add -f`, then removed from the index.
+	const dangling = () => {
+		const r = fixRepo(base, `r${n++}`, { "src/a.ts": "FAKE\n", ".env": "FAKE=1\n" }, ["src/a.ts"]);
+		r.git("add", "-f", ".env");
+		const x = r.git("rev-parse", ":.env").trim();
+		r.git("rm", "-q", "--cached", ".env");
+		return { ...r, x };
+	};
+	const asked = async (c: string, d: string) => (await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block === true;
+	test("C5: `<tree>:<path>` of a tree no commit holds is refused for crew, by hash and by tag", async () => {
+		const { d, git, x } = dangling();
+		const tree = execFileSync("git", ["mktree"], { cwd: d, input: `100644 blob ${x}\tnotes.txt\n` }).toString().trim();
+		git("tag", "tt", tree);
+		for (const c of [`git show ${tree}:notes.txt`, "git show tt:notes.txt", `git cat-file -p ${tree}:notes.txt`, "git cat-file -p tt:notes.txt"]) {
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git show HEAD:src/a.ts", "git show HEAD~0:src/a.ts"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
+	test("I5: a blob labelled by a note or the index counts as no path: its read is refused", async () => {
+		const { d, git, x } = dangling();
+		git("notes", "add", "-C", x, "HEAD");
+		assert.ok(await crewRefused(`git show ${x}`, d));
+		for (const c of ["git show HEAD", "git log -1"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
+	test("I5: the commands that label a blob are refused for crew and asked for a person", async () => {
+		const { d, x } = dangling();
+		for (const c of [`git notes add -C ${x} HEAD`, `git notes add -c ${x} HEAD`, `git notes add --reuse-message=${x} HEAD`, `git update-index --add --cacheinfo 100644,${x},notes.txt`, `git update-index --index-info`, `git mktree`, `git read-tree HEAD`, `git hash-object -w .env`, `git hash-object -tw x`, `timeout 5 git mktree`, `bash -c 'git mktree'`, `git -C . mktree`]) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.ok(await asked(c, d), c);
+		}
+		for (const c of ["git notes list", "git notes show HEAD", "git status", "git hash-object src/a.ts", "git update-index --refresh"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict?.block === true, false, c);
+	});
+});

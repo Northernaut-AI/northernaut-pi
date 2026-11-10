@@ -868,7 +868,10 @@ function namedObjects(root: string, words: string[], fsr: RealPaths, listsTrees 
 		const atPath = (oid: string) => {
 			if (!fsr.gitLists.has(`${root}\0pathobjects`)) {
 				fsr.count();
-				const commits = gitIn(root, root, ["rev-list", "--all", "--reflog"], 30_000);
+				// A notes commit's tree holds any blob under a name of its own (`git notes add -C <blob>`), so notes are no path (#79 review I5).
+				const notes = gitIn(root, root, ["for-each-ref", "--format=%(refname)", "refs/notes/"]).split("\n").filter(Boolean);
+				const skip = new Set(notes.flatMap((n) => [...gitIn(root, root, ["rev-list", n], 30_000).split("\n"), ...gitIn(root, root, ["reflog", "show", "--format=%H", n], 30_000).split("\n")]));
+				const commits = gitIn(root, root, ["rev-list", "--all", "--reflog"], 30_000).split("\n").filter((c) => !skip.has(c)).join("\n");
 				fsr.gitLists.set(`${root}\0pathobjects`, gitIn(root, root, ["rev-list", "--objects", "--no-object-names", "--indexed-objects", "--stdin"], 30_000, commits).split("\n"));
 			}
 			pathListed ??= new Set(fsr.gitLists.get(`${root}\0pathobjects`));
@@ -951,7 +954,11 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (sub === "bundle") ops = ops.slice(2); // `bundle create <file> <revs>`
 	if (sub === "show" || sub === "cat-file") {
 		const blobs = ops.filter((o) => blobPath(o) !== undefined);
-		if (!unclear && blobs.length && blobs.length === ops.length) return undefined; // only blobs that are no credential file
+		// Only blobs that are no credential file; but a `<tree>:<path>` whose tree no commit holds can relabel a dangling `.env` blob (#79 review C5).
+		if (!unclear && blobs.length && blobs.length === ops.length) {
+			const named = namedObjects(root, blobs, fsr, true);
+			return named ? named.stray : "unchecked";
+		}
 		ops = ops.filter((o) => blobPath(o) === undefined);
 	}
 	// After a `cd` the words are read from another folder (#53 review R10), and an unclear object ignores them: no pathspec leaves anything out.
@@ -3233,6 +3240,22 @@ function globLetsInSkipped(globs: { glob: string; ignoreCase: boolean }[]): stri
  * C5), or that reads the `.git` folders below its start (`gitDirWalkStarts`, review R4) when a git config file there holds one: of every
  * repository at any depth, submodule configs under `.git/modules/` too (`gitConfigsBelow`, #55). Over a budget, a hit (fails closed).
  */
+/**
+ * Whether a git command can label a blob it names as a path of its own (#79 review I5): `mktree`, `read-tree`, `fast-import`, `update-index
+ * --cacheinfo|--index-info`, `notes add -C|-c`, `hash-object -w`. A dangling `.env` blob so labelled counts as held at that path, and a read
+ * of it passes the object checks, so the gate refuses these for crew and asks a person.
+ */
+export function relabelsObjects(words: string[]): boolean {
+	const ci = commandIndex(words);
+	if (commandName(words[ci] ?? "") !== "git") return false;
+	const gi = subcommand(words, ci + 1, GIT_VALUE_OPTS);
+	const [sub, args] = [words[gi], words.slice(gi + 1)];
+	if (sub === "mktree" || sub === "read-tree" || sub === "fast-import") return true;
+	if (sub === "update-index") return args.some((a) => /^--(ca|index-i)/.test(a));
+	if (sub === "notes") return args.some((a) => /^-[A-Za-z]*[Cc]|^--re(u|e)/.test(a));
+	return sub === "hash-object" && args.some((a) => /^-[A-Za-z]*w|^--w/.test(a));
+}
+
 export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths()): string | undefined {
 	try {
 		const home = homedir();
