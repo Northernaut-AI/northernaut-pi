@@ -1828,6 +1828,13 @@ describe("rarer gate gaps (#65, #66)", () => {
 		writeFileSync(join(d, "notes.txt"), "n\n");
 		git(d, "add", "notes.txt");
 		assert.equal(reach(`git show ${git(d, "rev-parse", ":notes.txt").trim()}`, d), undefined);
+		// A `rev:path` or `rev^{tree}` word of a reachable commit needs no object list: three git calls (history, types, named history), not four.
+		const cheap = new RealPaths(500);
+		cheap.calls = cheap.budget - 3;
+		assert.equal(reach("git diff HEAD HEAD:a.ts", d, cheap), undefined);
+		const dear = new RealPaths(500);
+		dear.calls = dear.budget - 3;
+		assert.equal(reach(`git diff HEAD ${mainBlob}`, d, dear), "unchecked", "a bare hash needs the object list: a fourth call");
 		// Objects are listed once per tool call, within the budget; over it the word counts.
 		const spent = new RealPaths(500);
 		spent.calls = spent.budget;

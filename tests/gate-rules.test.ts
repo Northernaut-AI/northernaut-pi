@@ -82,6 +82,8 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	symlinkSync(out, join(proj, "link"), "junction");
 	symlinkSync(out, join(proj, "sub", "inner"), "junction");
 	symlinkSync(proj, join(proj, "root-link"), "junction");
+	const above = join(out, "above"); // a link to the project's parent folder: it reaches the project as above/<name>
+	symlinkSync(dirname(proj), above, "junction");
 	const slash = proj.replace(/\\/g, "/");
 	for (const cmd of ["cd . && cat package.json", "ls && head -5 package.json | wc -l", "git status; git diff --stat", `cd "${slash}" && ls && cat package.json`, `cd '${slash}' && git status`, `cd '${proj}' && git status`, "cd ./ && ls", "cd '.' && ls",
 		"node --version 2>&1 | head -1", "git log 2>/dev/null | head", "git log 2> /dev/null", "cat README.md | grep -i set", "git status || git log", "ls ; ls", "echo 'a && b' && ls", "echo '$(rm x) `rm y` > z' | cat", "grep 'a|b' x", "echo \"a && b\" && ls", "echo \"a; b | c > d\" && ls", "cat a >/dev/null", "git log > /dev/null 2>&1"]) {
@@ -111,8 +113,6 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	});
 	test("#64: an absolute path whose real path is the project root (a link here, an 8.3 name on Windows) is the root; only on the OS the gate runs on", () => {
 		// The project reached through a link above it (a link to its parent folder): another spelling of the same folder.
-		const above = join(out, "above");
-		symlinkSync(dirname(proj), above, "junction");
 		const link = join(above, basename(proj));
 		assert.equal(isReadOnly(`cd '${link}' && git status`, proj, true), true);
 		assert.equal(isReadOnly(`cd "${proj}/" && git status`, proj, true), true, "a trailing slash names the same folder");
