@@ -1809,14 +1809,17 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 			hits.add(`${w} (built from a variable, cannot be checked)`);
 			return;
 		}
-		if (!/[./\\]/.test(w)) return;
-		if (/[*?[]/.test(w)) {
+		const glob = /[*?[]/.test(w);
+		// A bare `*` names no path, unless the shell matches dotfiles (`bash -O dotglob -c 'cat *'`): then it reaches a `.env` (#75 review C3).
+		if (!/[./\\]/.test(w) && !(glob && !fsr.skipDotfiles)) return;
+		if (glob) {
 			let matches: string[] = [];
 			try {
-				matches = crew ? globPaths(cwd, w, fsr) : globSync(w, { cwd });
+				matches = crew || !fsr.skipDotfiles ? globPaths(cwd, w, fsr) : globSync(w, { cwd });
 			} catch (e) {
-				// A crew glob with too many matches, or over the budget, cannot be checked: the gate turns this into an ask.
+				// A glob with too many matches, or over the budget, cannot be checked: the gate turns this into an ask.
 				if (crew) throw e;
+				if (!fsr.skipDotfiles) hits.add(`${w} (matches too many paths to check)`);
 				matches = [];
 			}
 			for (const m of matches.length ? matches : [w.replace(/[*?]/g, "x")]) {
@@ -2148,18 +2151,19 @@ function shellScripts(words: string[]): string[] | undefined {
  * `segments` with the segments of each script a command runs (`shellScripts`: `bash -c`, `eval`, `env -S`, a git alias...) put right after it,
  * nested scripts too, so every recursive-reader, history and glob check also reads the inner command (#72). Undefined when that cannot be
  * done (fails closed): a script that cannot be read (PowerShell's `-EncodedCommand`), nesting past `MAX_OUTBOUND_DEPTH`, or an inner command
- * word built by the shell (`$cmd`, a backtick).
+ * word built by the shell (`$cmd`, a backtick). `texts` collects the text of every script found, for the path scans (#75 review C3).
  */
-export function withNested(segments: string[][], depth = 0): string[][] | undefined {
+export function withNested(segments: string[][], depth = 0, texts: string[] = []): string[][] | undefined {
 	const out: string[][] = [];
 	for (const words of segments) {
 		out.push(words);
 		const scripts = shellScripts(words);
 		if (!scripts || (scripts.length && depth >= MAX_OUTBOUND_DEPTH)) return undefined;
 		for (const script of scripts) {
+			texts.push(script);
 			const inner = shellSegments(script, false);
 			if (inner.some((w) => /[$`]/.test(w[commandIndex(w)] ?? ""))) return undefined;
-			const nested = withNested(inner, depth + 1);
+			const nested = withNested(inner, depth + 1, texts);
 			if (!nested) return undefined;
 			out.push(...nested);
 		}

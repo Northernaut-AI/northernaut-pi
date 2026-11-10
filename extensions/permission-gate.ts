@@ -97,12 +97,16 @@ export default function (pi: ExtensionAPI) {
 			try {
 				const bash = event.toolName === "bash";
 				fsr.skipDotfiles = bash && piShells(ctx.cwd).every((shell) => bashSkipsDotfiles(command, shell)); // Pi's shell settings decide too, a project file only to be stricter (#75); bash's `*` matches no dotfile (#66)
-				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
+				// A script a command runs (`bash -c`, `zsh -c`) is scanned as its own command, under the same dotfile rule: the whole command's, so its `-O dotglob` or `-o globdots` counts (#75 review C3).
+				const scripts: string[] = [];
+				withNested(shellSegments(command, false), 0, scripts);
+				const scan = <T>(run: (text: string) => T[]): T[] => scripts.flatMap(run);
+				outside = role ? [...outsidePathsInCommand(ctx.cwd, command, fsr, bash), ...scan((t) => outsidePathsInCommand(ctx.cwd, t, fsr, bash))] : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr, !!role);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
 				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (readsFileOperands(w, process.platform) ? readerLinkHits(ctx.cwd, w, fsr) : []));
 				// A credential file in the home folder (`~/.git-credentials`), in every session (#53).
-				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked, ...homeCredentialPaths(command, ctx.cwd)])];
+				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...scan((t) => tier2PathsInCommand(ctx.cwd, t, extraTier2, !!role, fsr, bash)), ...linked, ...homeCredentialPaths(command, ctx.cwd)])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
 			}

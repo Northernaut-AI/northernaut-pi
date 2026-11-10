@@ -2478,3 +2478,21 @@ describe("#79 fix round 1, group 3: the dotfile rule holds only for a command th
 		}
 	});
 });
+
+describe("#79 fix round 1, group 4: a script a shell runs gets the dotfile, glob and path scan (C3)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79d-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	const d = fixRepo(base, "r", { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n" }, ["src/a.ts"]).d;
+	const FORMS = ["bash -O dotglob -c 'cat *'", "bash -eO dot''glob -c 'cat *'", "zsh -c 'cat *(D)'", "zsh -o globdots -c 'cat *'", "bash -c 'cat .e*'", "sh -c 'cat .*'", "sh -c \"sh -c 'cat .e*'\"", "bash -O dotglob -c 'cat ./*'"];
+	test("crew is refused, a person is asked, for each form", async () => {
+		for (const c of FORMS) {
+			assert.ok(await crewRefused(c, d), c);
+			const person = await gateWith(c, {}, { ui: "No", rating: 0 }, d);
+			assert.equal(person.verdict?.block, true, c);
+		}
+	});
+	test("a script that names no dotfile still runs", async () => {
+		for (const c of ["bash -c 'cat src/*'", "sh -c 'ls src'", "bash -O dotglob -c 'cat src/*'", "bash -c 'cat *'"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
+	});
+});
