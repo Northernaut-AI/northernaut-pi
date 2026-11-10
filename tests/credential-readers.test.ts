@@ -1426,3 +1426,55 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		assert.equal(recursiveEnvironReader("/", shellWords("grep -r KEY -- -d/../proc")), "environ");
 	});
 });
+
+describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-cred-58-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "ignore" });
+	const repo = (name: string, files: Record<string, string>, track: string[], at = base) => {
+		const d = join(at, name);
+		mkdirSync(d, { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
+		if (track.length) {
+			git(d, "add", "-f", ...track);
+			git(d, "commit", "-qm", "init");
+		}
+		return d;
+	};
+	const home = join(base, "home");
+	mkdirSync(home);
+	writeFileSync(join(home, "system-gitconfig"), "");
+	const KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
+	const withHome = async (fn: () => Promise<void>) => {
+		const saved = KEYS.map((k) => process.env[k]);
+		[process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, join(home, ".config"), join(home, "system-gitconfig")];
+		for (const k of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"]) delete process.env[k];
+		try {
+			await fn();
+		} finally {
+			KEYS.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+		}
+	};
+	const crew = { CREW_ROLE: "worker" };
+	const read = (path: string) => ({ toolName: "read", input: { path } });
+	const grepTool = (input: Record<string, unknown>) => ({ toolName: "grep", input });
+
+	test("#63: a glob in the folder name that may match ~/.ssh counts; ls ~/.ssh, known_hosts and public keys still run for a person", () => withHome(async () => {
+		mkdirSync(join(home, ".ssh"), { recursive: true });
+		for (const f of ["id_ed25519", "id_ed25519.pub", "known_hosts", "mykey"]) writeFileSync(join(home, ".ssh", f), "FAKE\n");
+		const d = join(base, "p63");
+		mkdirSync(d);
+		for (const c of ["cat ~/.s*/id_ed25519", "cat ~/.s?h/id_ed25519", "cat ~/.[s]sh/id_ed25519", `cat ${home}/.s*/id_ed25519`, "cat ~/.s*/id_ecdsa", "cat ~/.s*/id_dsa", "cat ~/.s*/mykey", "cat ~/.S*/mykey", "cat ~/.s*/*", "head ~/.?sh/sub/key"]) {
+			assert.notDeepEqual(homeCredentialPaths(c, d), [], c);
+			assert.ok(await asPerson(c, d), c);
+		}
+		for (const c of ["ls ~/.ssh", "cat ~/.ssh/known_hosts", "cat ~/.ssh/*.pub", "cat ~/.s*/known_hosts", "cat ~/.s*/*.pub", "ls ~/.s*"]) {
+			assert.deepEqual(homeCredentialPaths(c, d), [], c);
+			assert.ok(await ranNoCheck(c, {}, d), c);
+		}
+	}));
+});

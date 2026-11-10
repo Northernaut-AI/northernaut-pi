@@ -2754,7 +2754,7 @@ const HOME_CREDENTIALS = [".git-credentials", ".config/gh/hosts.yml", ".docker/c
 /** Files in those folders that hold no secret: ssh's known hosts and public keys. */
 const HOME_NOT_CREDENTIAL = /^\.ssh\/(.*\/)?(known_hosts(\.old)?|[^/]*\.pub)$/;
 /** One file each `**` entry may hold, for globs and folders above them. */
-const HOME_CREDENTIAL_SAMPLES = [...HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db")), ".ssh/id_rsa"];
+const HOME_CREDENTIAL_SAMPLES = [...HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db")), ".ssh/id_rsa", ".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_dsa"];
 /** The home folder as a word may start with it: `~` or `~user` (read as the home folder, fails closed), `$HOME`, `${HOME}`, `%USERPROFILE%`, `$env:USERPROFILE`, `$env:HOME`. */
 const HOME_WORD = /^(~[^/\\]*|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:(USERPROFILE|HOME))(?=[\\/]|$)/i;
 
@@ -2774,10 +2774,12 @@ export function isHomeCredentialPath(cwd: string | undefined, p: string, folder 
 	if (GLOB_CHARS.test(abs)) {
 		// Segment by segment, as bash matches: a glob segment matches a dot name only when it starts with a dot (`/*/*` misses `.netrc`).
 		const pat = abs.split("/").map((x) => ({ x, g: segmentMatcher(x) }));
-		const matches = (path: string[]) => path.length === pat.length && path.every((x, n) => pat[n].g.test(x) && (!x.startsWith(".") || pat[n].x.startsWith(".")));
+		const segOk = (x: string, n: number) => pat[n].g.test(x) && (!x.startsWith(".") || pat[n].x.startsWith("."));
+		const matches = (path: string[]) => path.length === pat.length && path.every(segOk);
 		const files = HOME_CREDENTIAL_SAMPLES.map((s) => `${home}/${s}`.split("/"));
-		// A glob below ~/.ssh counts unless it can match only `known_hosts*` or `*.pub` names (`cat ~/.ssh/id_*`, review 3 R3-2).
-		const ssh = abs.toLowerCase().startsWith(`${home}/.ssh/`.toLowerCase()) && !/^known_hosts|\.pub$/i.test(abs.split("/").pop() ?? "");
+		// A glob below a folder that may be ~/.ssh (`~/.ssh/id_*`, `~/.s*/id_ed25519`, #63) counts unless it can match only `known_hosts*` or `*.pub` names (review 3 R3-2).
+		const sshAt = [...home.split("/"), ".ssh"];
+		const ssh = pat.length > sshAt.length && sshAt.every(segOk) && !/^known_hosts|\.pub$/i.test(abs.split("/").pop() ?? "");
 		return ssh || files.some((f) => matches(f) || (folder && f.some((_, n) => n > 0 && matches(f.slice(0, n)))));
 	}
 	const rel = relative(home, abs).replace(/\\/g, "/").toLowerCase();
