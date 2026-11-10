@@ -217,12 +217,10 @@ function recursiveStarts(words: string[]): { starts: string[]; follow: boolean }
 	}
 	const grep = name === "grep" && (short(/[rR]/) || opts.some((o) => /^-d ?recurse$/.test(o)) || /(^|\s)-d\s+recurse(\s|$)/.test(words.join(" ")) || grepRecurses(rest));
 	if (!grep && !git && !["rg", "ag", "ack"].includes(name)) return undefined;
-	// A pattern or glob option's separate value is no start (`rg foo -g '!**/.git'`, `grep -rn -e x src`, #66 items 7 and 8): each is left out once.
-	const globs = searchArgs([name, ...rest], name).opts.filter(([n]) => PATTERN_OPTIONS.has(n)).map(([, v]) => v);
-	const args = [...pre.filter((w) => !w.startsWith("-") && w !== "recurse"), ...(dd < 0 ? [] : rest.slice(dd + 1))].filter((w) => {
-		const at = globs.indexOf(w);
-		return at < 0 || (globs.splice(at, 1), false);
-	});
+	// A pattern or glob option's separately written value is no start (`rg foo -g '!**/.git'`, `grep -rn -e x src`, #66 items 7 and 8), by its
+	// position: a same-text word elsewhere, an attached value (`-e.git`) and every word after `--` stay starts.
+	const valueAt = new Set(searchArgs([name, ...rest], name).patternValueAt.map((i) => i - 1));
+	const args = [...pre.filter((w, i) => !w.startsWith("-") && w !== "recurse" && !valueAt.has(i)), ...(dd < 0 ? [] : rest.slice(dd + 1))];
 	const given = opts.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
 	const starts = args.slice(given ? 0 : 1);
 	const follow = (name === "grep" && (short(/R/) || hasLong("grep", opts, "--dereference-recursive"))) || (name === "rg" && (short(/L/) || hasLong("rg", opts, "--follow")))
@@ -258,9 +256,9 @@ export function recursiveEnvironReader(cwd: string | undefined, words: string[],
 }
 
 /** A search tool's options (`[name, value]`, in order) and operands, read with `SEARCH_OPTS`; `unknown` after an option not in it. */
-function searchArgs(words: string[], tool: string): { operands: string[]; opts: [string, string][]; given: boolean; unknown: boolean } {
+function searchArgs(words: string[], tool: string): { operands: string[]; opts: [string, string][]; given: boolean; unknown: boolean; patternValueAt: number[] } {
 	const o = SEARCH_OPTS[tool];
-	const r = { operands: [] as string[], opts: [] as [string, string][], given: false, unknown: false };
+	const r = { operands: [] as string[], opts: [] as [string, string][], given: false, unknown: false, patternValueAt: [] as number[] };
 	for (let i = 1; i < words.length; i++) {
 		const w = words[i];
 		if (w === "--") {
@@ -271,7 +269,11 @@ function searchArgs(words: string[], tool: string): { operands: string[]; opts: 
 		else if (w.startsWith("--")) {
 			const name = w.split("=")[0];
 			// A program option (`--pre`) takes a value too: unknown, so the starts stay a superset.
-			if (o.long.includes(name)) r.opts.push([name, w.includes("=") ? w.slice(name.length + 1) : (words[++i] ?? "")]);
+			if (o.long.includes(name)) {
+				// `patternValueAt`: where a pattern option's value is its own word (`--regexp X`), not attached (`--regexp=X`).
+				if (!w.includes("=") && PATTERN_OPTIONS.has(name) && i + 1 < words.length) r.patternValueAt.push(i + 1);
+				r.opts.push([name, w.includes("=") ? w.slice(name.length + 1) : (words[++i] ?? "")]);
+			}
 			else (r.unknown ||= !o.bools.includes(name)), r.opts.push([name, ""]);
 			r.given ||= name === "--regexp" || name === "--file";
 		} else {
@@ -279,6 +281,7 @@ function searchArgs(words: string[], tool: string): { operands: string[]; opts: 
 				if (o.flags.includes(w[k])) r.opts.push([`-${w[k]}`, ""]);
 				else if (!o.values.includes(w[k])) (r.unknown = true), (k = w.length);
 				else {
+					if (k + 1 >= w.length && PATTERN_OPTIONS.has(`-${w[k]}`) && i + 1 < words.length) r.patternValueAt.push(i + 1);
 					r.opts.push([`-${w[k]}`, k + 1 < w.length ? w.slice(k + 1) : (words[++i] ?? "")]);
 					r.given ||= w[k] === "e" || w[k] === "f" || (w[k] === "g" && (tool === "ag" || tool === "ack"));
 					k = w.length;

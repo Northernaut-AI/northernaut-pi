@@ -2058,6 +2058,13 @@ describe("rarer gate gaps (#65, #66)", () => {
 			assert.equal(recursiveEnvironReader(d, shellWords(c), fsr()), undefined, c);
 		}
 		for (const c of ["rg foo -g '!**/.git' .git", "rg foo .git -g '!x'", "grep -rn foo --exclude-dir x .git"]) assert.notEqual(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+		// A value is dropped by its position: an attached value's twin, a same-text separate word and every word after `--` stay starts.
+		for (const c of ["rg -e.git .git", "rg --regexp=.git .git", "rg -e.git -- .git", "rg -n -e.git .git", "rg -e .git .git", "rg -g .git .git", "rg -e x -- .git", "grep -rn -e.git .git"]) {
+			assert.notEqual(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+			assert.ok(await asPerson(c, d), c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["rg -e .git src", "rg -e x -g '!.git' src"]) assert.equal(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
 		// The values that are not globs stay starts for the environment reader: a start in /proc, a `-f` pattern file, an ignore file.
 		for (const c of ["rg x -g '!a' /proc/self", "rg foo /proc/self -g '!a'", "grep -rn x --include '*.ts' /proc/self", "rg -f /proc/self/environ foo", "rg -e x -f /proc/self/environ src", "grep -rn -e x /proc/self"]) {
 			assert.notEqual(recursiveEnvironReader(d, shellWords(c), fsr()), undefined, c);
