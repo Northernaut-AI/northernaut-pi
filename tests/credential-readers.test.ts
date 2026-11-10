@@ -665,10 +665,10 @@ describe("git diff, log -p and show on a tracked credential file, for crew roles
 		const full = new RealPaths(0);
 		assert.equal(recursiveCredentialRead(repo, shellWords("git diff"), full), ".env");
 	});
-	test("one git listing per repository and tool call (review M4)", () => {
+	test("one git listing per repository and tool call (review M4), and one listing of deleted files (#55)", () => {
 		const fsr = new RealPaths(500);
 		for (const c of ["git log -p", "git show"]) recursiveCredentialRead(repo, shellWords(c), fsr);
-		assert.equal(fsr.gitLists.size, 1);
+		assert.deepEqual([...fsr.gitLists.keys()].map((k) => k.split("\0")[1]), ["tracked", "deleted"]);
 	});
 	test("from a subfolder: the whole repository counts, and a pathspec is read from the subfolder", () => {
 		assert.equal(reach("git diff HEAD~1", join(repo, "src")), "../.env");
@@ -1102,5 +1102,24 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 			assert.ok(await crewRefused(c, sup), c);
 		}
 		assert.ok(await crewRefused("", sup, { toolName: "read", input: { path: ".git/modules/lib/config" } }));
+	});
+	test("#55 item 4: a credential file deleted from history (or renamed away) counts for crew history readers; work-tree-only forms and pathspecs do not", async () => {
+		const d = repo("history", { ".env": "FAKE=1\n", "src/a.ts": "x\n", "old/.env.example": "FAKE=\n" }, [".env", "src/a.ts", "old/.env.example"]);
+		git(d, "rm", "-q", ".env", "old/.env.example");
+		git(d, "commit", "-qm", "drop");
+		const renamed = repo("renamed", { ".npmrc": "FAKE=1\n", "src/a.ts": "x\n" }, [".npmrc", "src/a.ts"]);
+		git(renamed, "mv", ".npmrc", "npmrc.bak");
+		git(renamed, "commit", "-qm", "move");
+		const reach = (c: string, cwd = d, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+		for (const c of ["git log -p", "git log -p --all", "git show HEAD", "git show HEAD~1", "git diff HEAD~1 HEAD", "git grep FAKE HEAD~1", "git format-patch --stdout -2", "git whatchanged -p"]) assert.equal(reach(c), ".env", c);
+		assert.equal(reach("git log -p", renamed), ".npmrc");
+		for (const c of ["git diff", "git diff --cached", "git grep FAKE", "git log --stat", "git log -p -- src", "git show HEAD -- src", "git log --oneline", "git log -p -- old"]) assert.equal(reach(c), undefined, c);
+		assert.equal(reach("git log -p", d, new RealPaths(0)), "unchecked"); // over the budget: fails closed
+		const clean = repo("history-clean", { "src/a.ts": "x\n" }, ["src/a.ts"]);
+		assert.equal(reach("git log -p", clean), undefined);
+		assert.ok(await crewRefused("git log -p", d));
+		assert.ok(await crewRefused("git show HEAD~1", d));
+		assert.ok(await ranNoCheck("git log --stat", crew, d));
+		assert.ok(await ranNoCheck("git log -p", {}, d)); // a person session keeps today's rule
 	});
 });

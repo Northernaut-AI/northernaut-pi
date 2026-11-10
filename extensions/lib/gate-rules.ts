@@ -625,7 +625,7 @@ function gitWorkDir(cwd: string, words: string[], k: number, si: number): string
 
 /**
  * For crew roles (#53): the first credential file (`isCredentialName`, not a template) that git tracks in the repository (`gitFiles`,
- * submodules included, listed once per call on `fsr`) and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
+ * submodules included, listed once per call on `fsr`), or that a commit on any ref deleted (#55; renames read as deletions), and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
  * `diff-files`, `format-patch --stdout`, `stash`, `cat-file` or plain `grep` may print (`gitPrintsContent`). A pathspec that names none of
  * them leaves it out: the words after `--`; else, when every option takes no value (`GIT_FLAG`), the first word that exists on disk and
  * every word after it (git refuses a word that is both a path and a revision). One with `:` magic, a glob or `\` leaves nothing out, and
@@ -676,7 +676,24 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	const first = !specs && flagsOnly ? ops.findIndex((o) => existsSync(resolve(dir, o))) : -1;
 	if (first >= 0) [specs, revs] = [ops.slice(first), ops.slice(0, first)];
 	const norm = specs?.map((p) => (/^:|[*?[\\]/.test(p) ? "" : relative(root, resolve(dir, p)).replace(/\\/g, "/").toLowerCase()));
-	let hits = files.filter((f) => {
+	// History may hold a credential file deleted since (#55): unless the command reads only the work tree and index (a plain `git diff`
+	// or `git grep`), one `git log --all --diff-filter=D` per repository and tool call, within the budget; on error it counts.
+	const deletedKey = `${root}\0deleted`;
+	const history = !((sub === "diff" || sub === "grep") && !revs.length);
+	if (history && !fsr.gitLists.has(deletedKey)) {
+		let gone: string[] | undefined;
+		try {
+			fsr.count();
+			gone = gitIn(root, root, ["-c", "log.showSignature=false", "log", "--all", "--no-renames", "--diff-filter=D", "--name-only", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff"])
+				.split("\0").filter((f) => isCredentialName(f) && !ENV_TEMPLATES.has(basename(f).toLowerCase()));
+		} catch {
+			gone = undefined;
+		}
+		fsr.gitLists.set(deletedKey, gone);
+	}
+	const deleted = history ? fsr.gitLists.get(deletedKey) : [];
+	if (!deleted) return "unchecked";
+	let hits = [...files, ...deleted].filter((f) => {
 		const lower = f.toLowerCase();
 		const listed = f.endsWith("/") || (isCredentialName(f) && !isEnvTemplate(root, f, true));
 		return listed && (!norm || norm.some((s) => s === "" || lower === s || lower.startsWith(`${s}/`) || (f.endsWith("/") && s.startsWith(lower))));
