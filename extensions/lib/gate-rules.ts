@@ -811,13 +811,14 @@ function gitWorkDir(cwd: string, words: string[], k: number, si: number): string
 /**
  * The revision words of a history reader as `fromLog` reads them (#66 item 1). A word that names a blob or a tree through a prefix
  * (`<rev>:<path>`, `<rev>^{tree}`) is read as that prefix's commit, when the prefix peels to one (`<prefix>^{commit}`); else, like a word that
- * names a blob or tree by itself (a hash, `<blob>^{blob}`, `<tag>^{}` of a blob), it must be listed by a ref, the reflog, a commit or the index
- * (`git rev-list --objects --all --reflog --indexed-objects`), else `stray` names it. A tag word must be listed too (its message prints; a listed
+ * names a blob or tree by itself (a hash, `<blob>^{blob}`, `<tag>^{}` of a blob), it must be held as a path by a commit of a ref or the reflog or by
+ * the index (`atPath`: a blob a ref names itself is not, #75), else `stray` names it; a tree read for its listing (`listsTrees`: `show`, `cat-file`) only
+ * has to be listed (`git rev-list --objects --all --reflog --indexed-objects`). A tag word must be listed too (its message prints; a listed
  * tag lists its target); one that peels to a commit is read as that history. Types come from one `git cat-file
  * --batch-check` (the word, its full peel, its prefix as a commit), the list from one `rev-list`, once per repository and tool call; undefined
  * when git fails or is over budget (fails closed).
  */
-function namedObjects(root: string, words: string[], fsr: RealPaths): { revs: string[]; stray?: string } | undefined {
+function namedObjects(root: string, words: string[], fsr: RealPaths, listsTrees = false): { revs: string[]; stray?: string } | undefined {
 	try {
 		fsr.count();
 		const prefix = (w: string) => /^((?:[^:{}]|\{[^{}]*\})+):(?!\/)/.exec(w)?.[1] ?? /^(.+?)\^\{[^{}]*\}$/.exec(w)?.[1];
@@ -835,16 +836,31 @@ function namedObjects(root: string, words: string[], fsr: RealPaths): { revs: st
 			listed ??= new Set(fsr.gitLists.get(`${root}\0objects`));
 			return listed.has(oid);
 		};
+		// The blobs and trees a commit's tree or the index holds as a path: a ref that names a blob or tree itself (`git tag t <blob>`) lists it too, but
+		// its path is unknown (#75 comment item 2). The commits come from one `rev-list`, their objects from a second one on stdin.
+		let pathListed: Set<string> | undefined;
+		const atPath = (oid: string) => {
+			if (!fsr.gitLists.has(`${root}\0pathobjects`)) {
+				fsr.count();
+				const commits = gitIn(root, root, ["rev-list", "--all", "--reflog"], 30_000);
+				fsr.gitLists.set(`${root}\0pathobjects`, gitIn(root, root, ["rev-list", "--objects", "--no-object-names", "--indexed-objects", "--stdin"], 30_000, commits).split("\n"));
+			}
+			pathListed ??= new Set(fsr.gitLists.get(`${root}\0pathobjects`));
+			return pathListed.has(oid);
+		};
 		words.forEach((w, i) => {
 			const [oid, type] = lines[3 * i].split(" ");
 			const peeledType = lines[3 * i + 1].split(" ")[1];
 			const pfx = prefix(w);
 			if (type === "blob" || type === "tree") {
 				if (pfx && lines[3 * i + 2].split(" ")[1] === "commit") return void revs.push(pfx);
-				if (!isListed(oid)) stray ??= `${w} (a ${type} that no ref, reflog, commit or the index lists)`;
+				// A tree's listing holds names only (`git show`, `cat-file`); any other reader prints the files in it.
+				if (type === "tree" && listsTrees ? !isListed(oid) : !atPath(oid)) stray ??= `${w} (a ${type} that no commit or the index lists as a path)`;
 			} else if (type === "tag") {
 				if (!isListed(oid)) stray ??= `${w} (a tag that no ref or reflog lists)`;
-				else if (peeledType === "commit") revs.push(w); // a listed tag's blob or tree target is listed with it
+				else if (peeledType === "commit") revs.push(w);
+				// A tag of a blob or tree names it by itself too (#75).
+				else if (peeledType === "tree" && listsTrees ? false : !atPath(lines[3 * i + 1].split(" ")[0])) stray ??= `${w} (a tag of a ${peeledType} that no commit or the index lists as a path)`;
 			} else revs.push(w);
 		});
 		return { revs, stray };
@@ -944,7 +960,7 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	const all = history ? fromLog(`${root}\0deleted`, ["--all", "--reflog"]) : [];
 	// A blob or tree word is part of a commit's tree (`FETCH_HEAD:dir`, `FETCH_HEAD^{tree}`: that commit's history counts), or a bare object no ref,
 	// reflog, commit or the index lists (a `.env` from `git hash-object -w`, a dangling commit's tree): refused (#66 item 1).
-	const objects = history && revs.length ? namedObjects(root, revs, fsr) : { revs: [] as string[], stray: undefined };
+	const objects = history && revs.length ? namedObjects(root, revs, fsr, sub === "show" || sub === "cat-file") : { revs: [] as string[], stray: undefined };
 	const beyond = history && revs.length && objects ? fromLog(`${root}\0named\0${objects.revs.join("\0")}`, [...objects.revs, "--not", "--all", "--reflog"]) : [];
 	if (objects?.stray) return objects.stray;
 	if (!all || !beyond || !objects || (history && args.some((a) => a === "--stdin" || a === "--alternate-refs"))) return "unchecked";
@@ -2309,7 +2325,7 @@ function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
 
 /**
  * Whether bash expands `*` and `?` in `command` without dotfiles (its default): no `dotglob`, `GLOBIGNORE`, `shopt`, `-O`, `BASHOPTS`, `SHELLOPTS`, no
- * `source`, `eval` or `.` that may set one, no other shell started in it (`zsh -c 'cat *(D)'`, `setopt`, `globdots`), and none set in the
+ * `source`, `eval` or `.` that may set one, no arithmetic that may assign one from an expanded word, no other shell started in it (`zsh -c 'cat *(D)'`, `setopt`, `globdots`), and none set in the
  * environment (`BASH_ENV` runs a file). Set `RealPaths.skipDotfiles` from it (#66). `shell`: Pi's settings (`piShell`); the rule holds only when
  * `shellPath` is bash (or unset, Pi's default) and `shellCommandPrefix`, run before every command, passes the same rule; null (a settings
  * file that cannot be read) never holds (#75 item 3).
@@ -2320,7 +2336,9 @@ export const bashSkipsDotfiles = (command: string, shell: { shellPath?: string; 
 	const bare = command.replace(/['"\\]/g, "");
 	// A builtin that sets a variable from a quoted or expanded word (`export "$n"=x`, `printf -v "$n" x`) may set an off-switch: unsure, so dotfiles stay in.
 	const setsUnseen = command.split(/[;&|\n(]/).some((seg) => /(^|\s)(declare|export|typeset|local|readonly|printf\s+-v|read|mapfile|readarray|let)(\s|$)/.test(seg.replace(/['"\\]/g, "")) && /[$'"`\\]/.test(seg));
-	return !setsUnseen && !/dotglob|globignore|shopt|bashopts|shellopts|setopt|globdots/i.test(bare) && !/(^|[\s;&|(])-O/.test(bare) && !/(^|[\s;&|(])set\s+[-+]o/.test(bare)
+	// An arithmetic command or expansion assigns too: `(( ${a}IGNORE=1 ))` builds the name from a word the gate cannot read (#75 comment item 1).
+	const arithmeticUnseen = /\(\([^]*[$\\'"`]/.test(command);
+	return !setsUnseen && !arithmeticUnseen && !/dotglob|globignore|shopt|bashopts|shellopts|setopt|globdots/i.test(bare) && !/(^|[\s;&|(])-O/.test(bare) && !/(^|[\s;&|(])set\s+[-+]o/.test(bare)
 		&& !/(^|[\s;&|(])(zsh|ksh|fish|csh|tcsh|pwsh|powershell)(\s|$)/i.test(bare)
 		&& !/(^|[\s;&|(])(source|eval)(\s|$)|(^|[;&|(])\s*\.\s/.test(bare) && !process.env.GLOBIGNORE && !process.env.BASH_ENV && !process.env.BASHOPTS && !process.env.SHELLOPTS;
 };

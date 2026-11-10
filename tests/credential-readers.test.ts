@@ -2328,3 +2328,55 @@ describe("gaps left after #74 (#75): negation below the start, archive --add-fil
 		});
 	});
 });
+
+describe("follow-ups of the #74 re-review (#75 comment items)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-75c-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "pipe" }).toString();
+	const crew = { CREW_ROLE: "worker" };
+
+	test("item 1: the arithmetic forms that build GLOBIGNORE keep dotfiles in, by the reader itself", async () => {
+		for (const c of ["a=GLOB; (( ${a}IGNORE=1 )); cat *", "(( ${a}IGNORE=1 )); cat *", "a=GLOB; (( ${a}IGNORE = 1 )); cat *", "a=GLOB; x=$(( ${a}IGNORE=1 )); cat *", "x=$(( ${a}IGNORE=1 )); cat *", "(( $a=1 )); cat *",
+			"for (( i=0; i<${n}; i++ )); do cat *; done", "(( GLOBIGNORE=1 )); cat *"]) assert.equal(bashSkipsDotfiles(c), false, c);
+		for (const c of ["cat *", "x=$(( 1 + 1 )); cat *", "(( i++ )); cat *", "echo $((2*3)) && cat src/*"]) assert.equal(bashSkipsDotfiles(c), true, c);
+		// At the gate: a `.env` in a folder outside the project is read by `cat dir/*` once the off-switch is set, so the command is asked about.
+		const dir = gitPath(join(base, "dots"));
+		mkdirSync(dir);
+		for (const f of [".env", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
+		const cwd = join(base, "proj");
+		mkdirSync(cwd);
+		const asked = async (c: string) => {
+			const yes = await gateWith(c, {}, { ui: "Yes", rating: 0 }, cwd);
+			const no = await gateWith(c, {}, { ui: "No", rating: 0 }, cwd);
+			return yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length;
+		};
+		assert.deepEqual(await gateWith(`cat ${dir}/*`, {}, {}, cwd), { verdict: undefined, asked: [] });
+		for (const c of ["a=GLOB; (( ${a}IGNORE=1 )); cat DIR/*", "x=$(( ${a:=GLOB}IGNORE=1 )); cat DIR/*", "(( ${a}IGNORE=1 )) && cat DIR/*"]) assert.ok(await asked(c.replace("DIR", dir)), c);
+	});
+
+	test("item 2: a blob or tree a ref names itself (`git tag t <blob>`) is refused when no commit holds it as a path; a tree is read for its listing only by show and cat-file", async () => {
+		const d = join(base, "p75-refs");
+		mkdirSync(d);
+		git(d, "init", "-q");
+		writeFileSync(join(d, "a.ts"), "x\n");
+		git(d, "add", "a.ts");
+		git(d, "commit", "-qm", "init");
+		const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: d, input: "FAKE=3\n" }).toString().trim(); // content of a credential file, no path anywhere
+		const tree = execFileSync("git", ["mktree"], { cwd: d, input: `100644 blob ${blob}\t.env\n` }).toString().trim();
+		git(d, "tag", "t", blob);
+		git(d, "tag", "tt", tree);
+		git(d, "tag", "-a", "-m", "m", "at", blob);
+		const mainBlob = git(d, "rev-parse", "HEAD:a.ts").trim();
+		const mainTree = git(d, "rev-parse", "HEAD^{tree}").trim();
+		git(d, "tag", "good", mainBlob);
+		git(d, "tag", "goodtree", mainTree);
+		for (const c of ["git show t", "git cat-file -p t", "git cat-file blob t", "git show t^{blob}", "git cat-file -p t^{blob}", "git show at", "git show at^{}", "git archive tt", "git diff HEAD tt", "git diff-tree -p HEAD tt", "git show tt:.env", "git cat-file -p tt:.env",
+			"git log -p t", "bash -c 'git show t'"]) {
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git show tt", "git cat-file -p tt", "git show good", "git cat-file -p good", "git show goodtree", "git show HEAD:a.ts", `git show ${mainBlob}`, "git archive HEAD", "git archive goodtree", "git diff HEAD goodtree", "git log --oneline"]) {
+			assert.equal(recursiveCredentialRead(d, shellWords(c), new RealPaths(500)), undefined, c);
+		}
+		for (const c of ["git show good", "git show HEAD:a.ts"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
+});
