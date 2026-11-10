@@ -1944,7 +1944,7 @@ const GH_WRITE_VERBS = new Set([
 const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice", "timeout", "stdbuf", "ionice"]);
 /** A wrapper's options whose value is the next word. env's `-S` is not one: its value is the command line (isOutbound splits it). */
 const WRAPPER_VALUE_OPTS: Record<string, string[]> = {
-	env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n"], exec: ["-a"], time: ["-o", "-f", "--output", "--format"],
+	env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n", "--adjustment"], exec: ["-a"], time: ["-o", "-f", "--output", "--format"],
 	xargs: ["-I", "-n", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"],
 	timeout: ["-k", "-s", "--kill-after", "--signal"], stdbuf: ["-i", "-o", "-e", "--input", "--output", "--error"], ionice: ["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"],
 };
@@ -1963,18 +1963,49 @@ function commandName(word: string): string {
 	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
 }
 
-/** Index of the real command word, skipping VAR=x assignments, wrappers like env/command and shell keywords. */
-function commandIndex(words: string[]): number {
+/** The options a wrapper is known to take (#79 review I1): long ones by exact name, and the letters a short one may start with. */
+const WRAPPER_OPTS: Record<string, { long: string[]; short: string }> = {
+	env: { long: ["--ignore-environment", "--null", "--debug", "--split-string"], short: "i0vuCS" }, sudo: { long: ["--non-interactive", "--stdin", "--login", "--shell", "--set-home", "--background", "--preserve-env"], short: "bEHikKnPSsBugCDpRrTtU" },
+	nice: { long: [], short: "n0123456789" }, exec: { long: [], short: "acl" }, time: { long: ["--portability", "--append", "--verbose", "--quiet"], short: "pavqof" }, command: { long: [], short: "pvV" }, nohup: { long: [], short: "" },
+	xargs: { long: ["--null", "--no-run-if-empty", "--verbose", "--interactive", "--open-tty", "--exit", "--show-limits", "--replace", "--eof"], short: "0rtpxoielInLPsdEa" }, timeout: { long: ["--foreground", "--preserve-status", "--verbose"], short: "ksv" },
+	stdbuf: { long: [], short: "ioe" }, ionice: { long: ["--ignore"], short: "cnpPut" },
+};
+
+/**
+ * Index of the real command word, skipping VAR=x assignments, wrappers like env/command and shell keywords. `unknown` is set when a wrapper
+ * has an option that is not in `WRAPPER_OPTS` (`nice --adj 5 rg`, `sudo --user x rg`): a value may be taken as the command, so the inner command
+ * is unchecked (#79 review I1). `wrappers` lists the wrappers passed.
+ */
+function walkWrappers(words: string[]): { index: number; unknown: boolean; wrappers: string[] } {
 	let i = 0;
 	let wrapper = "";
+	const wrappers: string[] = [];
+	let unknown = false;
 	let duration = false; // `timeout 5 cmd`: the first word that is no option is the duration, not the command (#72)
 	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")) || (duration && !words[i].startsWith("-")))) {
-		if (WRAPPERS.has(commandName(words[i]))) [wrapper, duration] = [commandName(words[i]), commandName(words[i]) === "timeout"];
-		else if (WRAPPER_VALUE_OPTS[wrapper]?.includes(words[i])) i++; // `env -u CREW_ROLE crew bench`: CREW_ROLE is no command
+		if (WRAPPERS.has(commandName(words[i]))) {
+			[wrapper, duration] = [commandName(words[i]), commandName(words[i]) === "timeout"];
+			wrappers.push(wrapper);
+		} else if (WRAPPER_VALUE_OPTS[wrapper]?.includes(words[i])) i++; // `env -u CREW_ROLE crew bench`: CREW_ROLE is no command
 		else if (duration && !words[i].startsWith("-")) duration = false;
+		else if (wrapper && words[i].startsWith("-") && words[i] !== "-" && words[i] !== "--") {
+			const opts = WRAPPER_OPTS[wrapper];
+			const long = words[i].startsWith("--");
+			const known = long ? [...(opts?.long ?? []), ...(WRAPPER_VALUE_OPTS[wrapper] ?? [])].includes(words[i].split("=")[0]) : (opts?.short ?? "").includes(words[i][1]);
+			if (opts && !known) unknown = true;
+		}
 		i++;
 	}
-	return i;
+	return { index: i, unknown, wrappers };
+}
+
+function commandIndex(words: string[]): number {
+	return walkWrappers(words).index;
+}
+
+/** Whether a simple command passes an option a wrapper is not known to take (`walkWrappers`). */
+export function hasUnknownWrapperOption(words: string[]): boolean {
+	return walkWrappers(words).unknown;
 }
 
 /** First non-option word after the command, skipping options that take a value. */

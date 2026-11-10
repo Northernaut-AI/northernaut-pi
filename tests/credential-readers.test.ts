@@ -2535,3 +2535,26 @@ describe("#79 fix round 1, group 5: a blob relabelled by a tree, a note or the i
 		for (const c of ["git notes list", "git notes show HEAD", "git status", "git hash-object src/a.ts", "git update-index --refresh"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict?.block === true, false, c);
 	});
 });
+
+describe("#79 fix round 1, group 6: an option a wrapper is not known to take makes the inner command unchecked (I1)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79f-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	// `.env` untracked and not ignored: `rg --hidden FAKE` reads it.
+	const d = fixRepo(base, "r", { "src/a.ts": "FAKE\n", ".env": "FAKE=1\n" }, ["src/a.ts"]).d;
+	test("an abbreviated or unlisted long option, or an unlisted short one, is refused for crew and asked for a person", async () => {
+		for (const w of ["nice --adj 5", "nice --adjust=5", "timeout --kill 5 5", "timeout --sig KILL 5", "stdbuf --out L", "stdbuf --o L", "ionice --cl 3", "ionice --classd 3", "time --out o", "sudo --user x", "sudo -h host", "env --argv0 x", "xargs --max-a 1", "nice -z 5", "timeout -x 5", "ionice -z 3", "stdbuf -z L"]) {
+			const c = `${w} rg --hidden FAKE`;
+			assert.ok(await crewRefused(c, d), c);
+			assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block, true, c);
+		}
+	});
+	test("a long option that is written in full is parsed, and the inner reader is checked as before", async () => {
+		for (const w of ["nice --adjustment 5", "timeout --kill-after 5 5", "timeout --signal KILL 5", "stdbuf --output L", "ionice --class 3", "time --output o", "nice -n 5", "timeout -k 5 -s KILL 5", "stdbuf -oL", "ionice -c3", "nohup", "nice -5"]) {
+			const c = `${w} rg --hidden FAKE`;
+			assert.ok(await crewRefused(c, d), c); // refused because `--hidden` reads the `.env`, which shows the command word was found
+			const ok = `${w} rg FAKE src`;
+			assert.equal((await gateWith(ok, crew, { rating: 0 }, d)).verdict, undefined, ok);
+		}
+	});
+});
