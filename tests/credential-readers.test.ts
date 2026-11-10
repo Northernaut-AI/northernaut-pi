@@ -2617,18 +2617,23 @@ describe("#83 gap 2: a folder that only git's own excludes hide is walked for ig
 		r.git("config", "core.excludesFile", join(r.d, "ex"));
 		assert.ok(await crewRefused("rg FAKE", r.d));
 	});
-	test("`.git/info/exclude` with a line counts the same", async () => {
-		const r = fixRepo(base, `r${n++}`, files({}), [".gitignore", "a.ts"]);
+	test("#84 D: a `.git/info/exclude` line is no trigger (rg reads it): a large ignored folder is not walked, and `rg foo` runs", async () => {
+		const big: Record<string, string> = { ".gitignore": ".env\nbig/\n", "sub/.ignore": "# no negation\n" };
+		for (let i = 0; i < 8; i++) big[`big/f${i}`] = "x\n";
+		const r = fixRepo(base, `r${n++}`, files(big), [".gitignore", "a.ts"]);
 		mkdirSync(join(r.d, ".git", "info"), { recursive: true });
-		writeFileSync(join(r.d, ".git", "info", "exclude"), "sub/\n");
-		assert.ok(await crewRefused("rg FAKE", r.d));
+		writeFileSync(join(r.d, ".git", "info", "exclude"), "*.swp\n");
+		assert.ok(await ranNoCheck("rg FAKE", crew, r.d));
+		assert.equal(recursiveCredentialRead(r.d, shellWords("rg FAKE"), new RealPaths(500), { left: 3 }), undefined);
+		// A repository `core.excludesFile` is a trigger: the same layout is walked, and over the budget it is unchecked.
+		const e = fixRepo(base, `r${n++}`, files({ ...big, ex: "*.swp\n" }), [".gitignore", "ex", "a.ts"]);
+		e.git("config", "core.excludesFile", join(e.d, "ex"));
+		assert.equal(recursiveCredentialRead(e.d, shellWords("rg FAKE"), new RealPaths(500), { left: 3 }), "unchecked");
 	});
-	test("without either, the same layout runs: sub/ is hidden by .gitignore and no `!` line names it", async () => {
+	test("without it, the same layout runs: sub/ is hidden by .gitignore and no `!` line names it", async () => {
 		const r = fixRepo(base, `r${n++}`, files({ ".gitignore": ".env\nsub/\n" }), [".gitignore", "a.ts"]);
 		assert.ok(await ranNoCheck("rg FAKE", crew, r.d));
 		const e = fixRepo(base, `r${n++}`, files({}), [".gitignore", "a.ts"]);
-		mkdirSync(join(e.d, ".git", "info"), { recursive: true });
-		writeFileSync(join(e.d, ".git", "info", "exclude"), "# only a comment\n");
 		assert.ok(await ranNoCheck("rg FAKE src", crew, e.d));
 	});
 });

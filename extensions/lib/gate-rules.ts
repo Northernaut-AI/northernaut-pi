@@ -512,12 +512,10 @@ const letsInCredential = (text: string | undefined) => negations(text).some((n) 
 
 /**
  * Whether git may hide, in repository `root`, a folder that rg does not (#83 gap 2): a `core.excludesFile` that rg does not read (a repository's,
- * or a global one `rgExcludesFile` reads differently), or a `.git/info/exclude` with a line. A git that fails counts (fails closed).
+ * or a global one `rgExcludesFile` reads differently). rg reads `.git/info/exclude` itself, so it is no trigger (#84 D). A git that fails counts (fails closed).
  */
 function excludesBeyondRg(root: string): boolean {
 	try {
-		const info = join(root, ".git", "info", "exclude");
-		if (existsSync(info) && /^\s*[^#\s]/m.test(readRegularFile(info))) return true;
 		let lines: string[];
 		try {
 			lines = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^core\\.excludesfile$"]).split("\n").filter(Boolean);
