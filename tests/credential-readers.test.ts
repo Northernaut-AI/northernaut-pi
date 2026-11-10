@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, WALK_ENTRIES, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -1425,4 +1425,315 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		assert.equal(recursiveEnvironReader("/", shellWords("rg KEY -- -x/../proc/self")), "environ");
 		assert.equal(recursiveEnvironReader("/", shellWords("grep -r KEY -- -d/../proc")), "environ");
 	});
+});
+
+describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-cred-58-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "ignore" });
+	const repo = (name: string, files: Record<string, string>, track: string[], at = base) => {
+		const d = join(at, name);
+		mkdirSync(d, { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
+		if (track.length) {
+			git(d, "add", "-f", ...track);
+			git(d, "commit", "-qm", "init");
+		}
+		return d;
+	};
+	const home = join(base, "home");
+	mkdirSync(home);
+	writeFileSync(join(home, "system-gitconfig"), "");
+	// USERPROFILE too: os.homedir() reads it, not HOME, on Windows.
+	const KEYS = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
+	const withHome = async (fn: () => Promise<void>, at = home) => {
+		const saved = KEYS.map((k) => process.env[k]);
+		[process.env.HOME, process.env.USERPROFILE, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [at, at, join(home, ".config"), join(home, "system-gitconfig")];
+		for (const k of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"]) delete process.env[k];
+		try {
+			await fn();
+		} finally {
+			KEYS.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+		}
+	};
+	const crew = { CREW_ROLE: "worker" };
+	const links = process.platform !== "win32";
+	const read = (path: string) => ({ toolName: "read", input: { path } });
+	const grepTool = (input: Record<string, unknown>) => ({ toolName: "grep", input });
+
+	test("#63: a glob in the folder name that may match ~/.ssh counts; ls ~/.ssh, known_hosts and public keys still run for a person", () => withHome(async () => {
+		mkdirSync(join(home, ".ssh"), { recursive: true });
+		for (const f of ["id_ed25519", "id_ed25519.pub", "known_hosts", "mykey"]) writeFileSync(join(home, ".ssh", f), "FAKE\n");
+		const d = join(base, "p63");
+		mkdirSync(d);
+		for (const c of ["cat ~/.s*/id_ed25519", "cat ~/.s?h/id_ed25519", "cat ~/.[s]sh/id_ed25519", `cat ${home}/.s*/id_ed25519`, "cat ~/.s*/id_ecdsa", "cat ~/.s*/id_dsa", "cat ~/.s*/mykey", "cat ~/.S*/mykey", "cat ~/.s*/*", "head ~/.?sh/sub/key"]) {
+			assert.notDeepEqual(homeCredentialPaths(c, d), [], c);
+			assert.ok(await asPerson(c, d), c);
+		}
+		for (const c of ["ls ~/.ssh", "cat ~/.ssh/known_hosts", "cat ~/.ssh/*.pub", "cat ~/.s*/known_hosts", "cat ~/.s*/*.pub", "ls ~/.s*"]) {
+			assert.deepEqual(homeCredentialPaths(c, d), [], c);
+			assert.ok(await ranNoCheck(c, {}, d), c);
+		}
+	}));
+	test("#61: in a person session a shell reader of a credential file outside the project is asked about, as Pi's read tool is (same decision)", () => withHome(async () => {
+		const out = join(base, "p61-other");
+		mkdirSync(join(out, "sub"), { recursive: true });
+		for (const f of [".env", ".env.production", ".npmrc", "sub/.envrc"]) writeFileSync(join(out, f), "FAKE=1\n");
+		for (const f of [".env.example", "notes.txt"]) writeFileSync(join(out, f), "x\n");
+		const d = join(base, "p61");
+		mkdirSync(d);
+		for (const f of ["../p61-other/.env", join(out, ".env"), "../p61-other/.env.production", "../p61-other/.npmrc", "../p61-other/sub/.envrc", "../p61-other/sub/../.env"]) {
+			for (const c of [`cat ${f}`, `head -n 1 ${f}`, `grep FAKE ${f}`, `cd ${d} && cat ${f}`]) assert.ok(await asPerson(c, d), c);
+			assert.ok(await asPerson("", d, read(f)), `read ${f}`);
+			assert.ok(await crewRefused(`cat ${f}`, d), f);
+			assert.ok(await crewRefused("", d, read(f)), f);
+		}
+		// A template and a plain file outside the project: neither form asks a person.
+		for (const f of ["../p61-other/.env.example", "../p61-other/notes.txt"]) {
+			assert.ok(await ranNoCheck(`cat ${f}`, {}, d), f);
+			assert.deepEqual(await gateWith("", {}, { tool: read(f) }, d), { verdict: undefined, asked: [] }, f);
+		}
+	}));
+	test("#60: with core.ignorecase=true the rg skip holds only when git ignores the file with case too; both settings", () => withHome(async () => {
+		const tool = grepTool({ pattern: "FAKE", path: "." });
+		for (const ic of ["true", "false"]) {
+			// `.ENV` ignores `.env` only without case: rg reads it. With ignorecase=false git does not ignore it either (listed, refused).
+			const upper = repo(`p60-upper-${ic}`, { ".gitignore": ".ENV\nDIST/\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+			const dist = repo(`p60-dist-${ic}`, { ".gitignore": "DIST/\n", "dist/.env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+			const same = repo(`p60-same-${ic}`, { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+			for (const d of [upper, dist, same]) git(d, "config", "core.ignorecase", ic);
+			for (const d of [upper, dist]) {
+				assert.ok(await crewRefused("rg --hidden FAKE", d), `${ic}: ${d}`);
+				assert.ok(await crewRefused("", d, tool), `${ic}: ${d} (Pi grep)`);
+			}
+			// The ignore line matches with case: rg skips it too, so both forms run.
+			assert.ok(await ranNoCheck("rg --hidden FAKE", crew, same), ic);
+			assert.deepEqual(await gateWith("", crew, { tool }, same), { verdict: undefined, asked: [] }, ic);
+		}
+		// A bare `ignorecase` key (no value) is true.
+		const bare = repo("p60-bare", { ".gitignore": ".ENV\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		writeFileSync(join(bare, ".git", "config"), `${readFileSync(join(bare, ".git", "config"), "utf8")}[core]\n\tignorecase\n`);
+		assert.ok(await crewRefused("rg --hidden FAKE", bare));
+	}));
+	test("#58 item 3: `git submodule foreach` reads its script as a nested command, run in each submodule; an option it does not know fails closed", () => withHome(async () => {
+		const src = repo("p58-libsrc", { ".env": "FAKE=1\n", "l.ts": "x\n" }, [".env", "l.ts"]);
+		git(src, "rm", "-q", ".env");
+		git(src, "commit", "-qm", "drop");
+		const sup = repo("p58-super", { "a.ts": "x\n" }, ["a.ts"]);
+		git(sup, "submodule", "add", "-q", src, "lib");
+		git(sup, "commit", "-qm", "lib");
+		const lib = join(sup, "lib");
+		git(lib, "config", "remote.origin.url", "https://example.invalid/lib.git");
+		for (const c of ["git submodule foreach 'git remote -v'", "git submodule --quiet foreach --recursive -- git remote -v"]) assert.equal(printsRemoteUrl(sup, c), false, c);
+		git(lib, "config", "remote.origin.url", "https://u:FAKE@example.invalid/lib.git");
+		for (const c of ["git submodule foreach 'git remote -v'", "git submodule --quiet foreach --recursive -- git remote -v", "git submodule foreach 'git config --get remote.origin.url'", "git -C . submodule foreach 'echo; git remote -v'"]) {
+			assert.equal(printsRemoteUrl(sup, c), true, c);
+			assert.ok(await asPerson(c, sup), c);
+			assert.ok(await crewRefused(c, sup), c);
+		}
+		// Crew history readers run in each submodule: the submodule's deleted .env counts; the superproject's own history is clean.
+		const reach = (c: string) => recursiveCredentialRead(sup, shellWords(c), new RealPaths(500));
+		for (const c of ["git submodule foreach 'git log -p'", "git submodule foreach --recursive git show HEAD~1"]) {
+			assert.ok(reach(c) !== undefined, c);
+			assert.ok(await crewRefused(c, sup), c);
+		}
+		assert.equal(reach("git log -p"), undefined);
+		assert.equal(reach("git submodule foreach 'git log --oneline'"), undefined);
+		// The other nested-command rules read the script too.
+		assert.equal(isOutbound("git submodule foreach 'git push'"), true);
+		assert.equal(printsCredentials("git submodule foreach 'gh auth token'"), true);
+		assert.equal(readsEnvironment("git submodule foreach printenv"), true);
+		assert.equal(readsEnvironment("git submodule foreach 'git status'"), false);
+		// An option foreach does not take: the script cannot be placed, so it counts (fails closed).
+		assert.equal(printsCredentials("git submodule foreach --bogus 'git status'"), true);
+		assert.equal(recursiveCredentialRead(sup, shellWords("git submodule foreach --bogus 'git status'"), new RealPaths(500)), "unchecked");
+		// A harmless script still goes to Jev.
+		assert.deepEqual(await gateWith("git submodule foreach 'git status'", crew, { rating: 0 }, sup), { verdict: undefined, asked: ["git submodule foreach 'git status'"] });
+	}));
+	test("#58 item 4: a `git init` inside a folder whose files the outer repository tracks counts as a repository: its config and its credential files", () => withHome(async () => {
+		const nested = (name: string, url: string) => {
+			const d = repo(name, { ".gitignore": ".env\n", "src/a.ts": "url\n", "vendor/x/z.ts": "url\n" }, [".gitignore", "src/a.ts", "vendor/x/z.ts"]);
+			const x = join(d, "vendor", "x");
+			git(x, "init", "-q");
+			git(x, "config", "remote.origin.url", url);
+			return d;
+		};
+		const token = nested("p58-init-token", "https://u:FAKE@example.invalid/x.git");
+		for (const c of ["grep -rn url .", "grep -rn url vendor", "rg --hidden url", "find . -type f -exec cat {} +"]) {
+			assert.equal(isReadOnly(c, token, true), false, c);
+			assert.ok(await asPerson(c, token), c);
+			assert.ok(await crewRefused(c, token), c);
+		}
+		assert.ok(await asPerson("", token, grepTool({ pattern: "url", path: "." })));
+		assert.ok(await crewRefused("", token, grepTool({ pattern: "url", path: "vendor" })));
+		for (const c of ["grep -rn url src", "grep -rn --exclude-dir=.git url .", "rg url"]) assert.ok(await ranNoCheck(c, crew, token), c);
+		const plain = nested("p58-init-plain", "https://example.invalid/x.git");
+		assert.ok(await ranNoCheck("grep -rn url .", crew, plain));
+		// Its tracked credential file counts too, though the outer repository ignores it.
+		const x = join(plain, "vendor", "x");
+		writeFileSync(join(x, ".env"), "FAKE=1\n");
+		git(x, "add", "-f", ".env");
+		git(x, "commit", "-qm", "env");
+		for (const c of ["grep -rn url .", "rg --hidden FAKE", "grep -rn FAKE vendor"]) assert.ok(await crewRefused(c, plain), c);
+		assert.ok(await crewRefused("", plain, grepTool({ pattern: "FAKE", path: "." })));
+		assert.ok(await ranNoCheck("grep -rn url src", crew, plain));
+		// A `.git` file counts as the repository its `gitdir:` names; one with no gitdir line counts (fails closed).
+		const linked = repo("p58-init-file", { "src/a.ts": "url\n", "vendor/y/z.ts": "url\n" }, ["src/a.ts", "vendor/y/z.ts"]);
+		const store = join(base, "p58-store.git");
+		git(base, "init", "-q", "--bare", store);
+		git(store, "config", "remote.origin.url", "https://FAKE@example.invalid/y.git");
+		writeFileSync(join(linked, "vendor", "y", ".git"), `gitdir: ${store}\n`);
+		assert.ok(await asPerson("grep -rn url .", linked));
+		writeFileSync(join(linked, "vendor", "y", ".git"), "not a gitfile\n");
+		assert.ok(await asPerson("grep -rn url .", linked));
+		rmSync(join(linked, "vendor", "y", ".git"));
+		assert.ok(await ranNoCheck("grep -rn url .", {}, linked));
+	}));
+	test("#58 item 4: over the walk budget the folder check counts (fails closed)", () => withHome(async () => {
+		// More folders than WALK_ENTRIES in git's listing (index entries only: fast to make, and each folder is still checked for a `.git`).
+		const d = repo("p58-many", { "src/a.ts": "url\n" }, ["src/a.ts"]);
+		const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: d, input: "" }).toString().trim();
+		execFileSync("git", ["update-index", "--index-info"], { cwd: d, input: Array.from({ length: WALK_ENTRIES + 1 }, (_, i) => `100644 ${blob}\tmany/d${i}/f\n`).join("") });
+		const { verdict, asked } = await gateWith("grep -rn url .", {}, { ui: "No", rating: 0 }, d); // one call: the listing is large
+		assert.deepEqual([verdict?.block, asked], [true, []]);
+		assert.ok(await ranNoCheck("grep -rn url src", {}, d));
+	}));
+	test("#58 item 1: a named revision no ref or reflog reaches (FETCH_HEAD, a dangling commit) counts its history; `rev:path` with a credential name is refused directly", () => withHome(async () => {
+		const reach = (c: string, cwd: string, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+		const src = repo("p58-fetch-src", { "a.ts": "x\n" }, ["a.ts"]);
+		git(src, "checkout", "-qb", "side");
+		writeFileSync(join(src, ".env"), "FAKE=1\n");
+		git(src, "add", "-f", ".env");
+		git(src, "commit", "-qm", "env");
+		git(src, "checkout", "-q", "main");
+		const d = join(base, "p58-fetch");
+		git(base, "clone", "-q", "--single-branch", "-b", "main", src, d);
+		git(d, "fetch", "-q", src, "side"); // FETCH_HEAD only: no ref, no reflog
+		for (const c of ["git log -p FETCH_HEAD", "git show FETCH_HEAD", "git diff HEAD FETCH_HEAD", "git log -p HEAD..FETCH_HEAD", "git diff FETCH_HEAD -- .", "git grep FAKE FETCH_HEAD"]) {
+			assert.equal(reach(c, d), ".env", c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git log -p", "git log --oneline FETCH_HEAD", "git show FETCH_HEAD --stat", "git log -p FETCH_HEAD -- a.ts", "git log -p --author t -- a.ts", "git log -p nosuchrev -- a.ts"]) assert.equal(reach(c, d), undefined, c);
+		assert.ok(await ranNoCheck("git log --oneline FETCH_HEAD", crew, d));
+		// A dangling commit (made by commit-tree, reached by no ref or reflog).
+		writeFileSync(join(d, ".env"), "FAKE=2\n");
+		git(d, "add", "-f", ".env");
+		const tree = execFileSync("git", ["write-tree"], { cwd: d }).toString().trim();
+		const dangling = execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit-tree", tree, "-p", "HEAD", "-m", "x"], { cwd: d }).toString().trim();
+		git(d, "rm", "-q", "--cached", ".env");
+		rmSync(join(d, ".env"));
+		for (const c of [`git log -p ${dangling}`, `git show ${dangling}`]) assert.equal(reach(c, d), ".env", c);
+		// Over the budget the named history cannot be read: it counts; so do revisions from stdin or alternates.
+		const one = new RealPaths(500);
+		reach("git log -p", d, one); // fills the --all list
+		one.calls = one.budget;
+		assert.equal(reach("git log -p FETCH_HEAD", d, one), "unchecked");
+		for (const c of ["git log -p --stdin", "git log -p --alternate-refs"]) assert.equal(reach(c, d), "unchecked", c);
+		// `<rev>:<path>` and an index path with a credential name, for every history reader, tracked or not.
+		const clean = repo("p58-revpath", { "a.ts": "x\n" }, ["a.ts"]);
+		for (const c of ["git diff HEAD:.env HEAD:a.ts", "git show :.env", "git show :0:.env", "git cat-file -p :.env", "git log -p HEAD:.env", "git diff --stat HEAD:.npmrc x"]) {
+			assert.ok(reach(c, clean) !== undefined, c);
+			assert.ok(await crewRefused(c, clean), c);
+		}
+		for (const c of ["git show HEAD:a.ts", "git show :a.ts", "git log --oneline --since 10:00"]) assert.equal(reach(c, clean), undefined, c);
+	}));
+	test("#58 item 2: a staged deletion counts for `git diff --cached`/`--staged`; other forms and a clean index still run", () => withHome(async () => {
+		const reach = (c: string, cwd: string, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+		const d = repo("p58-staged", { ".env": "FAKE=1\n", "src/a.ts": "x\n", ".env.example": "KEY=\n" }, [".env", "src/a.ts", ".env.example"]);
+		git(d, "rm", "-q", "--cached", ".env");
+		for (const c of ["git diff --cached", "git diff --staged", "git diff --cached -- .env", "git diff --cached .env"]) {
+			assert.equal(reach(c, d), ".env", c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git diff --cached --stat", "git diff --cached -- src", "git diff", "git status"]) assert.ok(await ranNoCheck(c, crew, d), c);
+		// Over the budget a staged deletion cannot be ruled out: it counts.
+		const spent = new RealPaths(500);
+		spent.calls = spent.budget;
+		assert.equal(reach("git diff --cached", d, spent), "unchecked");
+		// A staged template deletion is no credential file; a clean index runs.
+		const tpl = repo("p58-staged-tpl", { ".env.example": "KEY=\n", "src/a.ts": "x\n" }, [".env.example", "src/a.ts"]);
+		git(tpl, "rm", "-q", "--cached", ".env.example");
+		const clean = repo("p58-staged-clean", { "src/a.ts": "x\n" }, ["src/a.ts"]);
+		writeFileSync(join(clean, "src/a.ts"), "y\n");
+		git(clean, "add", "src/a.ts");
+		for (const r of [tpl, clean]) {
+			assert.equal(reach("git diff --cached", r), undefined, r);
+			assert.ok(await ranNoCheck("git diff --cached", crew, r), r);
+		}
+	}));
+	test("regression guard: the common read-only commands the #59 reviews checked still run for crew with no check, a gitignored .env and history present", () => withHome(async () => {
+		const d = repo("p58-common", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "foo\n", "README.md": "x\n" }, [".gitignore", "src/a.ts", "README.md"]);
+		writeFileSync(join(d, "src/a.ts"), "foo bar\n");
+		git(d, "commit", "-qam", "two");
+		writeFileSync(join(d, "src/a.ts"), "foo baz\n");
+		git(d, "config", "core.ignorecase", "true"); // the Windows and macOS default: a `.env` line still lets rg --hidden run (#60)
+		const skill = join(base, "p58-skills", "demo");
+		mkdirSync(skill, { recursive: true });
+		writeFileSync(join(skill, "SKILL.md"), "---\nname: demo\n---\n");
+		for (const c of ["git diff -- src", "git status", "git status --short", "git log --oneline", "git log --oneline -3 -- README.md", "git show HEAD --stat", "git diff --stat", "git diff", "git diff --cached",
+			"rg --hidden FAKE", "rg --hidden foo", "grep -rn foo src", "cat package.json 2>/dev/null; ls", `cd "${d}" && git status --short && git diff -- src`]) {
+			assert.ok(await ranNoCheck(c, crew, d), c);
+		}
+		if (links) {
+			// Claude Code's `cd "<project>"` with another spelling of the folder (a link here, the 8.3 name on Windows, #64).
+			symlinkSync(d, join(base, "p58-common-link"));
+			assert.ok(await ranNoCheck(`cd "${join(base, "p58-common-link")}" && git status --short && git diff -- src`, crew, d));
+		}
+		for (const tool of [read("src/a.ts"), read(join(skill, "SKILL.md")), grepTool({ pattern: "foo", path: "src" }), grepTool({ pattern: "foo", path: "." }), grepTool({ pattern: "name", path: skill })]) {
+			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
+		}
+	}));
+	test("#64: the ~/.ssh folder-glob rule on Windows path forms (separators, drive letter case), checked by segment", () => {
+		const winHome = "C:\\Users\\Furkan Kaya";
+		for (const p of ["C:\\Users\\Furkan Kaya\\.s*\\id_ed25519", "c:/Users/Furkan Kaya/.s*/id_ed25519", "C:\\Users/Furkan Kaya\\.s?h/id_ed25519", "C:\\USERS\\furkan kaya\\.[s]sh\\id_ecdsa", "C:/Users/Furkan Kaya/.netrc", "C:\\Users\\Furkan Kaya\\.ssh\\id_dsa"]) {
+			assert.equal(homeCredentialMatch(winHome, p, false), true, p);
+		}
+		for (const p of ["C:\\Users\\Furkan Kaya\\.s*\\known_hosts", "C:/Users/Furkan Kaya/.s*/x.pub", "C:\\Users\\Other\\.s*\\id_ed25519", "C:\\Users\\Furkan Kaya\\*\\id_ed25519", "C:\\Users\\Furkan Kaya\\.s*"]) {
+			assert.equal(homeCredentialMatch(winHome, p, false), false, p);
+		}
+	});
+	test("#64: another spelling of the home folder (a link here; Windows' 8.3 name works the same way) is resolved before matching", { skip: !links && "symlinks need admin rights on Windows" }, async () => {
+		const real = join(base, "p64-home");
+		mkdirSync(join(real, ".ssh"), { recursive: true });
+		for (const f of ["id_ed25519", "known_hosts"]) writeFileSync(join(real, ".ssh", f), "FAKE\n");
+		const link = join(base, "p64-home-link");
+		symlinkSync(real, link);
+		const d = join(base, "p64");
+		mkdirSync(d);
+		for (const [at, other] of [[real, link], [link, real]]) {
+			await withHome(async () => {
+				for (const c of [`cat ${other}/.s*/id_ed25519`, `cat ${other}/.ssh/id_ed25519`, `cat ${other}/.netrc`, `cat ${other}/.s?h/mykey`]) {
+					assert.notDeepEqual(homeCredentialPaths(c, d), [], `${at}: ${c}`);
+					assert.ok(await asPerson(c, d), `${at}: ${c}`);
+				}
+				for (const c of [`cat ${other}/.ssh/known_hosts`, `cat ${other}/.s*/*.pub`, `ls ${other}/.ssh`, `cat ${other}/notes.txt`]) assert.deepEqual(homeCredentialPaths(c, d), [], `${at}: ${c}`);
+			}, at);
+		}
+	});
+	test("#64 review M2: `git diff --cached` with no commit yet compares the index with the empty tree; any other error still counts", () => withHome(async () => {
+		const reach = (c: string, cwd: string, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+		const fresh = repo("p64-unborn", { "src/a.ts": "x\n" }, []);
+		git(fresh, "add", "src/a.ts");
+		assert.equal(reach("git diff --cached", fresh), undefined);
+		assert.ok(await ranNoCheck("git diff --cached", crew, fresh));
+		writeFileSync(join(fresh, ".env"), "FAKE=1\n");
+		git(fresh, "add", "-f", ".env");
+		assert.equal(reach("git diff --cached", fresh), ".env");
+		assert.ok(await crewRefused("git diff --cached", fresh));
+		// Over the budget at the second call: it counts.
+		const one = new RealPaths(500);
+		one.calls = one.budget - 1;
+		const staged = repo("p64-unborn3", { "src/a.ts": "x\n" }, []);
+		git(staged, "add", "src/a.ts");
+		assert.equal(reach("git diff --cached", staged, one), "unchecked");
+		// HEAD names a commit whose tree is gone: diff-index fails, HEAD is not unborn, so it counts.
+		const broken = repo("p64-broken", { "src/a.ts": "x\n" }, ["src/a.ts"]);
+		const tree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: broken }).toString().trim();
+		rmSync(join(broken, ".git", "objects", tree.slice(0, 2), tree.slice(2)), { force: true });
+		assert.equal(reach("git diff --cached", broken), "unchecked");
+	}));
 });

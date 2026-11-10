@@ -161,8 +161,8 @@ const isEnvTemplate = (cwd: string, rel: string, noLink: boolean) => {
 
 /**
  * A reader's file operands (`fileOperands` of `words`, the command word first; globs expanded, a plain word without `.` or `/`
- * included) resolved through every link: one whose basename, as given or where it leads, is a credential file (`isCredentialName`; a
- * regular-file template such as `.env.example` is not), or that leads through a link outside the project or to a Tier 2 path. A word
+ * included) resolved through every link: one whose basename, as given or where it leads, is a credential file, in the project or outside it
+ * (`isCredentialName`; a regular-file template such as `.env.example` is not), or that leads through a link outside the project or to a Tier 2 path. A word
  * with no link keeps its rules: `cat package.json` stays read-only, and a person may still read `../x` (crew roles get the outside
  * check). A glob or a resolver over its budget counts (crew#221 review).
  */
@@ -173,7 +173,8 @@ export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths
 			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
 				const [given, ...real] = candidatePaths(cwd, p, fsr);
 				const noLink = real.every((c) => c.rel === given.rel);
-				const credential = [given, ...real].some((c) => !c.outside && isCredentialName(c.rel));
+				// Outside the project too: a person's `cat ../other/.env` is asked about, as Pi's read tool is (#61).
+				const credential = [given, ...real].some((c) => isCredentialName(c.rel));
 				if (credential && !isEnvTemplate(cwd, given.rel, noLink)) hits.add(`${v} (a credential file)`);
 				else if (given.outside || noLink) continue;
 				else if (real.some((c) => c.outside)) hits.add(`${v} (a link that leads outside the project)`);
@@ -356,7 +357,8 @@ function gitIn(root: string, cwd: string, args: string[], timeout = 5000): strin
  * config. So it counts as skipped only when no folder from `root` down to the file holds a `.ignore` or `.rgignore` or a `.gitignore` with
  * a `!` line or (below `root`) a `.git` (a submodule or nested repository: its own config decides), `.git` is a folder, no config scope
  * git reads but the global one sets `core.excludesFile`, the global one as rg reads it (`rgExcludesFile`), and none has an
- * `[include]`/`[includeIf]` (the system config too). A file that cannot be read, or a git that fails, counts as read (fails closed).
+ * `[include]`/`[includeIf]` (the system config too); with `core.ignorecase`, git must also ignore it with case (#60). A file that cannot
+ * be read, or a git that fails, counts as read (fails closed).
  */
 function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 	for (let dir = dirname(abs); ; dir = dirname(dir)) {
@@ -378,11 +380,25 @@ function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 	if (!lstatSafe(join(root, ".git"))?.isDirectory() || process.env.GIT_CONFIG_GLOBAL) return false; // rg reads ~/.gitconfig, not that file
 	// One call over every scope git reads (system, global, local, worktree, command; GIT_CONFIG_NOSYSTEM and GIT_CONFIG_SYSTEM as git
 	// takes them): rg reads only the global `core.excludesFile`, and no include.
+	let lines: string[];
 	try {
-		const set = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^(core\\.excludesfile|include(if)?\\..*)$"]).split("\n").filter(Boolean);
-		return set.length === 1 && /^global\tcore\.excludesfile /.test(set[0]) && rgExcludesFile() === set[0].slice(set[0].indexOf(" ") + 1);
+		lines = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^(core\\.excludesfile|core\\.ignorecase|include(if)?\\..*)$"]).split("\n").filter(Boolean);
 	} catch (e) {
-		return (e as { status?: number }).status === 1 && rgExcludesFile() === ""; // 1: none set, and rg must find none either
+		if ((e as { status?: number }).status !== 1) return false;
+		lines = []; // 1: none set
+	}
+	const ignoreCase = lines.filter((l) => /^\w+\tcore\.ignorecase( |$)/.test(l));
+	const set = lines.filter((l) => !ignoreCase.includes(l));
+	if (!(set.length === 0 ? rgExcludesFile() === "" : set.length === 1 && /^global\tcore\.excludesfile /.test(set[0]) && rgExcludesFile() === set[0].slice(set[0].indexOf(" ") + 1))) return false;
+	// With `core.ignorecase` (Windows' and macOS's default) git ignores `.ENV` lines without case, rg with case (#60): trust the skip only
+	// when git also ignores the file with case. Any value but a plain false counts as true (fails closed).
+	if (!ignoreCase.some((l) => !/ (false|no|off|0)$/i.test(l))) return true;
+	try {
+		fsr.count();
+		gitIn(root, root, ["-c", "core.ignorecase=false", "check-ignore", "-q", "--no-index", "--", relative(canonicalPath(root), canonicalPath(abs)).replace(/\\/g, "/")]);
+		return true;
+	} catch {
+		return false; // not ignored with case (exit 1), or git failed
 	}
 }
 /**
@@ -475,9 +491,13 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	if (name === "git" && !GIT_HISTORY.has(words[gi])) {
 		// A git alias (`-c alias.l='log -p' l`) runs its value: read it as the command it is (#53 review I3).
 		const scripts = shellScripts(words.slice(ci));
-		if (!scripts) return "unchecked";
-		for (const sc of scripts) for (const w of shellSegments(sc)) {
-			const hit = w.join(" ") !== words.join(" ") ? recursiveCredentialRead(cwd, w, fsr, budget, moved) : undefined;
+		// `git submodule foreach` runs its script in each submodule (#58).
+		const foreach = words[gi] === "submodule" && words.includes("foreach");
+		const work = foreach ? gitWorkDir(cwd, words, ci, gi) : cwd;
+		const dirs = !foreach ? [cwd] : work === undefined ? undefined : withSubmodules(work, fsr);
+		if (!scripts || !dirs) return "unchecked";
+		for (const sc of scripts) for (const w of shellSegments(sc)) for (const dir of dirs) {
+			const hit = w.join(" ") !== words.join(" ") ? recursiveCredentialRead(dir, w, fsr, budget, moved) : undefined;
 			if (hit) return hit;
 		}
 	}
@@ -599,8 +619,9 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
  * The credential files (not templates) that `git log --name-status -z` output names as added, and the names each was renamed to (a
  * rename chain is followed), so `git log -p -- npmrc.bak` after `git mv .npmrc npmrc.bak` counts (review M4).
  */
+/** A credential file by name, not a template: for names git prints from history or the index, whose file may not exist. */
+const credential = (f: string) => isCredentialName(f) && !ENV_TEMPLATES.has(basename(f).toLowerCase());
 function historyCredentials(out: string): string[] {
-	const credential = (f: string) => isCredentialName(f) && !ENV_TEMPLATES.has(basename(f).toLowerCase());
 	const t = out.split("\0").filter(Boolean);
 	const found = new Set<string>();
 	const renames: [string, string][] = [];
@@ -673,14 +694,16 @@ function gitWorkDir(cwd: string, words: string[], k: number, si: number): string
 
 /**
  * For crew roles (#53): the first credential file (`isCredentialName`, not a template) that git tracks in the repository (`gitFiles`,
- * submodules included, listed once per call on `fsr`), or that a commit on any ref deleted (#55; renames read as deletions), and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
+ * submodules included, listed once per call on `fsr`), or that any commit added on any ref or reflog (#55) or in a named revision none
+ * reaches (`FETCH_HEAD`, #58), and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
  * `diff-files`, `format-patch --stdout`, `stash`, `cat-file` or plain `grep` may print (`gitPrintsContent`). A pathspec that names none of
  * them leaves it out: the words after `--`; else, when every option takes no value (`GIT_FLAG`), the first word that exists on disk and
  * every word after it (git refuses a word that is both a path and a revision). One with `:` magic, a glob or `\` leaves nothing out, and
  * none does after a `cd` (`moved`). A `<rev>:<path>` word (plain revision) of `show` or `cat-file` prints only that blob; any other word
- * with `:` (`:/text`, `:0:path`, `@{...}`) is read as a revision whose content counts, whatever the pathspec. A plain `git diff [--cached]` whose credential files did not change
- * prints none of them: one more git call checks that, within the resolver's budget. `unchecked` when git cannot list the files or is
- * pointed at another repository (`gitWorkDir`).
+ * with `:` (`:/text`, `:0:path`, `@{...}`) is read as a revision whose content counts, whatever the pathspec; for every subcommand a credential
+ * name after `<rev>:`, `:` or `:<n>:` counts (#58). A plain `git diff [--cached]` whose credential files did not change prints none of them:
+ * one more git call checks that, within the resolver's budget; `--cached` also counts a staged deletion (#58). `unchecked` when git cannot
+ * list the files or is pointed at another repository (`gitWorkDir`).
  */
 function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: number, fsr: RealPaths, moved = false): string | undefined {
 	const [sub, args] = [words[gi], words.slice(gi + 1)];
@@ -695,15 +718,16 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	const colon = sub === "show" || sub === "cat-file" ? before.filter((o) => !o.startsWith("-") && o.includes(":")) : [];
 	const blob = colon.map(blobPath).find((p) => p !== undefined && (isCredentialName(p) || GLOB_CHARS.test(p)));
 	if (blob !== undefined) return blob; // `git show HEAD:.env` prints that blob in any format
+	// For every subcommand, a credential name after `<rev>:` or an index's `:` / `:<n>:` (`git diff HEAD:.env x`, `git show :.env`, #58).
+	const named = before.filter((o) => !o.startsWith("-")).map((o) => blobPath(o) ?? /^:(?:[0-3]:)?(?!\/)(.+)$/.exec(o)?.[1]).find((p) => p !== undefined && isCredentialName(p));
+	if (named !== undefined) return named;
 	const unclear = colon.some((o) => blobPath(o) === undefined); // a pathspec does not limit such an object (`git show :0:.env -- src`)
 	if ((sub === "diff" && args.includes("--no-index")) || !gitPrintsContent(sub, args)) return undefined;
 	const dir = gitWorkDir(cwd, words, ci, gi);
 	if (dir === undefined) return "unchecked";
 	const root = gitRoot(dir);
 	if (!root) return undefined; // no repository: git prints nothing
-	const key = `${root}\0tracked`;
-	if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, gitFiles(root, false, 0, true));
-	const files = fsr.gitLists.get(key);
+	const files = trackedFiles(fsr, root);
 	if (!files) return "unchecked";
 	let ops = before.filter((a) => !a.startsWith("-") || a === "-");
 	let flagsOnly = before.every((a) => !a.startsWith("-") || a === "-" || GIT_FLAG.test(a));
@@ -726,38 +750,63 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	const norm = specs?.map((p) => (/^:|[*?[\\]/.test(p) ? "" : relative(root, resolve(dir, p)).replace(/\\/g, "/").toLowerCase()));
 	// History may hold a credential file deleted since (#55): unless the command reads only the work tree and index (a plain `git diff`
 	// or `git grep`), one `git log --all --diff-filter=D` per repository and tool call, within the budget; on error it counts.
-	const deletedKey = `${root}\0deleted`;
 	const history = !((sub === "diff" || sub === "grep") && !revs.length);
-	if (history && !fsr.gitLists.has(deletedKey)) {
-		let gone: string[] | undefined;
-		try {
-			fsr.count();
-			// Pinned against the config (review 2 N4): root commits shown, renames (not copies) found, each merge against each parent.
-			gone = historyCredentials(gitIn(root, root, ["-c", "log.showSignature=false", "-c", "log.showRoot=true", "-c", "diff.renames=true", "log", "--all", "--reflog", "--diff-merges=separate",
-				"--diff-filter=ACR", "--name-status", "--no-relative", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff"], 30_000));
-		} catch {
-			gone = undefined;
+	// Each list once per tool call, within the budget; on an error it counts (`unchecked`).
+	const fromLog = (key: string, range: string[]) => {
+		if (!fsr.gitLists.has(key)) {
+			let names: string[] | undefined;
+			try {
+				fsr.count();
+				// Pinned against the config (review 2 N4): root commits shown, renames (not copies) found, each merge against each parent.
+				names = historyCredentials(gitIn(root, root, ["-c", "log.showSignature=false", "-c", "log.showRoot=true", "-c", "diff.renames=true", "log", "--ignore-missing", ...range, "--diff-merges=separate",
+					"--diff-filter=ACR", "--name-status", "--no-relative", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff", "--"], 30_000));
+			} catch {
+				names = undefined;
+			}
+			fsr.gitLists.set(key, names);
 		}
-		fsr.gitLists.set(deletedKey, gone);
-	}
-	const deleted = history ? fsr.gitLists.get(deletedKey) : [];
-	if (!deleted) return "unchecked";
-	let hits = [...files, ...deleted].filter((f) => {
-		const lower = f.toLowerCase();
-		const listed = f.endsWith("/") || (isCredentialName(f) && !isEnvTemplate(root, f, true)) || deleted.includes(f); // history names are credential files already
-		return listed && (!norm || norm.some((s) => s === "" || lower === s || lower.startsWith(`${s}/`) || (f.endsWith("/") && s.startsWith(lower))));
-	});
-	// A plain `git diff` or `git diff --cached` prints only what changed: one more git call, if the budget allows it.
+		return fsr.gitLists.get(key);
+	};
+	// History may hold a credential file deleted since or on another ref (#55): one `git log --all --reflog` per repository; and a named
+	// revision no ref or reflog reaches (`FETCH_HEAD`, a dangling commit) adds its own history (#58; a word that is no revision is skipped).
+	// Revisions from stdin or alternates cannot be read (fails closed).
+	const all = history ? fromLog(`${root}\0deleted`, ["--all", "--reflog"]) : [];
+	const beyond = history && revs.length ? fromLog(`${root}\0named\0${revs.join("\0")}`, [...revs, "--not", "--all", "--reflog"]) : [];
+	if (!all || !beyond || (history && args.some((a) => a === "--stdin" || a === "--alternate-refs"))) return "unchecked";
+	const deleted = [...all, ...beyond];
+	const inSpec = (f: string) => !norm || norm.some((s) => s === "" || f.toLowerCase() === s || f.toLowerCase().startsWith(`${s}/`) || (f.endsWith("/") && s.startsWith(f.toLowerCase())));
+	// History names are credential files already.
+	let hits = [...files, ...deleted].filter((f) => (f.endsWith("/") || (isCredentialName(f) && !isEnvTemplate(root, f, true)) || deleted.includes(f)) && inSpec(f));
+	// A plain `git diff` or `git diff --cached` prints only what changed: one more git call, if the budget allows it. `--cached` also prints
+	// a staged deletion (`git rm --cached .env`), which no listing holds: every changed name is read, and a credential name counts (#58).
 	// A file in a submodule (a folder with its own `.git` below the root) is kept: the superproject's diff-files does not see it.
 	const inSubmodule = (f: string) => f.split("/").slice(0, -1).some((_, n, a) => existsSync(join(root, ...a.slice(0, n + 1), ".git")));
-	if (hits.length && !hits.some((f) => f.endsWith("/") || inSubmodule(f)) && sub === "diff" && !revs.length && fsr.calls < fsr.budget) {
-		fsr.calls++;
+	const cached = args.includes("--cached") || args.includes("--staged");
+	if (sub === "diff" && !revs.length && (hits.length || cached) && !hits.some((f) => f.endsWith("/") || inSubmodule(f))) {
 		try {
-			const cached = args.includes("--cached") || args.includes("--staged");
-			const changed = new Set(gitIn(root, root, [...(cached ? ["diff-index", "--cached"] : ["diff-files"]), "--name-only", "-z", ...(cached ? ["HEAD"] : []), "--", ...hits.map((f) => `:(literal)${f}`)]).split("\0"));
-			hits = hits.filter((f) => changed.has(f));
+			fsr.count();
+			const index = (base: string) => gitIn(root, root, ["diff-index", "--cached", "--name-only", "-z", base, "--"]);
+			let out: string;
+			if (!cached) out = gitIn(root, root, ["diff-files", "--name-only", "-z", "--", ...hits.map((f) => `:(literal)${f}`)]);
+			else {
+				try {
+					out = index("HEAD");
+				} catch (e) {
+					// No commit yet (HEAD unborn: `rev-parse --verify -q` exits 1): the index against the empty tree (#64 review M2); any other error counts.
+					fsr.count();
+					let unborn = false;
+					try {
+						gitIn(root, root, ["rev-parse", "--verify", "-q", "HEAD"]);
+					} catch (r) {
+						unborn = (r as { status?: number }).status === 1;
+					}
+					if (!unborn) throw e;
+					out = index(gitIn(root, root, ["hash-object", "-t", "tree", "--stdin"]).trim());
+				}
+			}
+			hits = out.split("\0").filter((f) => hits.includes(f) || (cached && credential(f) && inSpec(f)));
 		} catch {
-			// git failed: keep every hit (fails closed)
+			if (cached) return "unchecked"; // a staged deletion cannot be ruled out (over the budget, or git failed); else every hit stays
 		}
 	}
 	const f = hits[0];
@@ -787,8 +836,9 @@ export function environFileLink(cwd: string, words: string[], fsr = new RealPath
 
 /**
  * Whether a `cd` target (a shell word, quotes removed) is the project root itself: Claude Code's `cd "<project>" &&`. Not a subfolder,
- * which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`). No path transform: the
- * word is `.`, `./`, or `cwd` as given; on win32 also with `\` and `/` swapped, the drive letter in either case, or as git-bash's `/c/...`. A word with `@`,
+ * which may hold a planted git repository whose config runs a program at `git status` (`core.fsmonitor`). The word is `.`, `./`, or `cwd`
+ * as given; on win32 also with `\` and `/` swapped, the drive letter in either case, or as git-bash's `/c/...`; or, on the OS the gate runs
+ * on, an absolute path to a folder that exists whose real path (`realpathSync.native`: links, an 8.3 name) is `cwd`'s (#64). A word with `@`,
  * a leading `~` (bash expands it only there; `FURKAN~1` is literal) or `-`, `file:`, a glob or brace, `$`, a character outside printable ASCII, a `..` segment, or a segment that ends in a
  * dot or space never is (bash, Pi and Windows each read those their own way).
  */
@@ -797,7 +847,15 @@ function isProjectRoot(cwd: string, target: string, platform: NodeJS.Platform): 
 	if (/[@$*?[\]{}]|file:|^[-~]|[^\x20-\x7e]|(^|[\\/])\.\.([\\/]|$)|[. ]([\\/]|$)/i.test(target)) return false;
 	// Only the drive letter in any case: NTFS can make a folder case-sensitive, so the rest must match as given.
 	const win = (p: string) => p.replace(/\\/g, "/").replace(/^\/([a-z])(?=\/|$)/i, "$1:").replace(/^[a-z]:/i, (d) => d.toLowerCase());
-	return platform === "win32" ? win(target) === win(cwd) : target === cwd;
+	if (platform === "win32" ? win(target) === win(cwd) : target === cwd) return true;
+	// Another absolute spelling of the same folder, as the OS names both (#64): Windows' 8.3 `FURKAN~1` for the long name, a link above it.
+	// Only an absolute word (bash looks a relative one up in CDPATH), and only on the OS the gate runs on (`canonicalPath` reads its disk).
+	if (platform !== process.platform || !(platform === "win32" ? win32 : posix).isAbsolute(target)) return false;
+	try {
+		return realpathSync.native(target) === canonicalPath(cwd); // a folder that exists
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -827,8 +885,10 @@ function readOnlyParts(command: string): string[] | undefined {
 	let quote = "";
 	for (let i = 0; i < command.length; i++) {
 		const c = command[i];
-		// `$`, backticks and `\` are rejected inside double quotes too, where they still work; single quotes keep everything literal.
-		if (quote !== "'" && /[\r\n`$\\]/.test(c)) return undefined;
+		// `$`, backticks and `\` are rejected inside double quotes too, where they still work; single quotes keep everything literal. A `cd`
+		// target in double quotes may hold a `\` that bash keeps (not before `$`, a backtick, `"`, `\` or a newline): `cd "C:\Users\x"` (#64).
+		const literalBackslash = c === "\\" && quote === '"' && /^\s*cd\s+"[^"]*$/.test(cur) && !/["\\$`\r\n]/.test(command[i + 1] ?? "\n");
+		if (quote !== "'" && /[\r\n`$\\]/.test(c) && !literalBackslash) return undefined;
 		if (!quote && /[<>(){}]/.test(c)) return undefined;
 		if (quote) {
 			if (c === quote) quote = "";
@@ -1470,8 +1530,11 @@ function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): strin
 			else if (v === "~") hits.push(outside(v) ?? "");
 		}
 	}
-	// A search pattern names no path (#49), also here: `grep -rn '~/.npmrc' docs` reads docs only (#53 review I6).
-	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true, fsr, notPathWords(command), LONG_TEXT_OPTIONS)])];
+	// A search pattern names no path (#49), also here: `grep -rn '~/.npmrc' docs` reads docs only (#53 review I6). Nor does a `cd` to the
+	// project root in another spelling (`isProjectRoot`: an 8.3 name, a link, #64), which the text alone puts outside.
+	const words = shellWords(command);
+	const roots = words.filter((w, i) => i > 0 && CD_COMMANDS.has(commandName(words[i - 1])) && isProjectRoot(cwd, w, process.platform));
+	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true, fsr, new Set([...notPathWords(command), ...roots]), LONG_TEXT_OPTIONS)])];
 }
 
 /**
@@ -1803,6 +1866,13 @@ function shellScripts(words: string[]): string[] | undefined {
 				const v = k >= 0 ? words[k + 1] : undefined;
 				if (v !== undefined && v.startsWith("!")) return undefined;
 				if (v !== undefined) out.push(`git ${v}`);
+			}
+			// `git submodule foreach <command>` runs the command in a shell in each submodule (#58): read as `sh -c` is; an option it does not know fails closed.
+			let k = si + 1;
+			while (words[si] === "submodule" && /^(-q|--quiet)$/.test(words[k] ?? "")) k++;
+			if (words[si] === "submodule" && words[k] === "foreach") {
+				for (k++; /^-/.test(words[k] ?? "") && words[k] !== "--"; k++) if (!/^(-q|--quiet|--recursive)$/.test(words[k])) return undefined;
+				out.push(words.slice(words[k] === "--" ? k + 1 : k).join(" "));
 			}
 		} else if (name === "env") {
 			const k = at(/^(-[A-Za-z]*S|--split-string(=|$))/);
@@ -2317,6 +2387,9 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 		if (is("cmake") && args.some((a) => a.toLowerCase() === "environment")) return true;
 		if (is(/^(npm|pnpm|yarn)$/) && /^(run|run-script)? ?env$/.test(args.filter((a) => !a.startsWith("-")).slice(0, 2).join(" "))) return true;
 		if (is("eval") && readsEnvironment(args.join(" "))) return true;
+		// A git alias's shell value and `git submodule foreach`'s script are command lines of their own (#58).
+		const gitScripts = is("git") ? shellScripts([t.word, ...args]) : [];
+		if (!gitScripts || gitScripts.some(readsEnvironment)) return true;
 		if (is(ENV_SHELLS) || is(/^(su|runuser)$/)) {
 			if (is(ENV_SHELLS) && (piped || args.includes("-s") || ops.some((o) => o === "<<" || o === "<<<"))) return true;
 			// `bash -c '<script>'`, `bash -lc ...`, `sh -c -e '<script>'`, `su -c ...`, `cmd /c ...`: the script is a command line of its own.
@@ -2575,14 +2648,23 @@ function remoteUrlListingAt(cwd: string, name: string, words: string[], k: numbe
  */
 export function printsRemoteUrl(cwd: string, command: string): boolean {
 	const dirs = new Set<string>();
+	const foreach = new Set<string>();
 	let elsewhere = false;
+	let unknownSubs = false;
+	const fsr = new RealPaths();
 	const failed = printerIn(command, (n, w, k) => {
 		const d = remoteUrlListingAt(cwd, n, w, k);
 		if (d === null) elsewhere = true;
 		else if (d !== undefined) dirs.add(d);
+		// A listing in a `git submodule foreach` script reads each submodule's config (#58): all of them are read (a superset).
+		const si = n === "git" && w.includes("foreach") ? subcommand(w, k + 1, GIT_VALUE_OPTS) : -1;
+		const work = w[si] === "submodule" ? gitWorkDir(cwd, w, k, si) : null;
+		const subs = work === null ? [] : work === undefined ? undefined : withSubmodules(work, fsr);
+		if (!subs) unknownSubs = true;
+		else subs.forEach((s) => foreach.add(s));
 		return false;
 	});
-	return failed || elsewhere || [...dirs].some((d) => configHoldsUserinfo(d));
+	return failed || elsewhere || (dirs.size > 0 && unknownSubs) || [...dirs, ...(dirs.size ? foreach : [])].some((d) => configHoldsUserinfo(d));
 }
 
 /** Userinfo that may be a secret: `scheme://user:pass@` for any scheme, `scheme://token@` for http(s) and ftp(s); a bare SSH user name (`ssh://git@`) is none. */
@@ -2646,8 +2728,9 @@ function gitDirWalkStarts(words: string[]): string[] {
  * The git config files a recursive read from folder `top` reads (#55): of every `.git` folder or bare repository at any depth below `top`
  * but in `node_modules`, its `config` and each `modules/**\/config` (submodules, nested too). In a git repository git lists what may hold
  * one (`gitFiles`: a nested repository or an ignored folder as `dir/`, walked; a submodule's own `.git`; an untracked bare repository's
- * `config`); outside one, or for a reader that follows links, a readdir walk. Listings count against `budget` (entries, as the #48 walk)
- * and each git listing against the resolver's budget; over either it throws (fails closed).
+ * `config`; and every folder git enters, for a `.git` it does not list, #58); outside one, or for a reader that follows links, a readdir
+ * walk. Listings and folder checks count against `budget` (entries, as the #48 walk) and each git listing against the resolver's budget;
+ * over either it throws (fails closed).
  */
 function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: { left: number }): string[] {
 	const configs = new Set<string>();
@@ -2672,6 +2755,21 @@ function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: {
 			for (const e of list(at)) if (e.isDirectory()) queue.push(join(at, e.name));
 		}
 	};
+	// A `.git` entry as a repository, whether or not git lists it (#58): a folder, or a file whose `gitdir:` names one; an unreadable file throws (fails closed).
+	const checked = new Set<string>();
+	const addDotGit = (folder: string) => {
+		if (checked.has(folder)) return;
+		checked.add(folder);
+		if (--budget.left < 0) throw new Error("too large to check");
+		const g = join(folder, ".git");
+		const st = lstatSafe(g);
+		if (follow ? isGitDir(g) : st?.isDirectory()) addGitDir(g);
+		else if (st?.isFile()) {
+			const to = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(g, "utf8"))?.[1];
+			if (to === undefined) throw new Error(`${g} names no gitdir`);
+			addGitDir(resolve(folder, to));
+		}
+	};
 	const seen = new Set<string>();
 	for (const queue = [top]; queue.length; ) {
 		const dir = queue.shift()!;
@@ -2681,17 +2779,17 @@ function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: {
 			addGitDir(dir); // a bare repository
 			continue;
 		}
-		const dotGit = join(dir, ".git");
-		if (follow ? isGitDir(dotGit) : lstatSafe(dotGit)?.isDirectory()) addGitDir(dotGit);
-		const useGit = !follow && (dir === top || existsSync(dotGit));
+		addDotGit(dir);
+		const useGit = !follow && (dir === top || existsSync(join(dir, ".git")));
 		if (useGit) fsr.count();
 		const listed = useGit ? gitListing(fsr, dir, true) : undefined;
 		for (const rel of listed ?? []) {
 			const parts = rel.replace(/\/$/, "").split("/");
 			if (parts.includes("node_modules")) continue;
 			const abs = join(dir, ...parts);
+			// Every folder git enters may hold a `.git` it does not list: `git init` in a folder whose files the outer repository tracks (#58), a submodule.
+			for (let n = 1; n < parts.length && parts[n - 1] !== ".git"; n++) addDotGit(join(dir, ...parts.slice(0, n)));
 			if (rel.endsWith("/")) queue.push(abs); // a nested repository or an ignored folder
-			else if (parts.at(-1) === ".git" && lstatSafe(abs)?.isDirectory()) addGitDir(abs); // a submodule's own .git folder
 			else if (parts.at(-1) === "config" && isGitDir(dirname(abs))) configs.add(abs); // an untracked bare repository
 		}
 		// From inside an ignored folder git lists only `./`: that folder is walked (review C1).
@@ -2710,6 +2808,20 @@ function gitListing(fsr: RealPaths, top: string, ignored: boolean): string[] | u
 	const key = `${top}\0${ignored}`;
 	if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, gitFiles(top, ignored));
 	return fsr.gitLists.get(key);
+}
+/** The files repository `root` tracks, submodules included (`gitFiles`), once per tool call. */
+function trackedFiles(fsr: RealPaths, root: string): string[] | undefined {
+	const key = `${root}\0tracked`;
+	if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, gitFiles(root, false, 0, true));
+	return fsr.gitLists.get(key);
+}
+/** The repository of `dir` and every submodule in it, nested ones too (`git submodule foreach --recursive`, #58); undefined when git cannot list them. */
+function withSubmodules(dir: string, fsr: RealPaths): string[] | undefined {
+	const root = gitRoot(dir);
+	if (!root) return [dir];
+	const files = trackedFiles(fsr, root);
+	if (!files || files.some((f) => f.endsWith("/"))) return undefined; // a submodule git could not list
+	return [root, ...files.filter((f) => f.endsWith("/.git")).map((f) => join(root, f.slice(0, -5)))];
 }
 
 /**
@@ -2754,7 +2866,9 @@ const HOME_CREDENTIALS = [".git-credentials", ".config/gh/hosts.yml", ".docker/c
 /** Files in those folders that hold no secret: ssh's known hosts and public keys. */
 const HOME_NOT_CREDENTIAL = /^\.ssh\/(.*\/)?(known_hosts(\.old)?|[^/]*\.pub)$/;
 /** One file each `**` entry may hold, for globs and folders above them. */
-const HOME_CREDENTIAL_SAMPLES = [...HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db")), ".ssh/id_rsa"];
+const HOME_CREDENTIAL_SAMPLES = [...HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db")), ".ssh/id_rsa", ".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_dsa"];
+/** Every folder and file name in those paths: a word without one names no home credential file, so it needs no resolving. */
+const HOME_CREDENTIAL_PARTS = new Set(HOME_CREDENTIALS.flatMap((c) => c.split("/")).filter((x) => x !== "**"));
 /** The home folder as a word may start with it: `~` or `~user` (read as the home folder, fails closed), `$HOME`, `${HOME}`, `%USERPROFILE%`, `$env:USERPROFILE`, `$env:HOME`. */
 const HOME_WORD = /^(~[^/\\]*|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:(USERPROFILE|HOME))(?=[\\/]|$)/i;
 
@@ -2764,20 +2878,36 @@ const HOME_WORD = /^(~[^/\\]*|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:(USERPROFILE
  * absolute glob above the home folder, `/home/*\/.netrc`), and with `folder` a folder above one (a recursive read's start, a folder tool).
  */
 export function isHomeCredentialPath(cwd: string | undefined, p: string, folder = false, expand = true): boolean {
-	const home = homedir().replace(/\\/g, "/");
+	const home = homedir();
 	// `~name/` is another user's home, read as ours: with `..` after it, or ending in a credential file, it counts anyway (#53 review R8).
 	const other = expand ? /^~[^/\\]+[/\\](.*)$/.exec(p)?.[1].replace(/\\/g, "/").toLowerCase() : undefined;
 	if (other !== undefined && (other.split("/").includes("..") || HOME_CREDENTIALS.some((c) => `/${other}`.endsWith(`/${c}`) || (c.endsWith("/**") && `/${other}`.includes(`/${c.slice(0, -2)}`))))) return true;
 	const v = piPath(expand ? p.replace(HOME_WORD, () => home) : p.startsWith("~") ? `./${p}` : p).replace(/\\/g, "/");
 	if (cwd === undefined && !isAbsolute(v)) return false;
-	const abs = resolve(cwd ?? "/", v).replace(/\\/g, "/");
+	const abs = resolve(cwd ?? "/", v);
+	// Also as the OS names the part before the first glob, against the home folder so named (`canonicalPath`): a link, or on Windows an
+	// 8.3 name (`C:\Users\FURKAN~1`) where homedir() gives the long one (#64).
+	// Only for a word that may name one (a glob, a folder, a credential file's name or folder): resolving costs file-system calls.
+	const segs = abs.split(/[\\/]/);
+	const k = segs.findIndex((x) => GLOB_CHARS.test(x));
+	if (homeCredentialMatch(home, abs, folder)) return true;
+	if (!folder && k < 0 && !segs.some((x) => HOME_CREDENTIAL_PARTS.has(x.toLowerCase()))) return false;
+	const real = k < 0 ? canonicalPath(abs) : `${canonicalPath(`${segs.slice(0, k).join("/")}/`)}/${segs.slice(k).join("/")}`;
+	return homeCredentialMatch(canonicalPath(home), real, folder);
+}
+
+/** `isHomeCredentialPath` for absolute `abs` and home folder `home`, either separator: a glob by segment, else the path from the home folder. */
+export function homeCredentialMatch(homeDir: string, absPath: string, folder: boolean): boolean {
+	const [home, abs] = [homeDir, absPath].map((x) => x.replace(/\\/g, "/").replace(/(.)\/+$/, "$1"));
 	if (GLOB_CHARS.test(abs)) {
 		// Segment by segment, as bash matches: a glob segment matches a dot name only when it starts with a dot (`/*/*` misses `.netrc`).
 		const pat = abs.split("/").map((x) => ({ x, g: segmentMatcher(x) }));
-		const matches = (path: string[]) => path.length === pat.length && path.every((x, n) => pat[n].g.test(x) && (!x.startsWith(".") || pat[n].x.startsWith(".")));
+		const segOk = (x: string, n: number) => pat[n].g.test(x) && (!x.startsWith(".") || pat[n].x.startsWith("."));
+		const matches = (path: string[]) => path.length === pat.length && path.every(segOk);
 		const files = HOME_CREDENTIAL_SAMPLES.map((s) => `${home}/${s}`.split("/"));
-		// A glob below ~/.ssh counts unless it can match only `known_hosts*` or `*.pub` names (`cat ~/.ssh/id_*`, review 3 R3-2).
-		const ssh = abs.toLowerCase().startsWith(`${home}/.ssh/`.toLowerCase()) && !/^known_hosts|\.pub$/i.test(abs.split("/").pop() ?? "");
+		// A glob below a folder that may be ~/.ssh (`~/.ssh/id_*`, `~/.s*/id_ed25519`, #63) counts unless it can match only `known_hosts*` or `*.pub` names (review 3 R3-2).
+		const sshAt = [...home.split("/"), ".ssh"];
+		const ssh = pat.length > sshAt.length && sshAt.every(segOk) && !/^known_hosts|\.pub$/i.test(abs.split("/").pop() ?? "");
 		return ssh || files.some((f) => matches(f) || (folder && f.some((_, n) => n > 0 && matches(f.slice(0, n)))));
 	}
 	const rel = relative(home, abs).replace(/\\/g, "/").toLowerCase();
@@ -2850,7 +2980,6 @@ export function toolReadsCredential(cwd: string, tool: string, input: Record<str
 	if (tool === "read" || !fsr.entries(real)) {
 		const hit = readerLinkHits(cwd, ["cat", piPath(raw)], fsr).find((h) => / \((a credential file|too large to check|a link that leads outside the project)\)$/.test(h));
 		if (hit) return hit;
-		if (candidatePaths(cwd, raw, fsr).some((c) => c.outside && isCredentialName(c.rel))) return `${raw} (a credential file outside the project)`;
 	}
 	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", "-e", "x", "--", raw] : ["read", raw], fsr);
 	if (config || !crew || tool !== "grep") return config;
