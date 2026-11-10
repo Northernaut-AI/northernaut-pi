@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, credentialReadIn, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -1840,5 +1840,42 @@ describe("rarer gate gaps (#65, #66)", () => {
 		const outside = join(base, "p66-no-repo");
 		mkdirSync(outside);
 		assert.equal(reach("git cat-file --batch", outside), undefined); // no repository: git prints nothing
+	}));
+	test("#65 item 2: a history reader after `cd` into a nested repository is checked against that repository's own history", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const d = repo("p65-cd", { "a.ts": "x\n", "src/b.ts": "y\n" }, ["a.ts", "src/b.ts"]);
+		const x = withDeletedEnv("p65-cd-nested"); // vendor/x: a repository of its own that once held a .env
+		mkdirSync(join(d, "vendor"));
+		execFileSync("cp", ["-r", x, join(d, "vendor", "x")]);
+		const y = repo("p65-cd-clean", { "c.ts": "z\n" }, ["c.ts"]);
+		execFileSync("cp", ["-r", y, join(d, "vendor", "y")]);
+		symlinkSync(join(d, "vendor", "x"), join(d, "vlink"));
+		const refused = ["cd vendor/x && git log -p", "cd vendor/x; git log -p", 'cd "vendor/x" && git show HEAD~1', "cd ./vendor/x && git diff HEAD~1 HEAD", "cd vendor/x && ls && git log -p", "cd vlink && git log -p", "cd vendor && cd x && git log -p",
+			"pushd vendor/x && git log -p", "cd vendor/x && git archive HEAD", "(cd vendor/x && git log -p)", `cd "${join(d, "vendor", "x")}" && git log -p`, "git -C vendor/x log -p",
+			// A target the gate cannot follow: a git history reader after it is refused (fails closed).
+			"cd $X && git log -p", "cd - && git log -p", "cd vendor/* && git log -p", "cd ~root && git log -p", "popd && git log -p", "cd $(pwd)/vendor/x && git log -p"];
+		for (const c of refused) {
+			assert.ok(await crewRefused(c, d), c);
+			// This rule is for crew roles: a person's session goes on to Jev as before (a target the gate cannot follow is asked about by other rules).
+			if (!/[$~*]|cd -|popd/.test(c)) assert.equal((await gateWith(c, {}, { rating: 0 }, d)).verdict, undefined, c);
+		}
+		// The nested repository's clean forms, a clean nested repository, and no history reader: Jev decides, as before.
+		for (const c of ["cd vendor/x && git log --oneline", "cd vendor/x && git status", "cd vendor/y && git log -p", "cd src && git log -p", "cd vendor/x && ls", "cd vendor/y && git show HEAD --stat"]) {
+			assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		}
+		// The rule itself (the gate's crew-state rule refuses some of these first): a cd it cannot follow stops a git history reader only.
+		const at = (c: string) => credentialReadIn(d, shellSegments(c, false), shellSegments(c, false).length - 1, new RealPaths(500));
+		assert.equal(at("cd - && git log -p"), "unchecked");
+		assert.equal(at("cd - && git -c alias.l='log -p' l"), "unchecked");
+		assert.equal(at("cd - && git log --oneline"), "unchecked"); // a history reader by name: the output format does not matter once the repository is unknown
+		assert.equal(at("cd - && git status"), undefined);
+		assert.equal(at("cd - && ls"), undefined);
+		assert.equal(at("cd vendor/x && git log --oneline"), undefined);
+		assert.equal(at("cd vendor/x && git log -p"), ".env");
+		// The project's own list still counts after a `cd` (a `cd` in a subshell leaves the shell in the project).
+		const own = withDeletedEnv("p65-cd-own");
+		for (const c of ["cd src; git log -p", "(cd vendor/y); git log -p"]) assert.ok(await crewRefused(c, own), c);
+		// The `cd` to the project itself (Claude Code's prefix) keeps its own rules: the path limit still leaves a credential file out.
+		const tracked = repo("p65-cd-root", { "a.ts": "x\n", "src/b.ts": "y\n", ".env": "FAKE=1\n" }, ["a.ts", "src/b.ts", ".env"]);
+		assert.ok(await crewRefused(`cd "${tracked}" && git log -p`, tracked));
 	}));
 });

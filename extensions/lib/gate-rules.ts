@@ -499,9 +499,12 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 		const work = foreach ? gitWorkDir(cwd, words, ci, gi) : cwd;
 		const dirs = !foreach ? [cwd] : work === undefined ? undefined : withSubmodules(work, fsr);
 		if (!scripts || !dirs) return "unchecked";
-		for (const sc of scripts) for (const w of shellSegments(sc)) for (const dir of dirs) {
-			const hit = w.join(" ") !== words.join(" ") ? recursiveCredentialRead(dir, w, fsr, budget, moved) : undefined;
-			if (hit) return hit;
+		for (const sc of scripts) {
+			const inner = shellSegments(sc);
+			for (const [k, w] of inner.entries()) for (const dir of dirs) {
+				const hit = w.join(" ") !== words.join(" ") ? credentialReadIn(dir, inner, k, fsr, budget, moved) : undefined;
+				if (hit) return hit;
+			}
 		}
 	}
 	if (name === "git" && GIT_HISTORY.has(words[gi]) && words[gi] !== "grep") return gitHistoryCredential(cwd, words, ci, gi, fsr, moved);
@@ -2182,6 +2185,16 @@ const HIDDEN_CODE_COMMANDS = new Set(["alias", "shopt", "trap", "enable"]);
 /** A loop or a function runs its `cd` any number of times, which a single pass cannot follow. */
 const REPEATS = /(^|[\s;&|(){}])(for|while|until|select|function)(?=\s|$)|[\w.:-]\s*\(\s*\)/;
 
+/**
+ * Why a `cd` (`name`, target `to`) cannot be followed, or undefined: `popd`, a `cd -`, `~user`, a variable or a glob go where the gate cannot know,
+ * and with CDPATH set `cd x` may go to <CDPATH entry>/x: only a target bash never looks up in CDPATH can be followed.
+ */
+function cdCannotBeFollowed(name: string, to: string | undefined): string | undefined {
+	if (name.startsWith("pop") || (name === "pushd" && to === undefined) || to === "-" || /^[+-]\d+$/.test(to ?? "") || /[$`*?[{]/.test(to ?? "") || UNCHECKABLE_TILDE.test(to ?? "")) return "cd target cannot be followed";
+	if (process.env.CDPATH && to !== undefined && !/^[./~]/.test(to) && !isAbsolute(to)) return "CDPATH is set, so the cd target cannot be followed";
+	return undefined;
+}
+
 /** Where a `cd` segment's target is, or undefined when there is none (bash then goes to `~`). `--` ends the options. */
 function cdTarget(words: string[], ci: number): string | undefined {
 	const args = words.slice(ci + 1);
@@ -2237,11 +2250,8 @@ export function crewStateInCommand(cwd: string, command: string, homes: string[]
 			}
 			if (CD_COMMANDS.has(name)) {
 				const to = cdTarget(words, ci);
-				if (name.startsWith("pop") || (name === "pushd" && to === undefined) || to === "-" || /^[+-]\d+$/.test(to ?? "") || /[$`*?[{]/.test(to ?? "") || UNCHECKABLE_TILDE.test(to ?? "")) {
-					return `${words.join(" ")} (cd target cannot be followed)`;
-				}
-				// With CDPATH set, `cd x` may go to <CDPATH entry>/x: only a target bash never looks up in CDPATH can be followed.
-				if (process.env.CDPATH && to !== undefined && !/^[./~]/.test(to) && !isAbsolute(to)) return `${words.join(" ")} (CDPATH is set, so the cd target cannot be followed)`;
+				const why = cdCannotBeFollowed(name, to);
+				if (why) return `${words.join(" ")} (${why})`;
 				dir = resolve(dir, piPath(to ?? "~"));
 			}
 		}
@@ -2298,6 +2308,52 @@ const ENV_SHELLS = /^(sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd)$/;
 const ENV_INTERPRETERS = /^(tclsh|wish|python\d*(\.\d+)?|node|perl|ruby|php|lua|rscript|deno|bun|awk|gawk)$/;
 /** Whether a simple command changes the folder (`cd`, `pushd`...): the words after it are read from another folder. */
 export const changesFolder = (words: string[]) => CD_COMMANDS.has(commandName(words[commandIndex(words)] ?? ""));
+
+/**
+ * The folders the shell may be in at segment `n` of `segments` (`shellSegments`), after the `cd`s before it, from `cwd`: each target as bash
+ * reads it and as Pi's path code does (`piPath`), through links as the kernel walks them (`physicalTarget`). Undefined when no `cd` came before;
+ * null when one cannot be followed (`cdCannotBeFollowed`). A `cd` in a subshell, a loop or a branch is read as if it always ran: the caller also
+ * checks `cwd` (#65 item 2).
+ */
+export function foldersAfterCds(cwd: string, segments: string[][], n: number, fsr: RealPaths): string[] | null | undefined {
+	let dirs: string[] | undefined;
+	for (const words of segments.slice(0, n)) {
+		if (!changesFolder(words)) continue;
+		const ci = commandIndex(words);
+		const name = commandName(words[ci] ?? "");
+		const to = cdTarget(words, ci);
+		if (cdCannotBeFollowed(name, to)) return null;
+		const forms = to === undefined || to.startsWith("~") ? [piPath(to ?? "~")] : [...new Set([to, piPath(to)])];
+		dirs = [...new Set((dirs ?? [cwd]).flatMap((d) => forms.map((f) => physicalTarget(d, f, fsr))))];
+	}
+	return dirs;
+}
+
+/**
+ * `recursiveCredentialRead` for segment `n` of `segments`, which may come after a `cd` (#65 item 2). A history reader after `cd vendor/x` reads
+ * that nested repository's history, so it is checked against the repository of the folder it runs in as well as the project's (a `cd` in a
+ * subshell leaves the shell where it was); a `cd` that cannot be followed makes a git history reader `unchecked` (fails closed). `moved`: a
+ * `cd` came before the segments themselves (a nested script).
+ */
+export function credentialReadIn(cwd: string, segments: string[][], n: number, fsr: RealPaths, budget?: { left: number }, moved = false): string | undefined {
+	const words = segments[n];
+	const dirs = foldersAfterCds(cwd, segments, n, fsr);
+	const hit = recursiveCredentialRead(cwd, words, fsr, budget, moved || dirs !== undefined);
+	if (hit !== undefined) return hit;
+	if (dirs === null) return gitReadsHistory(words) ? "unchecked" : undefined;
+	for (const dir of dirs ?? []) {
+		if (canonicalPath(dir) === canonicalPath(cwd)) continue;
+		const there = recursiveCredentialRead(dir, words, fsr, budget, true);
+		if (there !== undefined) return there;
+	}
+	return undefined;
+}
+
+/** Whether simple command `words` is a git history reader (`GIT_HISTORY`, plain `grep` included) or an alias or script that may be one. */
+function gitReadsHistory(words: string[]): boolean {
+	const ci = commandIndex(words);
+	return commandName(words[ci] ?? "") === "git" && (GIT_HISTORY.has(words[subcommand(words, ci + 1, GIT_VALUE_OPTS)]) || (shellScripts(words.slice(ci)) ?? ["?"]).length > 0);
+}
 /** Programs that run a later word as a command: every word after one counts as a program, whatever its options (`sudo -u x env`). */
 const ENV_WRAPPERS = new Set(["sudo", "exec", "command", "nohup", "xargs", "time", "nice", "timeout", "stdbuf", "busybox", "builtin", "doas", "chrt", "ionice", "taskset", "setsid", "flock", "watch", "strace", "ltrace", "eval", "coproc", "runuser", "su"]);
 /** Longer commands are refused without being read (the reader's work grows with the command). */
