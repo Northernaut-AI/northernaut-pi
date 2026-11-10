@@ -1840,6 +1840,29 @@ describe("rarer gate gaps (#65, #66)", () => {
 		spent.calls = spent.budget;
 		assert.equal(reach(`git show ${mainBlob}`, d, spent), "unchecked");
 	}));
+	test("#66 item 1 (review C3): a tag, `<tag>^{}`, `<tag>:path` and `<blob>^{blob}` are read as the object they peel to: an unreachable one is refused, a reachable one runs", () => withHome(async () => {
+		const d = repo("p66-tags", { "a.ts": "x\n" }, ["a.ts"]);
+		const mk = (type: string, oid: string, name: string) => execFileSync("git", ["mktag"], { cwd: d, input: `object ${oid}\ntype ${type}\ntag ${name}\ntagger T <t@example.com> 1700000000 +0000\n\nmsg\n` }).toString().trim();
+		const lone = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: d, input: "FAKE=3\n" }).toString().trim(); // loose, no ref
+		const loneTag = mk("blob", lone, "lone");
+		const loneTree = execFileSync("git", ["mktree"], { cwd: d, input: `100644 blob ${lone}\t.env\n` }).toString().trim();
+		const treeTag = mk("tree", loneTree, "lonetree");
+		const tagOfTag = mk("tag", loneTag, "outer");
+		const mainBlob = git(d, "rev-parse", "HEAD:a.ts").trim();
+		const danglingTag = mk("blob", mainBlob, "dangling"); // a tag no ref lists, of a reachable blob
+		for (const c of [`git show ${loneTag}`, `git show ${loneTag}^{}`, `git cat-file -p ${loneTag}^{}`, `git show ${lone}^{blob}`, `git cat-file -p ${lone}^{blob}`, `git show ${treeTag}`, `git show ${treeTag}^{tree}`,
+			`git show ${tagOfTag}^{}`, `git show ${tagOfTag}`, `git cat-file -p ${loneTag}`, `git show ${danglingTag}`, `git show ${loneTree}^{tree}`]) {
+			assert.ok(reach(c, d) !== undefined, c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		git(d, "tag", "-a", "-m", "m", "vblob", mainBlob);
+		git(d, "tag", "-a", "-m", "m", "vhead", "HEAD");
+		git(d, "tag", "light");
+		for (const c of ["git show vblob", "git show vblob^{}", "git cat-file -p vblob^{}", "git show vhead", "git show vhead^{}", "git show vhead:a.ts", "git show vhead^{tree}", "git show light", "git show light:a.ts", `git show ${mainBlob}^{blob}`, "git show HEAD:a.ts", "git log vhead"]) {
+			assert.equal(reach(c, d), undefined, c);
+			if (!c.includes("{")) assert.ok(await ranNoCheck(c, crew, d), c); // a `^{...}` word is a brace word: not read-only by the single-command rules, Jev rates it as before
+		}
+	}));
 	test("#66 item 1: `git cat-file --batch` and `--batch-command` print any object named on stdin: refused for crew; `--batch-check` and `-p HEAD:path` are not", () => withHome(async () => {
 		const d = repo("p66-batch", { "a.ts": "x\n" }, ["a.ts"]);
 		for (const c of ["git cat-file --batch", "git cat-file --batch-all-objects --batch", "git cat-file --batch=%(objectname)", "git cat-file --batch-command", "git cat-file --bat"]) {

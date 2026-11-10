@@ -754,30 +754,43 @@ function gitWorkDir(cwd: string, words: string[], k: number, si: number): string
 }
 
 /**
- * The revision words of a history reader as `fromLog` reads them (#66 item 1): a word that names a blob or a tree through a commit (`<rev>:<path>`,
- * `<rev>^{tree}`) is read as that commit; one that names a blob or tree by itself (a hash, a tag of a tree) must be listed by a ref, the reflog,
- * a commit or the index (`git rev-list --objects --all --reflog --indexed-objects`), else `stray` names it. Types come from one `git cat-file
- * --batch-check`, the list from one `rev-list`, once per repository and tool call; undefined when git fails or is over budget (fails closed).
+ * The revision words of a history reader as `fromLog` reads them (#66 item 1). A word that names a blob or a tree through a prefix
+ * (`<rev>:<path>`, `<rev>^{tree}`) is read as that prefix's commit, when the prefix peels to one (`<prefix>^{commit}`); else, like a word that
+ * names a blob or tree by itself (a hash, `<blob>^{blob}`, `<tag>^{}` of a blob), it must be listed by a ref, the reflog, a commit or the index
+ * (`git rev-list --objects --all --reflog --indexed-objects`), else `stray` names it. A tag word must be listed too (its message prints; a listed
+ * tag lists its target); one that peels to a commit is read as that history. Types come from one `git cat-file
+ * --batch-check` (the word, its full peel, its prefix as a commit), the list from one `rev-list`, once per repository and tool call; undefined
+ * when git fails or is over budget (fails closed).
  */
 function namedObjects(root: string, words: string[], fsr: RealPaths): { revs: string[]; stray?: string } | undefined {
 	try {
 		fsr.count();
-		const lines = gitIn(root, root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], 5000, `${words.join("\n")}\n`).split("\n").slice(0, words.length);
-		if (lines.length !== words.length) return undefined;
+		const prefix = (w: string) => /^((?:[^:{}]|\{[^{}]*\})+):(?!\/)/.exec(w)?.[1] ?? /^(.+?)\^\{[^{}]*\}$/.exec(w)?.[1];
+		const input = words.flatMap((w) => [w, `${w}^{}`, `${prefix(w) ?? w}^{commit}`]);
+		const lines = gitIn(root, root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], 5000, `${input.join("\n")}\n`).split("\n").slice(0, input.length);
+		if (lines.length !== input.length) return undefined;
 		const revs: string[] = [];
 		let stray: string | undefined;
 		let listed: Set<string> | undefined;
-		words.forEach((w, i) => {
-			const [oid, type] = lines[i].split(" ");
-			if (type !== "blob" && type !== "tree") return void revs.push(w);
-			const commit = /^((?:[^:{}]|\{[^{}]*\})+):(?!\/)/.exec(w)?.[1] ?? /^(.+?)\^\{[^{}]*\}$/.exec(w)?.[1];
-			if (commit) return void revs.push(commit);
+		const isListed = (oid: string) => {
 			if (!fsr.gitLists.has(`${root}\0objects`)) {
 				fsr.count();
 				fsr.gitLists.set(`${root}\0objects`, gitIn(root, root, ["rev-list", "--objects", "--no-object-names", "--all", "--reflog", "--indexed-objects"], 30_000).split("\n"));
 			}
 			listed ??= new Set(fsr.gitLists.get(`${root}\0objects`));
-			if (!listed.has(oid)) stray ??= `${w} (a ${type} that no ref, reflog, commit or the index lists)`;
+			return listed.has(oid);
+		};
+		words.forEach((w, i) => {
+			const [oid, type] = lines[3 * i].split(" ");
+			const peeledType = lines[3 * i + 1].split(" ")[1];
+			const pfx = prefix(w);
+			if (type === "blob" || type === "tree") {
+				if (pfx && lines[3 * i + 2].split(" ")[1] === "commit") return void revs.push(pfx);
+				if (!isListed(oid)) stray ??= `${w} (a ${type} that no ref, reflog, commit or the index lists)`;
+			} else if (type === "tag") {
+				if (!isListed(oid)) stray ??= `${w} (a tag that no ref or reflog lists)`;
+				else if (peeledType === "commit") revs.push(w); // a listed tag's blob or tree target is listed with it
+			} else revs.push(w);
 		});
 		return { revs, stray };
 	} catch {
