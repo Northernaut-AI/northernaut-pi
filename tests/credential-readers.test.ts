@@ -1737,3 +1737,108 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		assert.equal(reach("git diff --cached", broken), "unchecked");
 	}));
 });
+
+/** #65 and #66: rarer gaps left by #64 and #71. Fixture repositories and fake values only. */
+describe("rarer gate gaps (#65, #66)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-gaps-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "pipe" }).toString();
+	const repo = (name: string, files: Record<string, string>, track: string[], at = base) => {
+		const d = join(at, name);
+		mkdirSync(d, { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
+		if (track.length) {
+			git(d, "add", "-f", ...track);
+			git(d, "commit", "-qm", "init");
+		}
+		return d;
+	};
+	const home = join(base, "home");
+	mkdirSync(home);
+	writeFileSync(join(home, "system-gitconfig"), "");
+	const KEYS = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
+	const withHome = async (fn: () => Promise<void>, at = home) => {
+		const saved = KEYS.map((k) => process.env[k]);
+		[process.env.HOME, process.env.USERPROFILE, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [at, at, join(home, ".config"), join(home, "system-gitconfig")];
+		for (const k of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"]) delete process.env[k];
+		try {
+			await fn();
+		} finally {
+			KEYS.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+		}
+	};
+	const crew = { CREW_ROLE: "worker" };
+	const links = process.platform !== "win32";
+	const reach = (c: string, cwd: string, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+	/** A repository that once held a `.env` (added, then removed in a later commit) and a clean `main` branch. */
+	const withDeletedEnv = (name: string) => {
+		const d = repo(name, { "a.ts": "x\n", ".env": "FAKE=1\n" }, ["a.ts", ".env"]);
+		git(d, "rm", "-q", ".env");
+		git(d, "commit", "-qm", "drop env");
+		return d;
+	};
+
+	test("#65 item 1: `git archive`, `git bundle create` and `git fast-export` are content readers for crew, refused when the tree or history holds a credential name", () => withHome(async () => {
+		const d = withDeletedEnv("p65-archive");
+		for (const c of ["git archive HEAD", "git archive --format=tar HEAD", "git archive -o out.tar HEAD", "git archive HEAD | tar -xO", "git bundle create out.bundle --all", "git bundle create - HEAD", "git fast-export --all", "git fast-export HEAD"]) {
+			assert.equal(reach(c.split(" | ")[0], d), ".env", c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		// No credential name in any tree or history: they run (Jev decides, as before); so do the forms that print no content.
+		const clean = repo("p65-archive-clean", { "a.ts": "x\n", "src/b.ts": "y\n" }, ["a.ts", "src/b.ts"]);
+		for (const c of ["git archive HEAD", "git bundle create out.bundle --all", "git fast-export --all"]) assert.equal(reach(c, clean), undefined, c);
+		for (const c of ["git archive --list", "git archive -l", "git bundle verify out.bundle", "git bundle list-heads out.bundle"]) assert.equal(reach(c, d), undefined, c);
+		// A path inside the archive's pathspec leaves a credential file elsewhere out.
+		const tracked = repo("p65-archive-tracked", { "a.ts": "x\n", "src/b.ts": "y\n", ".env": "FAKE=1\n" }, ["a.ts", "src/b.ts", ".env"]);
+		assert.equal(reach("git archive HEAD src", tracked), undefined);
+		assert.equal(reach("git archive HEAD", tracked), ".env");
+		// Another repository's tree cannot be read here.
+		assert.equal(reach("git archive --remote=origin HEAD", clean), "unchecked");
+	}));
+	test("#66 item 1: a blob or tree no ref, reflog, commit or index lists is refused; one a commit lists, or a `rev:path` of a reachable commit, runs", () => withHome(async () => {
+		const src = repo("p66-unreachable-src", { "a.ts": "x\n" }, ["a.ts"]);
+		git(src, "checkout", "-qb", "side");
+		writeFileSync(join(src, ".env"), "FAKE=1\n");
+		git(src, "add", "-f", ".env");
+		git(src, "commit", "-qm", "env");
+		const [sideBlob, sideTree] = ["side:.env", "side^{tree}"].map((r) => git(src, "rev-parse", r).trim());
+		git(src, "checkout", "-q", "main");
+		const d = join(base, "p66-unreachable");
+		git(base, "clone", "-q", "--single-branch", "-b", "main", src, d);
+		git(d, "fetch", "-q", src, "side"); // FETCH_HEAD only
+		const lone = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: d, input: "FAKE=3\n" }).toString().trim(); // loose, no ref
+		const mainTree = git(d, "rev-parse", "HEAD^{tree}").trim();
+		const mainBlob = git(d, "rev-parse", "HEAD:a.ts").trim();
+		for (const c of [`git show ${sideBlob}`, `git show ${lone}`, `git diff ${sideBlob} HEAD`, `git diff HEAD ${sideTree}`, `git diff-tree -p ${mainTree} ${sideTree}`, `git cat-file -p ${lone}`,
+			`git cat-file blob ${sideBlob}`, "git diff HEAD FETCH_HEAD^{tree}", "git diff HEAD FETCH_HEAD:", "git log -p FETCH_HEAD^{tree}"]) {
+			assert.ok(reach(c, d) !== undefined, c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of [`git show ${mainBlob}`, `git diff ${mainTree} ${mainTree}`, `git diff-tree -p ${mainTree} ${mainTree}`, "git diff HEAD HEAD^{tree}", "git diff HEAD~0 HEAD:a.ts", "git show HEAD:a.ts", "git show HEAD --stat", "git log --oneline"]) {
+			assert.equal(reach(c, d), undefined, c);
+		}
+		// A staged blob is listed by the index.
+		writeFileSync(join(d, "notes.txt"), "n\n");
+		git(d, "add", "notes.txt");
+		assert.equal(reach(`git show ${git(d, "rev-parse", ":notes.txt").trim()}`, d), undefined);
+		// Objects are listed once per tool call, within the budget; over it the word counts.
+		const spent = new RealPaths(500);
+		spent.calls = spent.budget;
+		assert.equal(reach(`git show ${mainBlob}`, d, spent), "unchecked");
+	}));
+	test("#66 item 1: `git cat-file --batch` and `--batch-command` print any object named on stdin: refused for crew; `--batch-check` and `-p HEAD:path` are not", () => withHome(async () => {
+		const d = repo("p66-batch", { "a.ts": "x\n" }, ["a.ts"]);
+		for (const c of ["git cat-file --batch", "git cat-file --batch-all-objects --batch", "git cat-file --batch=%(objectname)", "git cat-file --batch-command", "git cat-file --bat"]) {
+			assert.equal(reach(c, d), "unchecked", c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git cat-file --batch-check", "git cat-file --batch-all-objects --batch-check", "git cat-file -t HEAD", "git cat-file -p HEAD:a.ts"]) assert.equal(reach(c, d), undefined, c);
+		const outside = join(base, "p66-no-repo");
+		mkdirSync(outside);
+		assert.equal(reach("git cat-file --batch", outside), undefined); // no repository: git prints nothing
+	}));
+});

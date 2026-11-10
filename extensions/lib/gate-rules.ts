@@ -346,12 +346,12 @@ function gitRoot(dir: string): string | undefined {
 }
 
 /** git on repository `root`, `.git` and work tree given explicitly (GIT_DIR and GIT_WORK_TREE removed), with no fsmonitor, no hooks and a 5 s timeout. */
-function gitIn(root: string, cwd: string, args: string[], timeout = 5000): string {
+function gitIn(root: string, cwd: string, args: string[], timeout = 5000, input?: string): string {
 	const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
 	delete env.GIT_DIR;
 	delete env.GIT_WORK_TREE;
 	return execFileSync("git", [`--git-dir=${join(root, ".git")}`, `--work-tree=${root}`, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
-		cwd, timeout, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], env,
+		cwd, timeout, maxBuffer: 1 << 28, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"], env, input,
 	}).toString("utf8");
 }
 /**
@@ -643,7 +643,7 @@ function historyCredentials(out: string): string[] {
 }
 
 /** git subcommands that print file contents from the index or history, and `grep`, which reads tracked files (#53). */
-const GIT_HISTORY = new Set(["diff", "diff-tree", "diff-index", "diff-files", "show", "log", "whatchanged", "format-patch", "stash", "cat-file", "grep", "reflog"]);
+const GIT_HISTORY = new Set(["diff", "diff-tree", "diff-index", "diff-files", "show", "log", "whatchanged", "format-patch", "stash", "cat-file", "grep", "reflog", "archive", "bundle", "fast-export"]);
 /** Options that print no file content (#53 review C1): names, counts, graph, format, revision limits. Any other option counts as content. */
 const GIT_NO_CONTENT = /^(--oneline|--stat(=.*)?|--numstat|--shortstat|--dirstat(=.*)?|--name-only|--name-status|--raw|--summary|--compact-summary|-s|--no-patch|--quiet|--exit-code|--graph|--decorate(=.*)?|--no-decorate|--abbrev(-commit|=\d+)?|--no-abbrev(-commit)?|--all|--branches(=.*)?|--tags(=.*)?|--remotes(=.*)?|--reverse|--first-parent|--no-merges|--merges|--topo-order|--date-order|--author-date-order|--date=.*|--relative-date|--colou?r(=.*)?|--no-colou?r|--(pretty|format)(=.*)?|-n\d+|-\d+|--max-count=\d+|--skip=\d+|--(since|after|until|before|author|committer|grep)=.*|--cached|--staged|--no-renames|--no-ext-diff|--no-textconv|--parents|--children|--left-right|--boundary|--mailmap|--use-mailmap|--follow|-z|-r|-t|--root)$/;
 /** Of those, the ones whose value is the next word. */
@@ -657,7 +657,8 @@ const GIT_FLAG = /^(-[puszrRtwbc]+|-[SGL].+|-\d+|-n\d+|-U\d*|--(patch(-with-(sta
  * Whether git `sub` with `args` may print file content (#53 review C1, I4), pathspecs aside. `log`, `whatchanged`, `diff-tree`,
  * `diff-index`, `diff-files` and `stash list` print none unless an option is not on the no-content list (`GIT_NO_CONTENT`); `diff` and
  * `show` and `stash show` print a patch unless every option is on it and one sets a no-content format (`GIT_QUIET_FORMAT`); `format-patch`
- * with `--stdout`, `cat-file` with anything but `-t`/`-s`/`-e`, and `grep` without `-l`/`-L`/`-c`/`-q` (or with `-O`) always do.
+ * with `--stdout`, `cat-file` with anything but `-t`/`-s`/`-e`, `grep` without `-l`/`-L`/`-c`/`-q` (or with `-O`), `fast-export`, `bundle create` and
+ * `archive` (but `--list`) always do.
  */
 function gitPrintsContent(sub: string, args: string[]): boolean {
 	const opts: string[] = [];
@@ -668,6 +669,10 @@ function gitPrintsContent(sub: string, args: string[]): boolean {
 	}
 	const quiet = opts.every((o) => GIT_NO_CONTENT.test(o) || GIT_NO_CONTENT_VALUE.has(o));
 	if (sub === "format-patch") return args.includes("--stdout");
+	// `archive` packs a tree, `bundle create` a history, `fast-export` prints every blob (#65): content, unless archive only lists its formats.
+	if (sub === "archive") return !args.some((a) => a === "-l" || a === "--list");
+	if (sub === "bundle") return args[0] === "create";
+	if (sub === "fast-export") return true;
 	if (sub === "cat-file") return !args.some((a) => /^-[tse]$/.test(a));
 	if (sub === "grep") {
 		// File names, counts or the exit code only (#53 review): `-l`, `-L`, `-c`, `-q` (also in a cluster); `-O` or another unknown option counts.
@@ -696,10 +701,42 @@ function gitWorkDir(cwd: string, words: string[], k: number, si: number): string
 }
 
 /**
+ * The revision words of a history reader as `fromLog` reads them (#66 item 1): a word that names a blob or a tree through a commit (`<rev>:<path>`,
+ * `<rev>^{tree}`) is read as that commit; one that names a blob or tree by itself (a hash, a tag of a tree) must be listed by a ref, the reflog,
+ * a commit or the index (`git rev-list --objects --all --reflog --indexed-objects`), else `stray` names it. Types come from one `git cat-file
+ * --batch-check`, the list from one `rev-list`, once per repository and tool call; undefined when git fails or is over budget (fails closed).
+ */
+function namedObjects(root: string, words: string[], fsr: RealPaths): { revs: string[]; stray?: string } | undefined {
+	try {
+		fsr.count();
+		const lines = gitIn(root, root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], 5000, `${words.join("\n")}\n`).split("\n").slice(0, words.length);
+		if (lines.length !== words.length) return undefined;
+		const revs: string[] = [];
+		let stray: string | undefined;
+		let listed: Set<string> | undefined;
+		words.forEach((w, i) => {
+			const [oid, type] = lines[i].split(" ");
+			if (type !== "blob" && type !== "tree") return void revs.push(w);
+			const commit = /^((?:[^:{}]|\{[^{}]*\})+):(?!\/)/.exec(w)?.[1] ?? /^(.+?)\^\{[^{}]*\}$/.exec(w)?.[1];
+			if (commit) return void revs.push(commit);
+			if (!fsr.gitLists.has(`${root}\0objects`)) {
+				fsr.count();
+				fsr.gitLists.set(`${root}\0objects`, gitIn(root, root, ["rev-list", "--objects", "--no-object-names", "--all", "--reflog", "--indexed-objects"], 30_000).split("\n"));
+			}
+			listed ??= new Set(fsr.gitLists.get(`${root}\0objects`));
+			if (!listed.has(oid)) stray ??= `${w} (a ${type} that no ref, reflog, commit or the index lists)`;
+		});
+		return { revs, stray };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * For crew roles (#53): the first credential file (`isCredentialName`, not a template) that git tracks in the repository (`gitFiles`,
  * submodules included, listed once per call on `fsr`), or that any commit added on any ref or reflog (#55) or in a named revision none
  * reaches (`FETCH_HEAD`, #58), and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
- * `diff-files`, `format-patch --stdout`, `stash`, `cat-file` or plain `grep` may print (`gitPrintsContent`). A pathspec that names none of
+ * `diff-files`, `format-patch --stdout`, `stash`, `cat-file`, plain `grep`, `archive`, `bundle create` or `fast-export` (#65) may print (`gitPrintsContent`). A pathspec that names none of
  * them leaves it out: the words after `--`; else, when every option takes no value (`GIT_FLAG`), the first word that exists on disk and
  * every word after it (git refuses a word that is both a path and a revision). One with `:` magic, a glob or `\` leaves nothing out, and
  * none does after a `cd` (`moved`). A `<rev>:<path>` word (plain revision) of `show` or `cat-file` prints only that blob; any other word
@@ -728,6 +765,7 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if ((sub === "diff" && args.includes("--no-index")) || !gitPrintsContent(sub, args)) return undefined;
 	const dir = gitWorkDir(cwd, words, ci, gi);
 	if (dir === undefined) return "unchecked";
+	if (sub === "archive" && args.some((a) => a.startsWith("--rem"))) return "unchecked"; // another repository's tree, which is not read here
 	const root = gitRoot(dir);
 	if (!root) return undefined; // no repository: git prints nothing
 	const files = trackedFiles(fsr, root);
@@ -739,13 +777,14 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 		[ops, flagsOnly] = [sa.given ? sa.operands : sa.operands.slice(1), !sa.unknown];
 	}
 	if (sub === "cat-file" && /^(blob|tree|commit|tag)$/.test(ops[0] ?? "")) ops = ops.slice(1); // `git cat-file blob HEAD:src/a.ts`
+	if (sub === "bundle") ops = ops.slice(2); // `bundle create <file> <revs>`
 	if (sub === "show" || sub === "cat-file") {
 		const blobs = ops.filter((o) => blobPath(o) !== undefined);
 		if (!unclear && blobs.length && blobs.length === ops.length) return undefined; // only blobs that are no credential file
 		ops = ops.filter((o) => blobPath(o) === undefined);
 	}
 	// After a `cd` the words are read from another folder (#53 review R10), and an unclear object ignores them: no pathspec leaves anything out.
-	if (moved || unclear) flagsOnly = false;
+	if (moved || unclear || sub === "bundle") flagsOnly = false; // `bundle create <file> <revs>`: no pathspec
 	let specs: string[] | undefined = dd >= 0 && !moved && !unclear ? args.slice(dd + 1) : undefined;
 	let revs = ops;
 	const first = !specs && flagsOnly ? ops.findIndex((o) => existsSync(resolve(dir, o))) : -1;
@@ -774,8 +813,12 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	// revision no ref or reflog reaches (`FETCH_HEAD`, a dangling commit) adds its own history (#58; a word that is no revision is skipped).
 	// Revisions from stdin or alternates cannot be read (fails closed).
 	const all = history ? fromLog(`${root}\0deleted`, ["--all", "--reflog"]) : [];
-	const beyond = history && revs.length ? fromLog(`${root}\0named\0${revs.join("\0")}`, [...revs, "--not", "--all", "--reflog"]) : [];
-	if (!all || !beyond || (history && args.some((a) => a === "--stdin" || a === "--alternate-refs"))) return "unchecked";
+	// A blob or tree word is part of a commit's tree (`FETCH_HEAD:dir`, `FETCH_HEAD^{tree}`: that commit's history counts), or a bare object no ref,
+	// reflog, commit or the index lists (a `.env` from `git hash-object -w`, a dangling commit's tree): refused (#66 item 1).
+	const objects = history && revs.length ? namedObjects(root, revs, fsr) : { revs: [] as string[], stray: undefined };
+	const beyond = history && revs.length && objects ? fromLog(`${root}\0named\0${objects.revs.join("\0")}`, [...objects.revs, "--not", "--all", "--reflog"]) : [];
+	if (objects?.stray) return objects.stray;
+	if (!all || !beyond || !objects || (history && args.some((a) => a === "--stdin" || a === "--alternate-refs"))) return "unchecked";
 	const deleted = [...all, ...beyond];
 	const inSpec = (f: string) => !norm || norm.some((s) => s === "" || f.toLowerCase() === s || f.toLowerCase().startsWith(`${s}/`) || (f.endsWith("/") && s.startsWith(f.toLowerCase())));
 	// History names are credential files already.
@@ -813,6 +856,9 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 		}
 	}
 	const f = hits[0];
+	// `cat-file --batch` and `--batch-command` print any object, a blob no ref lists too, for names from stdin (#66 item 1): not bounded (fails closed).
+	// `--ba` is any start of them (git takes one); `--batch-check` and `--batch-all-objects` print no content.
+	if (f === undefined && sub === "cat-file" && args.some((a) => a.startsWith("--ba") && !/^--batch-(check|all-objects)(=|$)/.test(a))) return "unchecked";
 	return f === undefined ? undefined : f.endsWith("/") ? "unchecked" : relative(cwd, join(root, f)).replace(/\\/g, "/");
 }
 
