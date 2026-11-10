@@ -169,8 +169,15 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	});
 	test("the project root as given, case-sensitive but for a win32 drive letter (a folder can be case-sensitive on NTFS too)", () => {
 		const upper = `cd "${proj.toUpperCase()}" && git status`;
-		assert.equal(isReadOnly(upper, proj, true, "win32"), proj.toUpperCase() === proj);
-		assert.equal(isReadOnly(upper, proj, true, "linux"), proj.toUpperCase() === proj);
+		// On a case-insensitive file system (Windows, macOS by default) the upper-case path is the project folder itself: its real path is the root (#64).
+		let sameFolder = proj.toUpperCase() === proj;
+		try {
+			sameFolder ||= realpathSync.native(proj.toUpperCase()) === realpathSync.native(proj);
+		} catch {
+			// The upper-case path does not exist: a case-sensitive file system, another folder.
+		}
+		assert.equal(isReadOnly(upper, proj, true, "win32"), sameFolder);
+		assert.equal(isReadOnly(upper, proj, true, "linux"), sameFolder);
 	});
 	test("without a project folder a cd is not read-only; the rest still is", () => {
 		assert.equal(isReadOnly("cd . && cat package.json", undefined, true), false);
