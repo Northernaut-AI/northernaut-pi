@@ -20,16 +20,17 @@
  *      `/`, `/proc` or below (`recursiveEnvironReader`), or `printsEnvironment` (printenv, a bare env/set/export/declare -x,
  *      /proc/self/environ, and a command that prints a stored credential: gh auth token, git credential fill... `printsCredentials`):
  *      ask, never Jev; for crew roles also a recursive read that reaches a credential file in the project (`recursiveCredentialRead`:
- *      `grep -r`, `rg --hidden`/`-uu`, `ag -u`, `ack`, `git grep --no-index`) or a git diff/show/patch that may print a tracked one
- *      (#53); in every session a remote URL listing when a URL in the git config holds userinfo (`printsRemoteUrl`, #53). A granted
- *      text is no grant for a link made after it.
+ *      `grep -r`, `rg --hidden`/`-uu`, `ag -u`, `ack`, `git grep --no-index`) or a git diff/show/patch that may print a tracked one,
+ *      or one deleted from history (#53, #55); in every session a remote URL listing when a URL in the git config holds userinfo
+ *      (`printsRemoteUrl`, #53), or a recursive read of the .git folders below its start when a git config there holds one
+ *      (`gitConfigReads`, #55). A granted text is no grant for a link made after it.
  *   6. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
  *   6b. any other environment reader (`readsEnvironment`: `env VAR=x cmd`, process.env..., any link that cannot be resolved):
  *      ask, never Jev, which rates printing a secret as safe. With no UI (crew steps) that is the plain unchecked refusal.
  *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - read/grep/find/ls: the path is a credential file in the home folder (for grep and find also a folder above one), or a git config
- *   file whose URLs hold a token (for grep and find also a repository whose .git/config holds one): ask (#53). For crew roles also a
+ *   file whose URLs hold a token (for grep and find also any repository or submodule config below the path, #55): ask (#53). For crew roles also a
  *   grep that reaches a credential file in the project (`recursiveCredentialRead`, #48).
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
