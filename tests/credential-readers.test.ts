@@ -2029,4 +2029,50 @@ describe("rarer gate gaps (#65, #66)", () => {
 			assert.notDeepEqual(homeCredentialPaths("cat ../k/id_rsa", join(h, "proj")), []);
 		}, h);
 	}));
+	test("#66 items 7 and 8: a search pattern named like a link to a token config, and an rg exclude glob, are no paths; real operands, -f files and starts still are", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const d = repo("p66-words", { "src/a.ts": "foo\n", "README.md": "x\n" }, ["src/a.ts", "README.md"]);
+		git(d, "config", "remote.origin.url", "https://u:FAKE@example.invalid/x.git");
+		symlinkSync(join(d, ".git", "config"), join(d, "cfglink"));
+		const fsr = () => new RealPaths(500);
+		// Item 7: the pattern is text. A link named like it is not read; the same word as an operand, or a `-f` file, is.
+		for (const c of ["rg cfglink src", "grep -rn cfglink src", "grep -rn -e cfglink src", "rg -e cfglink src"]) {
+			assert.equal(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+			assert.ok(await ranNoCheck(c, {}, d), c);
+			assert.ok(await ranNoCheck(c, crew, d), c);
+		}
+		assert.equal(gitConfigReads(d, shellWords("git grep cfglink src"), fsr()), undefined);
+		for (const c of ["rg foo cfglink", "rg -e x cfglink", "rg -e cfglink cfglink", "grep -rn foo cfglink", "cat cfglink", "rg -f cfglink x src", "rg foo -g '!x' cfglink"]) {
+			assert.notEqual(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+			assert.ok(await asPerson(c, d), c);
+		}
+		// Item 8: `!**/.git` is a glob. A start in .git, or a link to a token config, is still read.
+		for (const c of ["rg foo -g '!**/.git'", "rg foo -g '!**/.git' src", "rg -g '!**/.git' foo src", "rg --hidden foo -g '!**/.git' src", "rg foo --glob '!.git'", "rg foo --iglob '!**/.git/**'", "grep -rn foo --exclude-dir .git src", "grep -rn foo --include '*.ts' src"]) {
+			assert.equal(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+			assert.equal(recursiveEnvironReader(d, shellWords(c), fsr()), undefined, c);
+		}
+		for (const c of ["rg foo -g '!**/.git' .git", "rg foo .git -g '!x'", "grep -rn foo --exclude-dir x .git"]) assert.notEqual(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+		// The values that are not globs stay starts for the environment reader: a start in /proc, a `-f` pattern file, an ignore file.
+		for (const c of ["rg x -g '!a' /proc/self", "rg foo /proc/self -g '!a'", "grep -rn x --include '*.ts' /proc/self", "rg -f /proc/self/environ foo", "rg -e x -f /proc/self/environ src", "grep -rn -e x /proc/self"]) {
+			assert.notEqual(recursiveEnvironReader(d, shellWords(c), fsr()), undefined, c);
+		}
+	}));
+	test("regression guard (#65, #66): the common read-only commands and Pi's read and grep on project and skill files still run for crew with no check, a gitignored .env and history present", () => withHome(async () => {
+		const d = repo("p66-common", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "foo\n", "README.md": "x\n", "package.json": "{}\n" }, [".gitignore", "src/a.ts", "README.md", "package.json"]);
+		writeFileSync(join(d, "src/a.ts"), "foo bar\n");
+		git(d, "commit", "-qam", "two");
+		writeFileSync(join(d, "src/a.ts"), "foo baz\n");
+		git(d, "config", "core.ignorecase", "true");
+		const skill = join(base, "p66-skills", "demo");
+		mkdirSync(skill, { recursive: true });
+		writeFileSync(join(skill, "SKILL.md"), "---\nname: demo\n---\n");
+		for (const c of ["git diff -- src", "git status", "git log --oneline", "git show HEAD --stat", "git show HEAD:src/a.ts", "git diff HEAD~1 HEAD --stat", "git diff HEAD~1 HEAD", "git show HEAD", "git log -p -1", "git diff HEAD~1 -- src", "grep -rn foo src", "rg --hidden FAKE", "rg -n foo -g '*.ts' src",
+			"rg foo -g '!**/.git' src", "ls", "cat package.json", "cat src/*", "cat *", `cd "${d}" && git status --short && git diff -- src`]) {
+			assert.ok(await ranNoCheck(c, crew, d), c);
+		}
+		// Not read-only by the single-command rules, so Jev rates it as before: never refused.
+		for (const c of ["git grep -l foo"]) assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		for (const tool of [{ toolName: "read", input: { path: "src/a.ts" } }, { toolName: "read", input: { path: join(skill, "SKILL.md") } }, { toolName: "grep", input: { pattern: "foo", path: "src" } }, { toolName: "grep", input: { pattern: "foo", path: "." } }, { toolName: "grep", input: { pattern: "name", path: skill } }]) {
+			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
+		}
+	}));
 });

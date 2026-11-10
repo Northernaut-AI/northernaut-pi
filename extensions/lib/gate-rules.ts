@@ -190,6 +190,9 @@ export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths
 	return [...hits];
 }
 
+/** Options whose value is a pattern or a glob, never a path (`-e`, `--regexp`; rg's `-g`, `--glob`, `--iglob`; grep's `--include`, `--exclude`, `--exclude-dir`). */
+const PATTERN_OPTIONS = new Set(["-e", "--regexp", "-g", "--glob", "--iglob", "--include", "--exclude", "--exclude-dir"]);
+
 /**
  * A recursive reader's start paths: always for `rg`, `ag` and `ack`; with `-r`, `-R`, `--recursive` or `-d recurse` for `grep`; with
  * `--no-index` for `git grep`; with `-exec`, `-execdir`, `-ok` or `-okdir` for `find`. The first other word is the pattern unless `-e` or
@@ -214,7 +217,12 @@ function recursiveStarts(words: string[]): { starts: string[]; follow: boolean }
 	}
 	const grep = name === "grep" && (short(/[rR]/) || opts.some((o) => /^-d ?recurse$/.test(o)) || /(^|\s)-d\s+recurse(\s|$)/.test(words.join(" ")) || grepRecurses(rest));
 	if (!grep && !git && !["rg", "ag", "ack"].includes(name)) return undefined;
-	const args = [...pre.filter((w) => !w.startsWith("-") && w !== "recurse"), ...(dd < 0 ? [] : rest.slice(dd + 1))];
+	// A pattern or glob option's separate value is no start (`rg foo -g '!**/.git'`, `grep -rn -e x src`, #66 items 7 and 8): each is left out once.
+	const globs = searchArgs([name, ...rest], name).opts.filter(([n]) => PATTERN_OPTIONS.has(n)).map(([, v]) => v);
+	const args = [...pre.filter((w) => !w.startsWith("-") && w !== "recurse"), ...(dd < 0 ? [] : rest.slice(dd + 1))].filter((w) => {
+		const at = globs.indexOf(w);
+		return at < 0 || (globs.splice(at, 1), false);
+	});
 	const given = opts.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
 	const starts = args.slice(given ? 0 : 1);
 	const follow = (name === "grep" && (short(/R/) || hasLong("grep", opts, "--dereference-recursive"))) || (name === "rg" && (short(/L/) || hasLong("rg", opts, "--follow")))
@@ -3058,7 +3066,10 @@ export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths
 	try {
 		const home = homedir();
 		// Every word, whatever its name: a link (`cfglink`) leads to a `.git/config` (#70). Each is checked as written and as Pi rewrites it (#69).
-		for (const v of words.slice(1).flatMap(wordValues)) {
+		// A search pattern is no path (#66 item 7): `rg cfglink src` with a link of that name does not read the config. A word that is also an operand stays.
+		const patterns = notPathsOf(words);
+		const count = (list: string[], w: string) => list.filter((x) => x === w).length;
+		for (const v of words.slice(1).filter((w) => count(patterns, w) < count(words, w)).flatMap(wordValues)) {
 			for (const p of wordPaths(cwd, v, fsr)) {
 				const q = p.replace(HOME_WORD, () => home);
 				for (const abs of new Set([resolve(cwd, q), resolve(cwd, piPath(q))])) {
