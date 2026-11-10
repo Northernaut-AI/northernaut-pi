@@ -2769,7 +2769,7 @@ export function homeCredentialPaths(command: string, cwd?: string): string[] {
 
 /**
  * For Pi's `read`, `grep`, `find` and `ls` tools (#53 review C4): a `path` (Pi's `~` and `@` rules, through links) that is a credential
- * file in the home folder (`isHomeCredentialPath`; for `grep` and `find` also a folder above one), or a git config file whose URLs hold a
+ * file in the project as `cat` counts one (`read`, and `grep`/`find` on the file itself, #55 follow-up), or in the home folder (`isHomeCredentialPath`; for `grep` and `find` also a folder above one), or a git config file whose URLs hold a
  * token (`gitConfigReads`: for `read` the file; for `grep` and `find`, which run `rg --hidden` and `fd --hidden`, also a start in such a
  * repository, review R4). For a `crew` role, also a `grep` that reaches a credential file in the project (`recursiveCredentialRead` as
  * `rg --hidden`, which obeys .gitignore: an ignored `.env` is not read, #48 and re-review N2). The gate asks: a person decides, a crew role is refused.
@@ -2781,6 +2781,11 @@ export function toolReadsCredential(cwd: string, tool: string, input: Record<str
 	const real = fsr.real(resolve(cwd, piPath(raw)));
 	if (isHomeCredentialPath(cwd, raw, folder) || isHomeCredentialPath(undefined, real, folder)) return `${raw} (a credential file in the home folder)`;
 	if (tool === "ls") return undefined;
+	// A project credential file (`.env`, `.env.production`, through a link; not a template) as `cat` reads it (`readerLinkHits`, #55 follow-up).
+	if (tool === "read" || !fsr.entries(real)) {
+		const hit = readerLinkHits(cwd, ["cat", piPath(raw)], fsr).find((h) => / \((a credential file|too large to check)\)$/.test(h));
+		if (hit) return hit;
+	}
 	const config = gitConfigReads(cwd, folder ? ["rg", "--hidden", "-e", "x", raw] : ["read", raw], fsr);
 	if (config || !crew || tool !== "grep") return config;
 	const glob = typeof input.glob === "string" ? ["--glob", input.glob] : [];

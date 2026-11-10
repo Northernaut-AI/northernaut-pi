@@ -1139,4 +1139,24 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		assert.ok(await asPerson("cat < .git/config", token));
 		assert.ok(await crewRefused("cat < .git/config", token));
 	});
+	test("#55 follow-up: Pi's read tool (and grep/find on the file itself) on a project credential file is asked about as `cat .env` is", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, async () => {
+		const d = join(base, "tools");
+		mkdirSync(join(d, "sub"), { recursive: true });
+		for (const f of [".env", ".env.production", "sub/.env", ".npmrc", ".envrc"]) writeFileSync(join(d, f), "FAKE=1\n");
+		writeFileSync(join(d, ".env.example"), "FAKE=\n");
+		writeFileSync(join(d, "notes.txt"), "x\n");
+		symlinkSync(".env", join(d, "link"));
+		const read = (path: string) => ({ toolName: "read", input: { path } });
+		for (const path of [".env", ".env.production", "sub/.env", "link", join(d, ".env"), "@.env", ".npmrc", ".envrc", "./sub/../.env"]) {
+			assert.ok(await asPerson("", d, read(path)), path);
+			assert.ok(await crewRefused("", d, read(path)), path);
+			if (!path.startsWith("@")) assert.ok(await asPerson(`cat ${path}`, d), `cat ${path}`); // the shell rule it matches (`@` is Pi's own prefix)
+		}
+		for (const tool of [grepTool({ pattern: "FAKE", path: ".env" }), { toolName: "find", input: { pattern: "*", path: "sub/.env" } }]) {
+			assert.ok(await asPerson("", d, tool), JSON.stringify(tool));
+			assert.ok(await crewRefused("", d, tool), JSON.stringify(tool));
+		}
+		for (const path of [".env.example", "notes.txt"]) for (const env of [{}, crew] as Record<string, string>[]) assert.deepEqual(await gateWith("", env, { tool: read(path) }, d), { verdict: undefined, asked: [] }, path);
+		assert.deepEqual(await gateWith("", {}, { tool: { toolName: "ls", input: { path: ".env" } } }, d), { verdict: undefined, asked: [] });
+	});
 });
