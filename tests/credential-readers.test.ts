@@ -1517,4 +1517,39 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		writeFileSync(join(bare, ".git", "config"), `${readFileSync(join(bare, ".git", "config"), "utf8")}[core]\n\tignorecase\n`);
 		assert.ok(await crewRefused("rg --hidden FAKE", bare));
 	}));
+	test("#58 item 3: `git submodule foreach` reads its script as a nested command, run in each submodule; an option it does not know fails closed", () => withHome(async () => {
+		const src = repo("p58-libsrc", { ".env": "FAKE=1\n", "l.ts": "x\n" }, [".env", "l.ts"]);
+		git(src, "rm", "-q", ".env");
+		git(src, "commit", "-qm", "drop");
+		const sup = repo("p58-super", { "a.ts": "x\n" }, ["a.ts"]);
+		git(sup, "submodule", "add", "-q", src, "lib");
+		git(sup, "commit", "-qm", "lib");
+		const lib = join(sup, "lib");
+		git(lib, "config", "remote.origin.url", "https://example.invalid/lib.git");
+		for (const c of ["git submodule foreach 'git remote -v'", "git submodule --quiet foreach --recursive -- git remote -v"]) assert.equal(printsRemoteUrl(sup, c), false, c);
+		git(lib, "config", "remote.origin.url", "https://u:FAKE@example.invalid/lib.git");
+		for (const c of ["git submodule foreach 'git remote -v'", "git submodule --quiet foreach --recursive -- git remote -v", "git submodule foreach 'git config --get remote.origin.url'", "git -C . submodule foreach 'echo; git remote -v'"]) {
+			assert.equal(printsRemoteUrl(sup, c), true, c);
+			assert.ok(await asPerson(c, sup), c);
+			assert.ok(await crewRefused(c, sup), c);
+		}
+		// Crew history readers run in each submodule: the submodule's deleted .env counts; the superproject's own history is clean.
+		const reach = (c: string) => recursiveCredentialRead(sup, shellWords(c), new RealPaths(500));
+		for (const c of ["git submodule foreach 'git log -p'", "git submodule foreach --recursive git show HEAD~1"]) {
+			assert.ok(reach(c) !== undefined, c);
+			assert.ok(await crewRefused(c, sup), c);
+		}
+		assert.equal(reach("git log -p"), undefined);
+		assert.equal(reach("git submodule foreach 'git log --oneline'"), undefined);
+		// The other nested-command rules read the script too.
+		assert.equal(isOutbound("git submodule foreach 'git push'"), true);
+		assert.equal(printsCredentials("git submodule foreach 'gh auth token'"), true);
+		assert.equal(readsEnvironment("git submodule foreach printenv"), true);
+		assert.equal(readsEnvironment("git submodule foreach 'git status'"), false);
+		// An option foreach does not take: the script cannot be placed, so it counts (fails closed).
+		assert.equal(printsCredentials("git submodule foreach --bogus 'git status'"), true);
+		assert.equal(recursiveCredentialRead(sup, shellWords("git submodule foreach --bogus 'git status'"), new RealPaths(500)), "unchecked");
+		// A harmless script still goes to Jev.
+		assert.deepEqual(await gateWith("git submodule foreach 'git status'", crew, { rating: 0 }, sup), { verdict: undefined, asked: ["git submodule foreach 'git status'"] });
+	}));
 });

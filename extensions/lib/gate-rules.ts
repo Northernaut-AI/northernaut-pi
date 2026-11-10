@@ -491,9 +491,13 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	if (name === "git" && !GIT_HISTORY.has(words[gi])) {
 		// A git alias (`-c alias.l='log -p' l`) runs its value: read it as the command it is (#53 review I3).
 		const scripts = shellScripts(words.slice(ci));
-		if (!scripts) return "unchecked";
-		for (const sc of scripts) for (const w of shellSegments(sc)) {
-			const hit = w.join(" ") !== words.join(" ") ? recursiveCredentialRead(cwd, w, fsr, budget, moved) : undefined;
+		// `git submodule foreach` runs its script in each submodule (#58).
+		const foreach = words[gi] === "submodule" && words.includes("foreach");
+		const work = foreach ? gitWorkDir(cwd, words, ci, gi) : cwd;
+		const dirs = !foreach ? [cwd] : work === undefined ? undefined : withSubmodules(work, fsr);
+		if (!scripts || !dirs) return "unchecked";
+		for (const sc of scripts) for (const w of shellSegments(sc)) for (const dir of dirs) {
+			const hit = w.join(" ") !== words.join(" ") ? recursiveCredentialRead(dir, w, fsr, budget, moved) : undefined;
 			if (hit) return hit;
 		}
 	}
@@ -717,9 +721,7 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (dir === undefined) return "unchecked";
 	const root = gitRoot(dir);
 	if (!root) return undefined; // no repository: git prints nothing
-	const key = `${root}\0tracked`;
-	if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, gitFiles(root, false, 0, true));
-	const files = fsr.gitLists.get(key);
+	const files = trackedFiles(fsr, root);
 	if (!files) return "unchecked";
 	let ops = before.filter((a) => !a.startsWith("-") || a === "-");
 	let flagsOnly = before.every((a) => !a.startsWith("-") || a === "-" || GIT_FLAG.test(a));
@@ -1820,6 +1822,13 @@ function shellScripts(words: string[]): string[] | undefined {
 				if (v !== undefined && v.startsWith("!")) return undefined;
 				if (v !== undefined) out.push(`git ${v}`);
 			}
+			// `git submodule foreach <command>` runs the command in a shell in each submodule (#58): read as `sh -c` is; an option it does not know fails closed.
+			let k = si + 1;
+			while (words[si] === "submodule" && /^(-q|--quiet)$/.test(words[k] ?? "")) k++;
+			if (words[si] === "submodule" && words[k] === "foreach") {
+				for (k++; /^-/.test(words[k] ?? "") && words[k] !== "--"; k++) if (!/^(-q|--quiet|--recursive)$/.test(words[k])) return undefined;
+				out.push(words.slice(words[k] === "--" ? k + 1 : k).join(" "));
+			}
 		} else if (name === "env") {
 			const k = at(/^(-[A-Za-z]*S|--split-string(=|$))/);
 			const opt = rest[k] ?? "";
@@ -2333,6 +2342,9 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 		if (is("cmake") && args.some((a) => a.toLowerCase() === "environment")) return true;
 		if (is(/^(npm|pnpm|yarn)$/) && /^(run|run-script)? ?env$/.test(args.filter((a) => !a.startsWith("-")).slice(0, 2).join(" "))) return true;
 		if (is("eval") && readsEnvironment(args.join(" "))) return true;
+		// A git alias's shell value and `git submodule foreach`'s script are command lines of their own (#58).
+		const gitScripts = is("git") ? shellScripts([t.word, ...args]) : [];
+		if (!gitScripts || gitScripts.some(readsEnvironment)) return true;
 		if (is(ENV_SHELLS) || is(/^(su|runuser)$/)) {
 			if (is(ENV_SHELLS) && (piped || args.includes("-s") || ops.some((o) => o === "<<" || o === "<<<"))) return true;
 			// `bash -c '<script>'`, `bash -lc ...`, `sh -c -e '<script>'`, `su -c ...`, `cmd /c ...`: the script is a command line of its own.
@@ -2591,14 +2603,23 @@ function remoteUrlListingAt(cwd: string, name: string, words: string[], k: numbe
  */
 export function printsRemoteUrl(cwd: string, command: string): boolean {
 	const dirs = new Set<string>();
+	const foreach = new Set<string>();
 	let elsewhere = false;
+	let unknownSubs = false;
+	const fsr = new RealPaths();
 	const failed = printerIn(command, (n, w, k) => {
 		const d = remoteUrlListingAt(cwd, n, w, k);
 		if (d === null) elsewhere = true;
 		else if (d !== undefined) dirs.add(d);
+		// A listing in a `git submodule foreach` script reads each submodule's config (#58): all of them are read (a superset).
+		const si = n === "git" && w.includes("foreach") ? subcommand(w, k + 1, GIT_VALUE_OPTS) : -1;
+		const work = w[si] === "submodule" ? gitWorkDir(cwd, w, k, si) : null;
+		const subs = work === null ? [] : work === undefined ? undefined : withSubmodules(work, fsr);
+		if (!subs) unknownSubs = true;
+		else subs.forEach((s) => foreach.add(s));
 		return false;
 	});
-	return failed || elsewhere || [...dirs].some((d) => configHoldsUserinfo(d));
+	return failed || elsewhere || (dirs.size > 0 && unknownSubs) || [...dirs, ...(dirs.size ? foreach : [])].some((d) => configHoldsUserinfo(d));
 }
 
 /** Userinfo that may be a secret: `scheme://user:pass@` for any scheme, `scheme://token@` for http(s) and ftp(s); a bare SSH user name (`ssh://git@`) is none. */
@@ -2726,6 +2747,20 @@ function gitListing(fsr: RealPaths, top: string, ignored: boolean): string[] | u
 	const key = `${top}\0${ignored}`;
 	if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, gitFiles(top, ignored));
 	return fsr.gitLists.get(key);
+}
+/** The files repository `root` tracks, submodules included (`gitFiles`), once per tool call. */
+function trackedFiles(fsr: RealPaths, root: string): string[] | undefined {
+	const key = `${root}\0tracked`;
+	if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, gitFiles(root, false, 0, true));
+	return fsr.gitLists.get(key);
+}
+/** The repository of `dir` and every submodule in it, nested ones too (`git submodule foreach --recursive`, #58); undefined when git cannot list them. */
+function withSubmodules(dir: string, fsr: RealPaths): string[] | undefined {
+	const root = gitRoot(dir);
+	if (!root) return [dir];
+	const files = trackedFiles(fsr, root);
+	if (!files || files.some((f) => f.endsWith("/"))) return undefined; // a submodule git could not list
+	return [root, ...files.filter((f) => f.endsWith("/.git")).map((f) => join(root, f.slice(0, -5)))];
 }
 
 /**
