@@ -935,6 +935,18 @@ function namedObjects(root: string, words: string[], fsr: RealPaths, listsTrees 
 	}
 }
 
+/**
+ * Whether `command` moves or turns off git's replace refs (`GIT_REPLACE_REF_BASE` as an assignment, `export`, `env`..., `-c core.useReplaceRefs`) and one of
+ * `segments` is a git history reader: the refs are then somewhere `replaceRefs` does not look (#84 B). Quotes and backslashes are removed first.
+ */
+export function replaceRefsMoved(command: string, segments: string[][]): boolean {
+	if (!/GIT_REPLACE_REF_BASE|core\.usereplacerefs/i.test(command.replace(/['"\\]/g, ""))) return false;
+	return segments.some((w) => {
+		const ci = commandIndex(w);
+		return commandName(w[ci] ?? "") === "git" && GIT_HISTORY.has(w[subcommand(w, ci + 1, GIT_VALUE_OPTS)] ?? "");
+	});
+}
+
 /** Whether repository `root` has a `refs/replace/*` ref (loose or packed). A failure to tell counts as yes (fails closed). */
 function replaceRefs(root: string): boolean {
 	try {

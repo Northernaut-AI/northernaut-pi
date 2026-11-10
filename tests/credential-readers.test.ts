@@ -2679,6 +2679,12 @@ describe("#84 B, C: replace refs that `replaceRefs` cannot see make history read
 		r.git("rm", "-q", "--cached", ".env");
 		return { ...r, x, y: r.git("rev-parse", "HEAD:a.ts").trim() };
 	};
+	test("B: GIT_REPLACE_REF_BASE (assignment, export, env) and `-c core.useReplaceRefs` before a history reader are refused for crew", async () => {
+		const { d, git, x, y } = dangling();
+		git("tag", y, x); // the reviewer's step 1: a tag named as the blob, outside refs/replace/
+		for (const c of ["export GIT_REPLACE_REF_BASE=refs/tags/; git log -p", "GIT_REPLACE_REF_BASE=refs/tags/ git show HEAD:a.ts", "env GIT_REPLACE_REF_BASE=refs/tags/ git show HEAD", "declare -x GIT_REPLACE_REF_BASE=refs/tags/; git diff HEAD~0 --", "export GIT_REPLACE_''REF_BASE=refs/tags/; git log -p", "git -c core.useReplaceRefs=true log -p", "git -c core.useReplaceRefs=false show HEAD:a.ts", "bash -c 'export GIT_REPLACE_REF_BASE=refs/tags/; git log -p'"]) assert.ok(await crewRefused(c, d), c);
+		assert.ok(await ranNoCheck("git log -p", crew, d));
+	});
 	test("C: a reftable repository (a `.git/reftable` folder, or `extensions.refStorage = reftable`) is refused for history readers", async () => {
 		const a = dangling();
 		for (const c of ["git log -p", "git show HEAD:a.ts", "git show HEAD"]) assert.ok(await ranNoCheck(c, crew, a.d), `before: ${c}`);
