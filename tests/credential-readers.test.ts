@@ -819,7 +819,10 @@ describe("#53 re-review 2: N1 to N4", () => {
 		const d = join(base, name);
 		mkdirSync(join(d, "src"), { recursive: true });
 		git(d, "init", "-q");
-		for (const [f, text] of Object.entries(files)) writeFileSync(join(d, f), text);
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
 		git(d, "add", "-f", ...track);
 		git(d, "commit", "-qm", "init");
 		return d;
@@ -830,7 +833,20 @@ describe("#53 re-review 2: N1 to N4", () => {
 		for (const c of ["echo token | xargs unbuffer gh auth", "xargs chronic gh auth", "echo gh | xargs -I{} unbuffer {} auth token"]) assert.equal(printsCredentials(c), true, c);
 		for (const c of ["xargs grep -l git", "xargs gh pr list", "xargs mytool arg", "xargs cat gh", "ls | xargs wc -l"]) assert.equal(printsCredentials(c), false, c);
 	});
-	test("N2: Pi's grep tool obeys .gitignore: an ignored untracked .env runs for crew; a tracked, not ignored or let-in one is refused", async () => {
+	// A fixture home: the global git config decides rule (c) of `rgSkipsIgnored`; the real one is not read.
+	const home = join(base, "home");
+	mkdirSync(home);
+	const withHome = async (fn: () => Promise<void>) => {
+		const saved = [process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_GLOBAL];
+		[process.env.HOME, process.env.XDG_CONFIG_HOME] = [home, join(home, ".config")];
+		delete process.env.GIT_CONFIG_GLOBAL;
+		try {
+			await fn();
+		} finally {
+			(["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] as const).forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+		}
+	};
+	test("N2: Pi's grep tool obeys .gitignore: an ignored untracked .env runs for crew; a tracked, not ignored or let-in one is refused", () => withHome(async () => {
 		const ignored = repo("ignored", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
 		const crew = { CREW_ROLE: "worker" };
 		for (const input of [{ pattern: "FAKE", path: "." }, { pattern: "FAKE" }]) assert.deepEqual(await gateWith("", crew, { tool: grepTool(input) }, ignored), { verdict: undefined, asked: [] }, JSON.stringify(input));
@@ -842,6 +858,44 @@ describe("#53 re-review 2: N1 to N4", () => {
 		} finally {
 			rmSync(join(ignored, ".ignore"));
 		}
+	}));
+	test("I1: Pi's grep tool counts an ignored .env whenever rg's ignore rules may differ from git's", () => withHome(async () => {
+		const env = "FAKE=1\n";
+		const LAYOUTS: [string, Record<string, string>, string[], ((d: string) => void)?][] = [
+			["sub/.ignore !.env", { ".gitignore": ".env\n", "sub/.ignore": "!.env\n", "sub/.env": env, "src/a.ts": "x\n" }, [".gitignore", "sub/.ignore", "src/a.ts"]],
+			["sub/.rgignore !.env, untracked", { ".gitignore": ".env\n", "sub/.rgignore": "!.env\n", "sub/.env": env, "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]],
+			["root .ignore !secrets/", { ".gitignore": "secrets/\n", ".ignore": "!secrets/\n", "secrets/.env": env, "src/a.ts": "x\n" }, [".gitignore", ".ignore", "src/a.ts"]],
+			["nested .gitignore !.env", { ".gitignore": ".env\n", "sub/.gitignore": "!.env\n", "sub/.env": env, "src/a.ts": "x\n" }, [".gitignore", "sub/.gitignore", "src/a.ts"]],
+			["repository core.excludesFile", { ".env": env, "src/a.ts": "x\n", "ex": ".env\n" }, ["src/a.ts"], (d) => git(d, "config", "core.excludesFile", join(d, "ex"))],
+			// A `!` line on the path counts even where git and rg agree today (fails closed).
+			["root .gitignore with a ! line", { ".gitignore": "secrets/\n!secrets/.env\n", "secrets/.env": env, "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]],
+		];
+		for (const [name, files, track, post] of LAYOUTS) {
+			const d = repo(`i1-${name.replace(/\W+/g, "-")}`, files, track);
+			post?.(d);
+			assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), name);
+		}
+		const plainIgnored = repo("i1-plain", { ".gitignore": ".env\n", ".env": env, "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		const runs = async () => JSON.stringify(await gateWith("", { CREW_ROLE: "worker" }, { tool: grepTool({ pattern: "FAKE", path: "." }) }, plainIgnored)) === JSON.stringify({ verdict: undefined, asked: [] });
+		assert.ok(await runs(), "a plain gitignored .env runs");
+		writeFileSync(join(home, ".gitconfig"), `[core]\n\texcludesFile = ${join(home, "gi")}\n`); // rg reads a global excludesFile itself
+		assert.ok(await runs(), "a global excludesFile runs");
+		writeFileSync(join(home, ".gitconfig.inc"), `[core]\n\texcludesFile = ${join(home, "gi")}\n`);
+		writeFileSync(join(home, ".gitconfig"), `[include]\n\tpath = ${join(home, ".gitconfig.inc")}\n`);
+		try {
+			const d = repo("i1-include", { ".env": env, "src/a.ts": "x\n" }, ["src/a.ts"]);
+			writeFileSync(join(home, "gi"), ".env\n");
+			assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), "global [include]");
+		} finally {
+			writeFileSync(join(home, ".gitconfig"), "");
+		}
+	}));
+	test("xargs: formatters and linters end the scan; a replacement string as the program still counts", async () => {
+		const c = "git ls-files | xargs -I{} npx prettier --check {}";
+		assert.equal(printsCredentials(c), false);
+		assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }), { verdict: undefined, asked: [c] });
+		for (const x of ["xargs -I{} npx eslint {}", "xargs tsc --noEmit", "xargs biome check", "xargs jq . gh"]) assert.equal(printsCredentials(x), false, x);
+		assert.equal(printsCredentials("xargs -I{} npx {} auth token"), true);
 	});
 	test("N3: the outside-path scan reads `-t`/`-m` values of every program but git and gh", async () => {
 		for (const c of ["cat -t /etc/hostname", "cat -t ../x", "sort -m /etc/hostname", "pr -m /etc/hostname", "wc -m /etc/hostname", "ls -t /etc"]) {

@@ -334,6 +334,36 @@ function gitIn(root: string, cwd: string, args: string[]): string {
 		cwd, timeout: 5000, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], env,
 	}).toString("utf8");
 }
+/**
+ * Whether rg (Pi's grep tool, `--hidden`) surely skips git-ignored file `abs` in repository `root` (#53 re-review 2, I1). rg's rules are
+ * not git's: it also reads `.ignore` and `.rgignore`, and neither the repository's `core.excludesFile` nor an `[include]` in the global
+ * config. So it counts as skipped only when no folder from `root` down to the file holds a `.ignore` or `.rgignore` or a `.gitignore` with
+ * a `!` line, `.git` is a folder whose config sets no `core.excludesFile`, and the global config has no `[include]`/`[includeIf]`. A file
+ * that cannot be read, or a git that fails, counts as read (fails closed).
+ */
+function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
+	for (let dir = dirname(abs); ; dir = dirname(dir)) {
+		const names = fsr.names(dir);
+		if (!names || names.includes(".ignore") || names.includes(".rgignore")) return false;
+		try {
+			if (names.includes(".gitignore") && /^\s*!/m.test(readFileSync(join(dir, ".gitignore"), "utf8"))) return false;
+		} catch {
+			return false;
+		}
+		if (dir === root || dirname(dir) === dir) break;
+	}
+	if (!lstatSafe(join(root, ".git"))?.isDirectory()) return false;
+	const unset = (args: string[]) => {
+		try {
+			execFileSync("git", ["config", ...args], { cwd: root, timeout: 5000, stdio: ["ignore", "ignore", "ignore"] });
+			return false;
+		} catch (e) {
+			return (e as { status?: number }).status === 1; // 1: no such key
+		}
+	};
+	return unset(["--file", join(root, ".git", "config"), "--get", "core.excludesFile"]) && unset(["--global", "--get-regexp", "^include(if)?\\."]);
+}
+
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
 const CREDENTIAL_SAMPLES = [".env", ".env.local", ".envrc", ".npmrc"];
@@ -395,7 +425,8 @@ const grepRecurses = (rest: string[]) => hasLong("grep", rest, "--recursive") ||
  * foo` (tracked files) read none. A link below a start is followed only by a reader that follows links; one that does not is counted
  * by its name (fails closed). An option the reader does not know adds `.` and every operand to the starts. `moved`: a `cd` came before
  * these words in the command, so a git pathspec cannot be read (`gitHistoryCredential`). `keepsIgnores`: an `rg --hidden` that obeys
- * .gitignore (Pi's grep tool, #53 re-review N2) lists only files git does not ignore, plus `ignoreNegation`; outside git it is walked.
+ * .gitignore (Pi's grep tool, #53 re-review N2) takes the full listing and leaves out an ignored file only when `rgSkipsIgnored`; outside
+ * git it is walked.
  */
 export function recursiveCredentialRead(cwd: string, words: string[], fsr = new RealPaths(), budget = { left: WALK_ENTRIES }, moved = false, keepsIgnores = false): string | undefined {
 	const ci = commandIndex(words);
@@ -417,7 +448,8 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	const has = (...names: string[]) => args.opts.some(([n]) => names.includes(n));
 	let reads = (_rel: string, _base: string) => true;
 	let plain = false; // plain rg or ag: no walk, only an ignore-file negation from the start up to the git root counts (`ignoreNegation`)
-	let ignores = false; // the reader skips what git ignores: plain rg and ag, and with `keepsIgnores` an rg that reads dotfiles (Pi's grep tool)
+	let ignores = false; // the reader skips what git ignores: plain rg and ag
+	let rgIgnores = false; // `keepsIgnores`: an rg that reads dotfiles and obeys .gitignore (Pi's grep tool); see `rgSkipsIgnored`
 	let skipDir = (base: string) => WALK_SKIP.has(base);
 	if (name === "grep") {
 		if (!has("-r", "-R", "--recursive", "--dereference-recursive") && !args.opts.some(([n, v]) => (n === "-d" || n === "--directories") && v === "recurse")
@@ -434,7 +466,8 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 		const all = has("-.", "-u") || raw.some((w) => w.startsWith("--no-ignore")) || ["--hidden", "--unrestricted", "--no-ignore"].some((f) => hasLong("rg", raw, f)); // `-u` is `--no-ignore`, `-uu` adds `--hidden`
 		const globs = args.opts.filter(([n, v]) => ["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!")).map(([, v]) => globMatcher(v, true));
 		plain = !all && !globs.length;
-		ignores = plain || (keepsIgnores && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore")) && !hasLong("rg", raw, "--unrestricted"));
+		ignores = plain;
+		rgIgnores = !plain && keepsIgnores && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore")) && !hasLong("rg", raw, "--unrestricted");
 		if (!all && globs.length) reads = (rel, base) => globs.some((g) => g.test(base) || g.test(rel));
 	} else if (name === "ag") {
 		plain = !has("-u") && !hasLong("ag", raw, "--hidden") && !hasLong("ag", raw, "--unrestricted");
@@ -461,13 +494,20 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 				}
 				// In a git repository, git lists the files: plain rg and ag read no ignored file. A reader that follows links is walked.
 				const listed = follow ? undefined : gitFiles(top, !ignores);
+				// `rgIgnores`: the full listing; a git-ignored file (not in the not-ignored listing) is left out only when rg surely skips it too.
+				const open = rgIgnores && listed ? new Set(gitFiles(top, false) ?? []) : undefined;
+				const root = open?.size ? gitRoot(top) : undefined;
+				const skipped = (rel: string, abs: string) => !!open && !!root && !open.has(rel) && rgSkipsIgnored(root, abs, fsr);
 				const queue: string[] = [];
+				const ignoredDirs: string[] = [];
 				for (const rel of listed ?? []) {
 					const parts = rel.replace(/\/$/, "").split("/");
 					if (parts.some((x) => WALK_SKIP.has(x)) || parts.slice(0, -1).some(skipDir)) continue;
 					if (rel.endsWith("/")) {
-						if (!skipDir(parts.at(-1) ?? "")) queue.push(join(top, rel));
-					} else if (hit(join(top, ...parts.slice(0, -1)), parts.at(-1) ?? "", rel)) return relative(cwd, join(top, rel)).replace(/\\/g, "/");
+						if (skipDir(parts.at(-1) ?? "")) continue;
+						queue.push(join(top, rel));
+						if (open && !open.has(rel)) ignoredDirs.push(join(top, rel));
+					} else if (hit(join(top, ...parts.slice(0, -1)), parts.at(-1) ?? "", rel) && !skipped(rel, join(top, rel))) return relative(cwd, join(top, rel)).replace(/\\/g, "/");
 				}
 				if (!listed) {
 					if (plain) continue; // outside git: rg and ag skip dotfiles; only the negation rule above counts
@@ -499,7 +539,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 							if (!skipDir(e.name)) queue.push(real);
 						} else if (e.isDirectory()) {
 							if (!skipDir(e.name)) queue.push(path);
-						} else if (hit(dir, e.name, rel)) return found;
+						} else if (hit(dir, e.name, rel) && !(ignoredDirs.some((d) => path.startsWith(d)) && skipped(rel, path))) return found;
 					}
 				}
 			}
@@ -2314,8 +2354,8 @@ const gitConfigLists = (a: string) => /^(-l|list)$/.test(a) || (a.split("=")[0] 
 /** `git var -l` lists every config value. */
 const gitVarLists = (sub: string | undefined, args: string[]) => sub === "var" && args.some((a) => a === "-l" || longStart(a, "--list"));
 
-/** Programs that run no later word as a command, so a printer word after them is data (`xargs grep -l git`): readers, search tools, writers. */
-const NO_LATER_PROGRAM = /^(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|echo|printf|which|where|wc|grep|egrep|fgrep|rg|ag|ack|cp|mv|rm|rmdir|mkdir|touch|tee|ln|chmod|chown|cut|tr|uniq|gzip|gunzip|diff|less|more|file|stat|basename|dirname|realpath|readlink|du|nl|pr)$/;
+/** Programs that run no later word as a command (nor code from a value), so a printer word after them is data (`xargs grep -l git`): readers, search tools, writers, formatters and linters. */
+const NO_LATER_PROGRAM = /^(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|echo|printf|which|where|wc|grep|egrep|fgrep|rg|ag|ack|cp|mv|rm|rmdir|mkdir|touch|tee|ln|chmod|chown|cut|tr|uniq|gzip|gunzip|diff|less|more|file|stat|basename|dirname|realpath|readlink|du|nl|pr|prettier|eslint|tsc|biome|jq)$/;
 /** GNU xargs options: flags, options whose value may be the next word, and those whose value is attached only (getopt's `::`). */
 const XARGS = { flags: "0prtx", values: "aEdILnPs", attached: "eil", longFlags: ["--null", "--interactive", "--no-run-if-empty", "--verbose", "--exit", "--show-limits", "--open-tty"], longValues: ["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"], longAttached: ["--eof", "--replace", "--max-lines"] };
 
