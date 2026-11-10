@@ -1306,4 +1306,101 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		assert.ok(await ranNoCheck("rg -t ts FAKE", crew, plainDir));
 		assert.ok(await crewRefused("", plainDir, { toolName: "read", input: { path: ".env::$DATA" } }));
 	}));
+	test("round 2 N1: a credential file a rename or copy created, then deleted, counts", () => withHome(async () => {
+		const reach = (c: string, cwd: string) => recursiveCredentialRead(cwd, shellWords(c), new RealPaths(500));
+		const fromNotes = repo("r2-n1a", { "notes.txt": "FAKE=1\n", "a.ts": "x\n" }, ["notes.txt", "a.ts"]);
+		git(fromNotes, "mv", "notes.txt", ".env");
+		git(fromNotes, "commit", "-qm", "mv");
+		git(fromNotes, "rm", "-q", ".env");
+		git(fromNotes, "commit", "-qm", "rm");
+		const fromTemplate = repo("r2-n1b", { ".env.example": "KEY=\nOTHER=1\nMORE=2\nLAST=3\n", "a.ts": "x\n" }, [".env.example", "a.ts"]);
+		git(fromTemplate, "mv", ".env.example", ".env");
+		writeFileSync(join(fromTemplate, ".env"), "KEY=FAKE\nOTHER=1\nMORE=2\nLAST=3\n");
+		git(fromTemplate, "commit", "-qam", "fill");
+		git(fromTemplate, "rm", "-q", ".env");
+		git(fromTemplate, "commit", "-qm", "rm");
+		for (const d of [fromNotes, fromTemplate]) {
+			for (const c of ["git show HEAD", "git log -p", "git log -p -- .env"]) assert.equal(reach(c, d), ".env", `${d}: ${c}`);
+			assert.ok(await crewRefused("git show HEAD", d), d);
+		}
+	}));
+	test("round 2 N4: the history list does not depend on log.showRoot, diff.renames or log.diffMerges", () => withHome(async () => {
+		const reach = (c: string, cwd: string) => recursiveCredentialRead(cwd, shellWords(c), new RealPaths(500));
+		const root = repo("r2-n4-root", { ".env": "FAKE=1\n" }, [".env"]);
+		git(root, "config", "log.showRoot", "false");
+		writeFileSync(join(root, "a.ts"), "x\n");
+		git(root, "add", "a.ts");
+		git(root, "rm", "-q", ".env");
+		git(root, "commit", "-qm", "rm");
+		assert.equal(reach("git log -p", root), ".env", "log.showRoot=false");
+		const copy = repo("r2-n4-copy", { "notes.txt": "A=1\nB=2\nC=3\nD=4\n" }, ["notes.txt"]);
+		git(copy, "config", "diff.renames", "copies");
+		writeFileSync(join(copy, ".env"), "A=1\nB=2\nC=3\nFAKE=4\n");
+		writeFileSync(join(copy, "notes.txt"), "A=1\nB=2\nC=3\nD=4\nE=5\n"); // a changed source: git reads the new file as its copy (C)
+		git(copy, "add", "-f", ".env", "notes.txt");
+		git(copy, "commit", "-qm", "copy");
+		git(copy, "rm", "-q", ".env");
+		git(copy, "commit", "-qm", "rm");
+		assert.equal(reach("git log -p", copy), ".env", "diff.renames=copies");
+		const merge = repo("r2-n4-merge", { "a.ts": "x\n" }, ["a.ts"]);
+		git(merge, "config", "log.diffMerges", "combined");
+		git(merge, "checkout", "-qb", "side");
+		writeFileSync(join(merge, "b.ts"), "y\n");
+		git(merge, "add", "b.ts");
+		git(merge, "commit", "-qm", "side");
+		git(merge, "checkout", "-q", "main");
+		git(merge, "merge", "-q", "--no-ff", "--no-commit", "side");
+		writeFileSync(join(merge, ".env"), "FAKE=1\n");
+		git(merge, "add", "-f", ".env");
+		git(merge, "commit", "-qm", "merge");
+		git(merge, "rm", "-q", ".env");
+		git(merge, "commit", "-qm", "rm");
+		assert.equal(reach("git log -p -m", merge), ".env", "log.diffMerges=combined");
+	}));
+	test("round 2 N2, N3: `-g '!.git'` with a later positive glob still reads .git; `--no-config` as a pattern is no option", () => withHome(async () => {
+		const token = repo("r2-n2", { "a.ts": "url\n" }, ["a.ts"]);
+		git(token, "config", "remote.origin.url", "https://u:FAKE@example.invalid/r.git");
+		for (const c of ["rg --hidden -g '!.git' -g '*' FAKE", "rg --hidden -g '!.git' -g '**' FAKE", "rg --hidden -uu -g '!.git' -g '*' FAKE"]) {
+			assert.ok(await asPerson(c, token), c);
+			assert.ok(await crewRefused(c, token), c);
+		}
+		assert.ok(await ranNoCheck("rg --hidden -g '!.git' FAKE", {}, token));
+		const d = repo("r2-n3", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		process.env.RIPGREP_CONFIG_PATH = join(home, "rgrc");
+		try {
+			assert.ok(await crewRefused("rg --hidden -e FAKE -e --no-config", d));
+			assert.ok(await ranNoCheck("rg --hidden --no-config -e FAKE", crew, d));
+		} finally {
+			delete process.env.RIPGREP_CONFIG_PATH;
+		}
+	}));
+	test("round 2: Pi's read and grep tools on a process environment file or /proc are asked about (person) and refused (crew)", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const d = join(base, "r2-proc");
+		mkdirSync(d);
+		symlinkSync("/proc/self/environ", join(d, "envx"));
+		symlinkSync("/proc/self", join(d, "selfdir"));
+		const read = (path: string) => ({ toolName: "read", input: { path } });
+		for (const tool of [read("/proc/self/environ"), read("/proc/1/environ"), read("/proc/thread-self/environ"), read("/proc/1/task/1/environ"), read("envx"), read("selfdir/environ"), grepTool({ pattern: "KEY", path: "/proc/self/environ" }), grepTool({ pattern: "KEY", path: "/proc" })]) {
+			assert.ok(await asPerson("", d, tool), JSON.stringify(tool));
+			assert.ok(await crewRefused("", d, tool), JSON.stringify(tool));
+		}
+	}));
+	test("round 2: ~/.ssh private keys and ~/.pi/agent/auth.json are home credential files; known_hosts and public keys are not", () => withHome(async () => {
+		mkdirSync(join(home, ".ssh"), { recursive: true });
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+		for (const f of [".ssh/id_ed25519", ".ssh/id_ed25519.pub", ".ssh/known_hosts", ".pi/agent/auth.json"]) writeFileSync(join(home, f), "FAKE\n");
+		const d = join(base, "r2-home");
+		mkdirSync(d, { recursive: true });
+		const read = (path: string) => ({ toolName: "read", input: { path } });
+		for (const f of ["~/.ssh/id_ed25519", "~/.ssh/config", "~/.pi/agent/auth.json"]) {
+			assert.notDeepEqual(homeCredentialPaths(`cat ${f}`, d), [], f);
+			assert.ok(await asPerson(`cat ${f}`, d), f);
+			assert.ok(await asPerson("", d, read(f)), f);
+			assert.ok(await crewRefused("", d, read(f)), f);
+		}
+		for (const f of ["~/.ssh/known_hosts", "~/.ssh/id_ed25519.pub"]) {
+			assert.deepEqual(homeCredentialPaths(`cat ${f}`, d), [], f);
+			assert.deepEqual(await gateWith("", {}, { tool: read(f) }, d), { verdict: undefined, asked: [] }, f);
+		}
+	}));
 });

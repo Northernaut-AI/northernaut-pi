@@ -507,7 +507,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 		plain = !all && !globs.length;
 		ignores = plain;
 		// A positive glob overrides every ignore rule, and a config file (RIPGREP_CONFIG_PATH) may add `--no-ignore` (#56).
-		rgIgnores = !plain && !globs.length && keepsIgnores && (!process.env.RIPGREP_CONFIG_PATH || hasLong("rg", raw, "--no-config")) && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore"))
+		rgIgnores = !plain && !globs.length && keepsIgnores && (!process.env.RIPGREP_CONFIG_PATH || has("--no-config")) && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore"))
 			&& !["--no-ignore", "--unrestricted"].some((f) => hasLong("rg", raw, f));
 		if (globs.length) reads = (rel, base) => globs.some((g) => g.test(base) || g.test(rel));
 	} else if (name === "ag") {
@@ -597,17 +597,20 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
  * rename chain is followed), so `git log -p -- npmrc.bak` after `git mv .npmrc npmrc.bak` counts (review M4).
  */
 function historyCredentials(out: string): string[] {
+	const credential = (f: string) => isCredentialName(f) && !ENV_TEMPLATES.has(basename(f).toLowerCase());
 	const t = out.split("\0").filter(Boolean);
 	const found = new Set<string>();
 	const renames: [string, string][] = [];
 	for (let i = 0; i < t.length; i++) {
 		if (/^[RC]\d*$/.test(t[i])) renames.push([t[++i] ?? "", t[++i] ?? ""]);
-		else if (t[i] === "A" && isCredentialName(t[i + 1] ?? "") && !ENV_TEMPLATES.has(basename(t[i + 1]).toLowerCase())) found.add(t[++i]);
+		else if (t[i] === "A" && credential(t[i + 1] ?? "")) found.add(t[++i]);
 		else if (/^[A-Z]$/.test(t[i])) i++;
 	}
+	// A rename or copy into a credential name (`git mv .env.example .env`, review 2 N1), and out of one.
+	for (const [, to] of renames) if (credential(to)) found.add(to);
 	for (let grew = true; grew; ) {
 		grew = false;
-		for (const [from, to] of renames) if ((found.has(from) || (isCredentialName(from) && !ENV_TEMPLATES.has(basename(from).toLowerCase()))) && !found.has(to)) (found.add(to), (grew = true));
+		for (const [from, to] of renames) if ((found.has(from) || credential(from)) && !found.has(to)) (found.add(to), (grew = true));
 	}
 	return [...found];
 }
@@ -726,7 +729,9 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 		let gone: string[] | undefined;
 		try {
 			fsr.count();
-			gone = historyCredentials(gitIn(root, root, ["-c", "log.showSignature=false", "log", "--all", "--reflog", "-m", "--diff-filter=AR", "--name-status", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff"], 30_000));
+			// Pinned against the config (review 2 N4): root commits shown, renames (not copies) found, each merge against each parent.
+			gone = historyCredentials(gitIn(root, root, ["-c", "log.showSignature=false", "-c", "log.showRoot=true", "-c", "diff.renames=true", "log", "--all", "--reflog", "--diff-merges=separate",
+				"--diff-filter=ACR", "--name-status", "--no-relative", "--format=", "-z", "--no-show-signature", "--no-textconv", "--no-ext-diff"], 30_000));
 		} catch {
 			gone = undefined;
 		}
@@ -2627,7 +2632,9 @@ function gitDirWalkStarts(words: string[]): string[] {
 	const walks = sa.unknown || (name === "grep" ? !sa.opts.some(([x, v]) => x === "--exclude-dir" && fnmatch(v, ".git"))
 		: name === "ag" ? n("-u") > 0 || ["--hidden", "--unrestricted"].some((f) => hasLong("ag", raw, f))
 		: n("-.") > 0 || n("-u") > 1 || ["--hidden", "--unrestricted"].some((f) => hasLong("rg", raw, f)) || sa.opts.some(([x, v]) => ["-g", "--glob", "--iglob"].includes(x) && !v.startsWith("!")))
-		&& !(name === "rg" && sa.opts.some(([x, v]) => ["-g", "--glob", "--iglob"].includes(x) && /^!(\*\*\/)?\.git(\/(\*\*)?)?$/.test(v))); // `-g '!.git'` skips it (review M2)
+		// `-g '!.git'` skips it (review M2), unless a positive glob may let it in again: rg's last matching glob wins (review 2 N2).
+		&& !(name === "rg" && sa.opts.some(([x, v]) => ["-g", "--glob", "--iglob"].includes(x) && /^!(\*\*\/)?\.git(\/(\*\*)?)?$/.test(v))
+			&& !sa.opts.some(([x, v]) => ["-g", "--glob", "--iglob"].includes(x) && !v.startsWith("!")));
 	const starts = sa.unknown ? [...sa.operands, "."] : sa.given ? sa.operands : sa.operands.slice(1);
 	return walks ? (starts.length ? starts : ["."]) : [];
 }
@@ -2740,7 +2747,9 @@ export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths
 }
 
 /** Credential files in the home folder (#53), as paths from it, in every session; `**` entries hold token caches. */
-const HOME_CREDENTIALS = [".git-credentials", ".config/gh/hosts.yml", ".docker/config.json", ".aws/credentials", ".npmrc", ".netrc", ".pgpass", ".config/gcloud/**", ".azure/**"];
+const HOME_CREDENTIALS = [".git-credentials", ".config/gh/hosts.yml", ".docker/config.json", ".aws/credentials", ".npmrc", ".netrc", ".pgpass", ".config/gcloud/**", ".azure/**", ".ssh/**", ".pi/agent/auth.json"];
+/** Files in those folders that hold no secret: ssh's known hosts and public keys. */
+const HOME_NOT_CREDENTIAL = /^\.ssh\/(.*\/)?(known_hosts(\.old)?|[^/]*\.pub)$/;
 /** One file each `**` entry may hold, for globs and folders above them. */
 const HOME_CREDENTIAL_SAMPLES = HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db"));
 /** The home folder as a word may start with it: `~` or `~user` (read as the home folder, fails closed), `$HOME`, `${HOME}`, `%USERPROFILE%`, `$env:USERPROFILE`, `$env:HOME`. */
@@ -2768,7 +2777,7 @@ export function isHomeCredentialPath(cwd: string | undefined, p: string, folder 
 	}
 	const rel = relative(home, abs).replace(/\\/g, "/").toLowerCase();
 	if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return false;
-	return HOME_CREDENTIALS.some((c) => globMatcher(c).test(rel)) || (folder && (rel === "" || HOME_CREDENTIAL_SAMPLES.some((s) => s.toLowerCase().startsWith(`${rel}/`))));
+	return (HOME_CREDENTIALS.some((c) => globMatcher(c).test(rel)) && !HOME_NOT_CREDENTIAL.test(rel)) || (folder && (rel === "" || HOME_CREDENTIAL_SAMPLES.some((s) => s.toLowerCase().startsWith(`${rel}/`))));
 }
 
 /**
@@ -2827,6 +2836,8 @@ export function toolReadsCredential(cwd: string, tool: string, input: Record<str
 	if (tool === "ls") return undefined;
 	// Pi's `find` runs `fd`, which prints names, not content (review M2): only the home rule above applies to it.
 	if (tool === "find") return undefined;
+	// A process's environment (`/proc/self/environ`, also through a link) or a read at or below `/proc` or `/`: Pi's tools read it as `cat` would (#43, review 2).
+	if (["environ", "unchecked"].includes(recursiveEnvironReader(cwd, ["rg", "-e", "x", piPath(raw)], fsr) ?? "")) return `${raw} (a process environment file)`;
 	// A credential file (`.env`, `.env.production`; not a template) as `cat` reads it, through a link (`readerLinkHits`, #55 follow-up), also
 	// outside the project, given or real (review I3), and a link in the project that leads out of it.
 	if (tool === "read" || !fsr.entries(real)) {
