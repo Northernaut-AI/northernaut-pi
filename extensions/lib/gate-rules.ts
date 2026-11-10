@@ -940,6 +940,8 @@ function replaceRefs(root: string): boolean {
 	try {
 		const git = join(root, ".git");
 		if (!lstatSafe(git)?.isDirectory()) return gitIn(root, root, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"]).trim() !== "";
+		// A reftable repository keeps no loose or packed refs to read: the state is unknown (#84 C).
+		if (existsSync(join(git, "reftable")) || /^\s*refstorage\s*=\s*reftable/im.test(readRegularFile(join(git, "config")))) return true;
 		const loose = join(git, "refs", "replace");
 		if (existsSync(loose) && readdirSync(loose).length) return true;
 		const packed = join(git, "packed-refs");

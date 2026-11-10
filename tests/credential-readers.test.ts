@@ -2666,3 +2666,26 @@ describe("#83 gap 3: `git replace` relabels objects, and a replace ref makes his
 		for (const c of ["git show HEAD:a.ts", `git show ${y}`, "git log -p", "git show HEAD", "git diff HEAD~0 --", "git cat-file -p HEAD:a.ts"]) assert.ok(await crewRefused(c, d), c);
 	});
 });
+
+describe("#84 B, C: replace refs that `replaceRefs` cannot see make history readers unchecked", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-84b-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const dangling = () => {
+		const r = fixRepo(base, `r${n++}`, { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n", "a.ts": "x\n" }, ["src/a.ts", ".gitignore", "a.ts"]);
+		r.git("add", "-f", ".env");
+		const x = r.git("ls-files", "-s", ".env").split(" ")[1];
+		r.git("rm", "-q", "--cached", ".env");
+		return { ...r, x, y: r.git("rev-parse", "HEAD:a.ts").trim() };
+	};
+	test("C: a reftable repository (a `.git/reftable` folder, or `extensions.refStorage = reftable`) is refused for history readers", async () => {
+		const a = dangling();
+		for (const c of ["git log -p", "git show HEAD:a.ts", "git show HEAD"]) assert.ok(await ranNoCheck(c, crew, a.d), `before: ${c}`);
+		mkdirSync(join(a.d, ".git", "reftable"));
+		for (const c of ["git log -p", "git show HEAD:a.ts", "git show HEAD", "git cat-file -p HEAD:a.ts"]) assert.ok(await crewRefused(c, a.d), c);
+		const b = dangling();
+		writeFileSync(join(b.d, ".git", "config"), `${readFileSync(join(b.d, ".git", "config"), "utf8")}[extensions]\n\trefStorage = reftable\n`);
+		assert.ok(await crewRefused("git log -p", b.d));
+	});
+});
