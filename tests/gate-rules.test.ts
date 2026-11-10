@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 
@@ -82,6 +82,8 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 	symlinkSync(out, join(proj, "link"), "junction");
 	symlinkSync(out, join(proj, "sub", "inner"), "junction");
 	symlinkSync(proj, join(proj, "root-link"), "junction");
+	const above = join(out, "above"); // a link to the project's parent folder: it reaches the project as above/<name>
+	symlinkSync(dirname(proj), above, "junction");
 	const slash = proj.replace(/\\/g, "/");
 	for (const cmd of ["cd . && cat package.json", "ls && head -5 package.json | wc -l", "git status; git diff --stat", `cd "${slash}" && ls && cat package.json`, `cd '${slash}' && git status`, `cd '${proj}' && git status`, "cd ./ && ls", "cd '.' && ls",
 		"node --version 2>&1 | head -1", "git log 2>/dev/null | head", "git log 2> /dev/null", "cat README.md | grep -i set", "git status || git log", "ls ; ls", "echo 'a && b' && ls", "echo '$(rm x) `rm y` > z' | cat", "grep 'a|b' x", "echo \"a && b\" && ls", "echo \"a; b | c > d\" && ls", "cat a >/dev/null", "git log > /dev/null 2>&1"]) {
@@ -110,11 +112,23 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 		}
 	});
 	test("#64: an absolute path whose real path is the project root (a link here, an 8.3 name on Windows) is the root; only on the OS the gate runs on", () => {
-		const link = join(proj, "root-link");
+		// The project reached through a link above it (a link to its parent folder): another spelling of the same folder.
+		const link = join(above, basename(proj));
 		assert.equal(isReadOnly(`cd '${link}' && git status`, proj, true), true);
 		assert.equal(isReadOnly(`cd "${proj}/" && git status`, proj, true), true, "a trailing slash names the same folder");
 		for (const t of [join(proj, "sub"), join(proj, "link"), join(proj, "missing")]) assert.equal(isReadOnly(`cd '${t}' && git status`, proj, true), false, t);
 		assert.equal(isReadOnly(`cd '${link}' && git status`, proj, true, process.platform === "win32" ? "linux" : "win32"), false, "another platform's rules: no disk check");
+	});
+	test("#66 item 5: a link the worker can write that leads to the project itself is no cd to the root: it may be repointed before bash's cd", () => {
+		const sibling = join(out, "self");
+		symlinkSync(proj, sibling, "junction");
+		for (const t of [join(proj, "root-link"), sibling, join(out, "above", basename(proj), "root-link"), join(proj, "sub", "..", "root-link")]) {
+			assert.equal(isReadOnly(`cd '${t}' && git status`, proj, true), false, t);
+		}
+		// A link to a folder above the project, then the project's own name, still reaches it.
+		assert.equal(isReadOnly(`cd '${join(out, "above", basename(proj))}' && git status`, proj, true), true);
+		// A link on the way that is not above the project (another folder with the same name below it) never matches the real path.
+		assert.equal(isReadOnly(`cd '${join(out, "above", basename(proj), "sub")}' && git status`, proj, true), false);
 	});
 	// No path transform (#42 round 3): Pi's `@` and `file://` forms, `~`, globs and `$` are bash's own words, not the project root.
 	for (const t of ["@", "@.", '"@"', `@${proj}`, `file://${proj}`, `"file://${proj}"`, "~", `~${proj}`, "-", "'-'", "*", "'*'", "[.]", "'$PWD'", "''", `'${proj}/.'`, `'${proj}/sub/..'`, `'${proj}é'`, `'${proj}.'`, `'${proj} '`, "sub/..", "'./.'", "'.//'", "root-link"]) {

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -1679,9 +1679,12 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 			assert.ok(await ranNoCheck(c, crew, d), c);
 		}
 		if (links) {
-			// Claude Code's `cd "<project>"` with another spelling of the folder (a link here, the 8.3 name on Windows, #64).
+			// Claude Code's `cd "<project>"` with another spelling of the folder (a link above it here, the 8.3 name on Windows, #64).
+			symlinkSync(base, join(base, "p58-common-up"));
+			assert.ok(await ranNoCheck(`cd "${join(base, "p58-common-up", "p58-common")}" && git status --short && git diff -- src`, crew, d));
+			// A link the worker can write to the project itself is not the root (#66 item 5): the path is outside the project, so a crew role is refused.
 			symlinkSync(d, join(base, "p58-common-link"));
-			assert.ok(await ranNoCheck(`cd "${join(base, "p58-common-link")}" && git status --short && git diff -- src`, crew, d));
+			assert.equal((await gateWith(`cd "${join(base, "p58-common-link")}" && git status`, crew, {}, d)).verdict?.block, true);
 		}
 		for (const tool of [read("src/a.ts"), read(join(skill, "SKILL.md")), grepTool({ pattern: "foo", path: "src" }), grepTool({ pattern: "foo", path: "." }), grepTool({ pattern: "name", path: skill })]) {
 			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
@@ -1735,5 +1738,382 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		const tree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: broken }).toString().trim();
 		rmSync(join(broken, ".git", "objects", tree.slice(0, 2), tree.slice(2)), { force: true });
 		assert.equal(reach("git diff --cached", broken), "unchecked");
+	}));
+});
+
+/** #65 and #66: rarer gaps left by #64 and #71. Fixture repositories and fake values only. */
+describe("rarer gate gaps (#65, #66)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-gaps-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "pipe" }).toString();
+	const repo = (name: string, files: Record<string, string>, track: string[], at = base) => {
+		const d = join(at, name);
+		mkdirSync(d, { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
+		if (track.length) {
+			git(d, "add", "-f", ...track);
+			git(d, "commit", "-qm", "init");
+		}
+		return d;
+	};
+	const home = join(base, "home");
+	mkdirSync(home);
+	writeFileSync(join(home, "system-gitconfig"), "");
+	const KEYS = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
+	const withHome = async (fn: () => Promise<void>, at = home) => {
+		const saved = KEYS.map((k) => process.env[k]);
+		[process.env.HOME, process.env.USERPROFILE, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [at, at, join(home, ".config"), join(home, "system-gitconfig")];
+		for (const k of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"]) delete process.env[k];
+		try {
+			await fn();
+		} finally {
+			KEYS.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+		}
+	};
+	const crew = { CREW_ROLE: "worker" };
+	const links = process.platform !== "win32";
+	const reach = (c: string, cwd: string, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+	/** A repository that once held a `.env` (added, then removed in a later commit) and a clean `main` branch. */
+	const withDeletedEnv = (name: string) => {
+		const d = repo(name, { "a.ts": "x\n", ".env": "FAKE=1\n" }, ["a.ts", ".env"]);
+		git(d, "rm", "-q", ".env");
+		git(d, "commit", "-qm", "drop env");
+		return d;
+	};
+
+	test("#65 item 1: `git archive`, `git bundle create` and `git fast-export` are content readers for crew, refused when the tree or history holds a credential name", () => withHome(async () => {
+		const d = withDeletedEnv("p65-archive");
+		for (const c of ["git archive HEAD", "git archive --format=tar HEAD", "git archive -o out.tar HEAD", "git archive HEAD | tar -xO", "git bundle create out.bundle --all", "git bundle create - HEAD", "git fast-export --all", "git fast-export HEAD"]) {
+			assert.equal(reach(c.split(" | ")[0], d), ".env", c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		// No credential name in any tree or history: they run (Jev decides, as before); so do the forms that print no content.
+		const clean = repo("p65-archive-clean", { "a.ts": "x\n", "src/b.ts": "y\n" }, ["a.ts", "src/b.ts"]);
+		for (const c of ["git archive HEAD", "git bundle create out.bundle --all", "git fast-export --all"]) assert.equal(reach(c, clean), undefined, c);
+		for (const c of ["git archive --list", "git archive -l", "git bundle verify out.bundle", "git bundle list-heads out.bundle"]) assert.equal(reach(c, d), undefined, c);
+		// A path inside the archive's pathspec leaves a credential file elsewhere out.
+		const tracked = repo("p65-archive-tracked", { "a.ts": "x\n", "src/b.ts": "y\n", ".env": "FAKE=1\n" }, ["a.ts", "src/b.ts", ".env"]);
+		assert.equal(reach("git archive HEAD src", tracked), undefined);
+		assert.equal(reach("git archive HEAD", tracked), ".env");
+		// Another repository's tree cannot be read here.
+		assert.equal(reach("git archive --remote=origin HEAD", clean), "unchecked");
+	}));
+	test("#66 item 1: a blob or tree no ref, reflog, commit or index lists is refused; one a commit lists, or a `rev:path` of a reachable commit, runs", () => withHome(async () => {
+		const src = repo("p66-unreachable-src", { "a.ts": "x\n" }, ["a.ts"]);
+		git(src, "checkout", "-qb", "side");
+		writeFileSync(join(src, ".env"), "FAKE=1\n");
+		git(src, "add", "-f", ".env");
+		git(src, "commit", "-qm", "env");
+		const [sideBlob, sideTree] = ["side:.env", "side^{tree}"].map((r) => git(src, "rev-parse", r).trim());
+		git(src, "checkout", "-q", "main");
+		const d = join(base, "p66-unreachable");
+		git(base, "clone", "-q", "--single-branch", "-b", "main", src, d);
+		git(d, "fetch", "-q", src, "side"); // FETCH_HEAD only
+		const lone = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: d, input: "FAKE=3\n" }).toString().trim(); // loose, no ref
+		const mainTree = git(d, "rev-parse", "HEAD^{tree}").trim();
+		const mainBlob = git(d, "rev-parse", "HEAD:a.ts").trim();
+		for (const c of [`git show ${sideBlob}`, `git show ${lone}`, `git diff ${sideBlob} HEAD`, `git diff HEAD ${sideTree}`, `git diff-tree -p ${mainTree} ${sideTree}`, `git cat-file -p ${lone}`,
+			`git cat-file blob ${sideBlob}`, "git diff HEAD FETCH_HEAD^{tree}", "git diff HEAD FETCH_HEAD:", "git log -p FETCH_HEAD^{tree}"]) {
+			assert.ok(reach(c, d) !== undefined, c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of [`git show ${mainBlob}`, `git diff ${mainTree} ${mainTree}`, `git diff-tree -p ${mainTree} ${mainTree}`, "git diff HEAD HEAD^{tree}", "git diff HEAD~0 HEAD:a.ts", "git show HEAD:a.ts", "git show HEAD --stat", "git log --oneline"]) {
+			assert.equal(reach(c, d), undefined, c);
+		}
+		// A staged blob is listed by the index.
+		writeFileSync(join(d, "notes.txt"), "n\n");
+		git(d, "add", "notes.txt");
+		assert.equal(reach(`git show ${git(d, "rev-parse", ":notes.txt").trim()}`, d), undefined);
+		// A `rev:path` or `rev^{tree}` word of a reachable commit needs no object list: three git calls (history, types, named history), not four.
+		const cheap = new RealPaths(500);
+		cheap.calls = cheap.budget - 3;
+		assert.equal(reach("git diff HEAD HEAD:a.ts", d, cheap), undefined);
+		const dear = new RealPaths(500);
+		dear.calls = dear.budget - 3;
+		assert.equal(reach(`git diff HEAD ${mainBlob}`, d, dear), "unchecked", "a bare hash needs the object list: a fourth call");
+		// Objects are listed once per tool call, within the budget; over it the word counts.
+		const spent = new RealPaths(500);
+		spent.calls = spent.budget;
+		assert.equal(reach(`git show ${mainBlob}`, d, spent), "unchecked");
+	}));
+	test("#66 item 1 (review C3): a tag, `<tag>^{}`, `<tag>:path` and `<blob>^{blob}` are read as the object they peel to: an unreachable one is refused, a reachable one runs", () => withHome(async () => {
+		const d = repo("p66-tags", { "a.ts": "x\n" }, ["a.ts"]);
+		const mk = (type: string, oid: string, name: string) => execFileSync("git", ["mktag"], { cwd: d, input: `object ${oid}\ntype ${type}\ntag ${name}\ntagger T <t@example.com> 1700000000 +0000\n\nmsg\n` }).toString().trim();
+		const lone = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: d, input: "FAKE=3\n" }).toString().trim(); // loose, no ref
+		const loneTag = mk("blob", lone, "lone");
+		const loneTree = execFileSync("git", ["mktree"], { cwd: d, input: `100644 blob ${lone}\t.env\n` }).toString().trim();
+		const treeTag = mk("tree", loneTree, "lonetree");
+		const tagOfTag = mk("tag", loneTag, "outer");
+		const mainBlob = git(d, "rev-parse", "HEAD:a.ts").trim();
+		const danglingTag = mk("blob", mainBlob, "dangling"); // a tag no ref lists, of a reachable blob
+		for (const c of [`git show ${loneTag}`, `git show ${loneTag}^{}`, `git cat-file -p ${loneTag}^{}`, `git show ${lone}^{blob}`, `git cat-file -p ${lone}^{blob}`, `git show ${treeTag}`, `git show ${treeTag}^{tree}`,
+			`git show ${tagOfTag}^{}`, `git show ${tagOfTag}`, `git cat-file -p ${loneTag}`, `git show ${danglingTag}`, `git show ${loneTree}^{tree}`]) {
+			assert.ok(reach(c, d) !== undefined, c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		git(d, "tag", "-a", "-m", "m", "vblob", mainBlob);
+		git(d, "tag", "-a", "-m", "m", "vhead", "HEAD");
+		git(d, "tag", "light");
+		for (const c of ["git show vblob", "git show vblob^{}", "git cat-file -p vblob^{}", "git show vhead", "git show vhead^{}", "git show vhead:a.ts", "git show vhead^{tree}", "git show light", "git show light:a.ts", `git show ${mainBlob}^{blob}`, "git show HEAD:a.ts", "git log vhead"]) {
+			assert.equal(reach(c, d), undefined, c);
+			if (!c.includes("{")) assert.ok(await ranNoCheck(c, crew, d), c); // a `^{...}` word is a brace word: not read-only by the single-command rules, Jev rates it as before
+		}
+	}));
+	test("#66 item 1: `git cat-file --batch` and `--batch-command` print any object named on stdin: refused for crew; `--batch-check` and `-p HEAD:path` are not", () => withHome(async () => {
+		const d = repo("p66-batch", { "a.ts": "x\n" }, ["a.ts"]);
+		for (const c of ["git cat-file --batch", "git cat-file --batch-all-objects --batch", "git cat-file --batch=%(objectname)", "git cat-file --batch-command", "git cat-file --bat"]) {
+			assert.equal(reach(c, d), "unchecked", c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git cat-file --batch-check", "git cat-file --batch-all-objects --batch-check", "git cat-file -t HEAD", "git cat-file -p HEAD:a.ts"]) assert.equal(reach(c, d), undefined, c);
+		const outside = join(base, "p66-no-repo");
+		mkdirSync(outside);
+		assert.equal(reach("git cat-file --batch", outside), undefined); // no repository: git prints nothing
+	}));
+	test("#65 item 2: a history reader after `cd` into a nested repository is checked against that repository's own history", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const d = repo("p65-cd", { "a.ts": "x\n", "src/b.ts": "y\n" }, ["a.ts", "src/b.ts"]);
+		const x = withDeletedEnv("p65-cd-nested"); // vendor/x: a repository of its own that once held a .env
+		mkdirSync(join(d, "vendor"));
+		execFileSync("cp", ["-r", x, join(d, "vendor", "x")]);
+		const y = repo("p65-cd-clean", { "c.ts": "z\n" }, ["c.ts"]);
+		execFileSync("cp", ["-r", y, join(d, "vendor", "y")]);
+		symlinkSync(join(d, "vendor", "x"), join(d, "vlink"));
+		const refused = ["cd vendor/x && git log -p", "cd vendor/x; git log -p", 'cd "vendor/x" && git show HEAD~1', "cd ./vendor/x && git diff HEAD~1 HEAD", "cd vendor/x && ls && git log -p", "cd vlink && git log -p", "cd vendor && cd x && git log -p",
+			"pushd vendor/x && git log -p", "cd vendor/x && git archive HEAD", "(cd vendor/x && git log -p)", `cd "${join(d, "vendor", "x")}" && git log -p`, "git -C vendor/x log -p",
+			// A target the gate cannot follow: a git history reader after it is refused (fails closed).
+			"cd $X && git log -p", "cd - && git log -p", "cd vendor/* && git log -p", "cd ~root && git log -p", "popd && git log -p", "cd $(pwd)/vendor/x && git log -p"];
+		for (const c of refused) {
+			assert.ok(await crewRefused(c, d), c);
+			// This rule is for crew roles: a person's session goes on to Jev as before (a target the gate cannot follow is asked about by other rules).
+			if (!/[$~*]|cd -|popd/.test(c)) assert.equal((await gateWith(c, {}, { rating: 0 }, d)).verdict, undefined, c);
+		}
+		// The nested repository's clean forms, a clean nested repository, and no history reader: Jev decides, as before.
+		for (const c of ["cd vendor/x && git log --oneline", "cd vendor/x && git status", "cd vendor/y && git log -p", "cd src && git log -p", "cd vendor/x && ls", "cd vendor/y && git show HEAD --stat"]) {
+			assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		}
+		// The rule itself (the gate's crew-state rule refuses some of these first): a cd it cannot follow stops a git history reader only.
+		const at = (c: string) => credentialReadIn(d, shellSegments(c, false), shellSegments(c, false).length - 1, new RealPaths(500));
+		assert.equal(at("cd - && git log -p"), "unchecked");
+		assert.equal(at("cd - && git -c alias.l='log -p' l"), "unchecked");
+		assert.equal(at("cd - && git log --oneline"), "unchecked"); // a history reader by name: the output format does not matter once the repository is unknown
+		assert.equal(at("cd - && git status"), undefined);
+		assert.equal(at("cd - && ls"), undefined);
+		assert.equal(at("cd vendor/x && git log --oneline"), undefined);
+		assert.equal(at("cd vendor/x && git log -p"), ".env");
+		// The project's own list still counts after a `cd` (a `cd` in a subshell leaves the shell in the project).
+		const own = withDeletedEnv("p65-cd-own");
+		for (const c of ["cd src; git log -p", "(cd vendor/y); git log -p"]) assert.ok(await crewRefused(c, own), c);
+		// The `cd` to the project itself (Claude Code's prefix) keeps its own rules: the path limit still leaves a credential file out.
+		const tracked = repo("p65-cd-root", { "a.ts": "x\n", "src/b.ts": "y\n", ".env": "FAKE=1\n" }, ["a.ts", "src/b.ts", ".env"]);
+		assert.ok(await crewRefused(`cd "${tracked}" && git log -p`, tracked));
+	}));
+	test("#66 item 2: bash's `*`, `?` and `[...]` match no dotfile, so `cat /dir/*` with a .env in /dir is no credential read; `.*`, a literal name, dotglob and PowerShell still are", () => withHome(async () => {
+		const dir = join(base, "p66-dots");
+		mkdirSync(dir);
+		for (const f of [".env", "notes.txt", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
+		const cwd = repo("p66-dots-proj", { "a.ts": "x\n" }, ["a.ts"]);
+		const ask = async (c: string, tool = "bash") => {
+			const yes = await gateWith("", {}, { ui: "Yes", rating: 0, tool: { toolName: tool, input: { command: c } } }, cwd);
+			const no = await gateWith("", {}, { ui: "No", rating: 0, tool: { toolName: tool, input: { command: c } } }, cwd);
+			return yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length; // asked, never Jev
+		};
+		const runs = async (c: string, tool = "bash") => JSON.stringify(await gateWith("", {}, { tool: { toolName: tool, input: { command: c } } }, cwd)) === JSON.stringify({ verdict: undefined, asked: [] });
+		for (const c of [`cat ${dir}/*`, `cat ${dir}/?otes.txt ${dir}/a*`, `cat ${dir}/[a-z]*`, `head -1 ${dir}/*`]) assert.ok(await runs(c), c);
+		for (const c of [`cat ${dir}/.*`, `cat ${dir}/.e*`, `cat ${dir}/.env`, `cat ${dir}/.en?`, `cat ${dir}/[.]env`, `cat ${dir}/*  ${dir}/.env`, `shopt -s dotglob; cat ${dir}/*`, `bash -O dotglob -c 'cat ${dir}/*'`, `GLOBIGNORE=x; cat ${dir}/*`, `source ./x.sh; cat ${dir}/*`, `. ./x.sh; cat ${dir}/*`]) {
+			assert.ok(await ask(c), c);
+		}
+		// PowerShell lists a dotfile for `*`.
+		assert.ok(await ask(`cat ${dir}/*`, "powershell"));
+		// The resolver itself: off by default (the old behaviour), on only when the gate sets it.
+		assert.deepEqual(readerLinkHits(cwd, ["cat", `${dir}/*`]), [`${dir}/* (a credential file)`]);
+		const dotless = new RealPaths();
+		dotless.skipDotfiles = true;
+		assert.deepEqual(readerLinkHits(cwd, ["cat", `${dir}/*`], dotless), []);
+		assert.deepEqual(readerLinkHits(cwd, ["cat", `${dir}/.*`], dotless), [`${dir}/.* (a credential file)`]);
+		assert.equal(bashSkipsDotfiles("cat *"), true);
+		for (const c of ["shopt -s dotglob", "echo $GLOBIGNORE", "bash -O dotglob", "eval x", ". ./x"]) assert.equal(bashSkipsDotfiles(c), false, c);
+		// A quoted or escaped switch name, or a variable-setting builtin fed a quoted or expanded word, may set the switch: dotfiles stay in (#66 review C2).
+		for (const c of ["export GLOB''IGNORE=x; cat *", "printf -v GLOB''IGNORE x; cat *", "declare GLOB''IGNORE=x; cat *", "dot\\glob=1; cat *", "sh\\opt -s dotglob; cat *", "GLOB\"\"IGNORE=x; cat *", "export \"$n\"=x; cat *", "printf -v \"$n\" x; cat *", "read $n <<< x; cat *", "mapfile -t \"$n\" < f; cat *", "local '$n'=1; cat *", "readonly $n=1 && cat *", "typeset \"$n\"=1; cat *"]) assert.equal(bashSkipsDotfiles(c), false, c);
+		for (const c of ["export FOO=1; cat *", "echo hi && cat *", "cat 'a b' *", "cd \"/x\" && git status"]) assert.equal(bashSkipsDotfiles(c), true, c);
+		// An environment that changes globbing (BASH_ENV runs a file) turns the rule off.
+		process.env.BASH_ENV = "/nonexistent";
+		try {
+			assert.equal(bashSkipsDotfiles("cat *"), false);
+		} finally {
+			delete process.env.BASH_ENV;
+		}
+		// For a crew role the same: a `.env` in the project is not read by `cat *`, but is by `cat .*`.
+		writeFileSync(join(cwd, ".env"), "FAKE=1\n");
+		assert.ok(await ranNoCheck("cat *", crew, cwd));
+		assert.ok(await crewRefused("cat .*", cwd));
+		assert.ok(await crewRefused("shopt -s dotglob; cat *", cwd));
+		for (const c of ["export GLOB''IGNORE=x; cat *", "printf -v GLOB''IGNORE x; cat *", "declare GLOB''IGNORE=x; cat *", "export GLOB''IGNORE=x; cat src/../*", "export \"$n\"=x; cat *"]) assert.ok(await crewRefused(c, cwd), c);
+	}));
+	test("#66 item 3: with core.ignorecase the rg skip asks git about every ignored folder and file in one `check-ignore --stdin` call", { skip: process.platform === "win32" && "a shell wrapper around git" }, () => withHome(async () => {
+		const d = repo("p66-batch-ignore", { ".gitignore": ".env\ndist/\nout/\ncache/\ncoverage/\n", "src/a.ts": "foo\n", ".env": "FAKE=1\n", "dist/x.js": "foo\n", "out/y.js": "foo\n", "cache/z": "foo\n", "coverage/c": "foo\n" }, [".gitignore", "src/a.ts"]);
+		git(d, "config", "core.ignorecase", "true");
+		const bin = join(base, "p66-bin");
+		const log = join(base, "p66-git.log");
+		mkdirSync(bin);
+		const realGit = execFileSync("which", ["git"]).toString().trim();
+		writeFileSync(join(bin, "git"), `#!/bin/sh\necho "$@" >> '${log}'\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+		const saved = process.env.PATH;
+		process.env.PATH = `${bin}:${saved}`;
+		try {
+			writeFileSync(log, "");
+			assert.equal(recursiveCredentialRead(d, shellWords("rg --hidden FAKE"), new RealPaths(500), undefined, false, true), undefined);
+			const calls = readFileSync(log, "utf8").split("\n").filter((l) => l.includes("check-ignore"));
+			assert.equal(calls.length, 1, calls.join("\n"));
+			assert.ok(calls[0].includes("--stdin"), calls[0]);
+			// The same repository through the gate: an ignored `.env` still runs (ignored with case), a tracked or not ignored one does not.
+			assert.ok(await ranNoCheck("rg --hidden FAKE", crew, d));
+			writeFileSync(join(d, ".gitignore"), ".ENV\ndist/\nout/\n");
+			assert.ok(await crewRefused("rg --hidden FAKE", d), "ignored only without case: rg reads it");
+			// Over the call budget the verdict is "not ignored" (fails closed).
+			writeFileSync(join(d, ".gitignore"), ".env\ndist/\n");
+			const spent = new RealPaths(500);
+			spent.calls = spent.budget - 3;
+			assert.ok(recursiveCredentialRead(d, shellWords("rg --hidden FAKE"), spent, undefined, false, true) !== undefined);
+		} finally {
+			process.env.PATH = saved;
+		}
+	}));
+	test("#66 item 4: a FIFO or a file over MAX_GATE_FILE where the gate reads a config, ignore or risk-map file cannot hang it: it counts (fails closed)", { skip: process.platform === "win32" && "mkfifo", timeout: 60_000 }, () => withHome(async () => {
+		const fifo = (path: string) => execFileSync("mkfifo", [path]);
+		const big = "#".repeat(MAX_GATE_FILE + 1);
+		const quick = async <T>(f: () => T | Promise<T>) => {
+			const t = Date.now();
+			const r = await f();
+			assert.ok(Date.now() - t < 3000, `took ${Date.now() - t} ms`);
+			return r;
+		};
+		// A git config file that is a FIFO or too large: a recursive read below it, or `cat` of it, counts as a token (the file cannot be read).
+		const d = repo("p66-fifo", { "a.ts": "foo\n" }, ["a.ts"]);
+		mkdirSync(join(d, "x", ".git"), { recursive: true });
+		fifo(join(d, "x", ".git", "config"));
+		assert.ok(await quick(() => gitConfigReads(d, shellWords("cat x/.git/config"))));
+		rmSync(join(d, "x", ".git", "config"));
+		writeFileSync(join(d, "x", ".git", "config"), big);
+		assert.ok(gitConfigReads(d, shellWords("cat x/.git/config")), "a config file over the limit");
+		writeFileSync(join(d, "x", ".git", "config"), "[core]\n\tbare = false\n");
+		assert.equal(gitConfigReads(d, shellWords("cat x/.git/config")), undefined, "a small plain config is no token");
+		// An ignore file that is a FIFO or too large: plain rg may be let in a credential file by it.
+		fifo(join(d, ".ignore"));
+		assert.ok(await quick(() => reach("rg foo", d)), "a FIFO .ignore");
+		rmSync(join(d, ".ignore"));
+		writeFileSync(join(d, ".ignore"), big);
+		assert.ok(reach("rg foo", d), "an .ignore over the limit");
+		writeFileSync(join(d, ".ignore"), "dist/\n");
+		assert.equal(reach("rg foo", d), undefined, "a small .ignore with no ! line");
+		rmSync(join(d, ".ignore"));
+		// A `.gitignore` below the repository root that is over the limit: the rg skip of an ignored `.env` does not trust it (git itself waits on a FIFO one).
+		const g = repo("p66-big-gi", { ".gitignore": ".env\n", "a.ts": "foo\n", "sub/.env": "FAKE=1\n", "sub/b.ts": "foo\n" }, [".gitignore", "a.ts", "sub/b.ts"]);
+		const rgHidden = () => recursiveCredentialRead(g, shellWords("rg --hidden FAKE"), new RealPaths(500), undefined, false, true);
+		assert.equal(rgHidden(), undefined);
+		writeFileSync(join(g, "sub", ".gitignore"), "*.log\n");
+		assert.equal(rgHidden(), undefined, "a small .gitignore with no ! line");
+		writeFileSync(join(g, "sub", ".gitignore"), `*.log\n${big}`);
+		assert.equal(rgHidden(), "sub/.env", "a .gitignore over the limit");
+		// A risk-map.yml that is a FIFO or too large: the Tier 2 globs cannot be read, so every path check throws and the gate asks.
+		const t = repo("p66-fifo-map", { "a.ts": "x\n" }, ["a.ts"]);
+		fifo(join(t, "risk-map.yml"));
+		assert.throws(() => tier2Globs(t));
+		const { verdict } = await quick(() => gateWith("", {}, { ui: "No", tool: { toolName: "edit", input: { path: "a.ts" } } }, t));
+		assert.match(verdict?.reason ?? "", /could not be checked/);
+		rmSync(join(t, "risk-map.yml"));
+		writeFileSync(join(t, "risk-map.yml"), `tier2:\n  - src/**\n#${big}\n`);
+		assert.throws(() => tier2Globs(t));
+		writeFileSync(join(t, "risk-map.yml"), "tier2:\n  - src/**\n");
+		assert.deepEqual(tier2Globs(t).slice(-1), ["src/**"]);
+		// A `.git` gitfile over the limit throws where the walk reads it (fails closed).
+		const u = repo("p66-big-gitfile", { "a.ts": "foo\n", "v/z.ts": "foo\n" }, ["a.ts"]);
+		writeFileSync(join(u, "v", ".git"), `gitdir: ../.git\n#${big}`);
+		assert.ok(gitConfigReads(u, shellWords("grep -rn foo .")), "a gitfile over the limit");
+		writeFileSync(join(u, "v", ".git"), "gitdir: ../.git\n");
+		assert.equal(gitConfigReads(u, shellWords("grep -rn foo v")), undefined);
+	}));
+	test("#66 item 6: a word below the home folder is resolved: a link to ~/.ssh in the home folder, or a part that may be an 8.3 name, names a credential file", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const h = join(base, "p66-home");
+		mkdirSync(join(h, ".ssh"), { recursive: true });
+		mkdirSync(join(h, "other"));
+		mkdirSync(join(h, "proj"));
+		for (const f of [".ssh/id_rsa", ".ssh/known_hosts", "other/notes.txt", "proj/package.json"]) writeFileSync(join(h, f), "FAKE\n");
+		symlinkSync(join(h, ".ssh"), join(h, "k"));
+		symlinkSync(join(h, "other"), join(h, "k2"));
+		symlinkSync(join(h, ".ssh"), join(h, "SSH~1")); // stands for Windows' 8.3 name of .ssh
+		const alias = join(base, "p66-home-alias"); // another spelling of the home folder, so the word is not below it as written
+		symlinkSync(h, alias);
+		const d = join(base, "p66-home-cwd");
+		mkdirSync(d);
+		await withHome(async () => {
+			for (const c of ["cat ~/k/id_rsa", "cat $HOME/k/id_rsa", `cat ${h}/k/id_rsa`, `cat ${alias}/SSH~1/id_rsa`, `cat ${h}/SSH~1/id_rsa`, "head -1 ~/k/id_rsa", `cd ${h} && cat k/id_rsa`]) {
+				assert.notDeepEqual(homeCredentialPaths(c, d), [], c);
+				assert.ok(await asPerson(c, d), c);
+			}
+			// Not a credential file: other words below the home folder, a link to another folder, known_hosts, a plain file in the project below it.
+			for (const c of ["cat ~/other/notes.txt", "cat ~/k2/notes.txt", "cat ~/k/known_hosts", `cat ${alias}/other/notes.txt`, `cat ${alias}/k2/notes.txt`, "ls ~/k", "cat ~/nothing", "echo ~/k/id_rsa"]) {
+				assert.deepEqual(homeCredentialPaths(c, d), [], c);
+			}
+			// A project below the home folder: its own words are not resolved again (`readerLinkHits` reads their links), words outside it are.
+			assert.deepEqual(homeCredentialPaths("cat package.json", join(h, "proj")), []);
+			assert.notDeepEqual(homeCredentialPaths("cat ../k/id_rsa", join(h, "proj")), []);
+		}, h);
+	}));
+	test("#66 items 7 and 8: a search pattern named like a link to a token config, and an rg exclude glob, are no paths; real operands, -f files and starts still are", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const d = repo("p66-words", { "src/a.ts": "foo\n", "README.md": "x\n" }, ["src/a.ts", "README.md"]);
+		git(d, "config", "remote.origin.url", "https://u:FAKE@example.invalid/x.git");
+		symlinkSync(join(d, ".git", "config"), join(d, "cfglink"));
+		const fsr = () => new RealPaths(500);
+		// Item 7: the pattern is text. A link named like it is not read; the same word as an operand, or a `-f` file, is.
+		for (const c of ["rg cfglink src", "grep -rn cfglink src", "grep -rn -e cfglink src", "rg -e cfglink src"]) {
+			assert.equal(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+			assert.ok(await ranNoCheck(c, {}, d), c);
+			assert.ok(await ranNoCheck(c, crew, d), c);
+		}
+		assert.equal(gitConfigReads(d, shellWords("git grep cfglink src"), fsr()), undefined);
+		for (const c of ["rg foo cfglink", "rg -e x cfglink", "rg -e cfglink cfglink", "grep -rn foo cfglink", "cat cfglink", "rg -f cfglink x src", "rg foo -g '!x' cfglink"]) {
+			assert.notEqual(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+			assert.ok(await asPerson(c, d), c);
+		}
+		// Item 8: `!**/.git` is a glob. A start in .git, or a link to a token config, is still read.
+		for (const c of ["rg foo -g '!**/.git'", "rg foo -g '!**/.git' src", "rg -g '!**/.git' foo src", "rg --hidden foo -g '!**/.git' src", "rg foo --glob '!.git'", "rg foo --iglob '!**/.git/**'", "grep -rn foo --exclude-dir .git src", "grep -rn foo --include '*.ts' src"]) {
+			assert.equal(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+			assert.equal(recursiveEnvironReader(d, shellWords(c), fsr()), undefined, c);
+		}
+		for (const c of ["rg foo -g '!**/.git' .git", "rg foo .git -g '!x'", "grep -rn foo --exclude-dir x .git"]) assert.notEqual(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+		// A value is dropped by its position: an attached value's twin, a same-text separate word and every word after `--` stay starts.
+		for (const c of ["rg -e.git .git", "rg --regexp=.git .git", "rg -e.git -- .git", "rg -n -e.git .git", "rg -e .git .git", "rg -g .git .git", "rg -e x -- .git", "grep -rn -e.git .git"]) {
+			assert.notEqual(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+			assert.ok(await asPerson(c, d), c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["rg -e .git src", "rg -e x -g '!.git' src"]) assert.equal(gitConfigReads(d, shellWords(c), fsr()), undefined, c);
+		// The values that are not globs stay starts for the environment reader: a start in /proc, a `-f` pattern file, an ignore file.
+		for (const c of ["rg x -g '!a' /proc/self", "rg foo /proc/self -g '!a'", "grep -rn x --include '*.ts' /proc/self", "rg -f /proc/self/environ foo", "rg -e x -f /proc/self/environ src", "grep -rn -e x /proc/self"]) {
+			assert.notEqual(recursiveEnvironReader(d, shellWords(c), fsr()), undefined, c);
+		}
+	}));
+	test("regression guard (#65, #66): the common read-only commands and Pi's read and grep on project and skill files still run for crew with no check, a gitignored .env and history present", () => withHome(async () => {
+		const d = repo("p66-common", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "foo\n", "README.md": "x\n", "package.json": "{}\n" }, [".gitignore", "src/a.ts", "README.md", "package.json"]);
+		writeFileSync(join(d, "src/a.ts"), "foo bar\n");
+		git(d, "commit", "-qam", "two");
+		writeFileSync(join(d, "src/a.ts"), "foo baz\n");
+		git(d, "config", "core.ignorecase", "true");
+		const skill = join(base, "p66-skills", "demo");
+		mkdirSync(skill, { recursive: true });
+		writeFileSync(join(skill, "SKILL.md"), "---\nname: demo\n---\n");
+		for (const c of ["git diff -- src", "git status", "git log --oneline", "git show HEAD --stat", "git show HEAD:src/a.ts", "git diff HEAD~1 HEAD --stat", "git diff HEAD~1 HEAD", "git show HEAD", "git log -p -1", "git diff HEAD~1 -- src", "grep -rn foo src", "rg --hidden FAKE", "rg -n foo -g '*.ts' src",
+			"rg foo -g '!**/.git' src", "ls", "cat package.json", "cat src/*", "cat *", `cd "${d}" && git status --short && git diff -- src`]) {
+			assert.ok(await ranNoCheck(c, crew, d), c);
+		}
+		// Not read-only by the single-command rules, so Jev rates it as before: never refused.
+		for (const c of ["git grep -l foo"]) assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		for (const tool of [{ toolName: "read", input: { path: "src/a.ts" } }, { toolName: "read", input: { path: join(skill, "SKILL.md") } }, { toolName: "grep", input: { pattern: "foo", path: "src" } }, { toolName: "grep", input: { pattern: "foo", path: "." } }, { toolName: "grep", input: { pattern: "name", path: skill } }]) {
+			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
+		}
 	}));
 });

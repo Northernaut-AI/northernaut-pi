@@ -40,7 +40,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, changesFolder, crewStateHit, environFileLink, gitConfigReads, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, bashSkipsDotfiles, credentialReadIn, crewStateHit, environFileLink, gitConfigReads, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -95,6 +95,7 @@ export default function (pi: ExtensionAPI) {
 			let tier2: string[];
 			try {
 				const bash = event.toolName === "bash";
+				fsr.skipDotfiles = bash && bashSkipsDotfiles(command); // bash's `*` matches no dotfile (#66)
 				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr, !!role);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
@@ -118,7 +119,7 @@ export default function (pi: ExtensionAPI) {
 			// command that only prints the environment. A dangling link counts here only as a reader's file operand.
 			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => readsFileOperands(w, process.platform)).flatMap((w) => w.slice(1)), fsr);
 			// Crew roles: a recursive read that reaches a credential file in the project (`grep -r KEY .` with a .env), #48.
-			const credentialRead = !!role && searches.some((w, n) => recursiveCredentialRead(ctx.cwd, w, fsr, undefined, searches.slice(0, n).some(changesFolder)) !== undefined);
+			const credentialRead = !!role && searches.some((_, n) => credentialReadIn(ctx.cwd, searches, n, fsr) !== undefined);
 			// In every session: a remote URL listing, or a read of a git config file, when a URL there holds a token (#53).
 			const remote = printsRemoteUrl(ctx.cwd, command) || searches.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined);
 			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command) || remote) return ask(ctx, "Unchecked command", command);
