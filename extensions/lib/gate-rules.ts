@@ -477,64 +477,88 @@ function rgExcludesFile(): string | undefined {
 
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
-const CREDENTIAL_SAMPLES = [".env", ".env.local", ".envrc", ".npmrc"];
 
-/** Whether ignore file `text` has a `!` line that can match a credential name (`CREDENTIAL_SAMPLES`); an unreadable file (undefined) may, so it counts. */
-function letsInCredential(text: string | undefined): boolean {
-	const lets = (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => l.slice(1).trim().replace(/\/$/, "").split("/").pop() ?? "");
-	return lets.some((g) => CREDENTIAL_SAMPLES.some((c) => globMatcher(g, true).test(c)));
+/** The `!` lines of ignore file `text` as names: the last segment, escapes removed, and whether the line is for folders only (a trailing `/`). An unreadable file (undefined) counts as `!*`. */
+function negations(text: string | undefined): { name: string; dirOnly: boolean }[] {
+	return (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => {
+		const body = l.slice(1).trim();
+		return { name: (body.replace(/\/+$/, "").split("/").pop() ?? "").replace(/\\(.)/g, "$1"), dirOnly: body.endsWith("/") };
+	});
 }
+/** Names a credential file may have, for a glob to be tried against: its `isCredentialName` forms and the usual `.env.<x>` ones. */
+const CREDENTIAL_NAMES = [".env", ".env.local", ".envrc", ".npmrc", ".env.production", ".env.test", ".env.development", ".env.prod.local"];
+/** Whether glob `name` (escapes removed, braces expanded) can match a credential name: it starts with `.env` or `.npmrc` (`isCredentialName`; not a template such as `.env.example`), or a wildcard in it matches one of `CREDENTIAL_NAMES`. Too many braces: it can (fails closed). */
+function couldBeCredential(name: string): boolean {
+	return (expandBraces(name) ?? ["*"]).some((a) => (/^\.(env|npmrc)/i.test(a) && !ENV_TEMPLATES.has(a.toLowerCase())) || (/[*?[]/.test(a) && CREDENTIAL_NAMES.some((c) => globMatcher(a, true).test(c))));
+}
+/** Whether ignore file `text` has a `!` line that can let a credential file in (`couldBeCredential`); a folders-only line (`!dir/`) lets in no file; an unreadable file counts. */
+const letsInCredential = (text: string | undefined) => negations(text).some((n) => !n.dirOnly && couldBeCredential(n.name));
 
 /**
  * For plain rg and ag (#75 item 1): the first ignore file below start folder `top` (not in `node_modules` or `.git`) with a `!` line that can let a
  * credential file in (`letsInCredential`; `sub/.ignore` with `!.env` makes rg read a gitignored `sub/.env`). In a git repository the files come from
  * git's listing, ignored ones too, and a folder git lists but does not ignore (a nested repository) is walked; else the folders are walked.
+ * A folder git hides as ignored (`sub/`) is walked too when a `!` line (`globs`: these of the files above the start, and the ones read here, a
+ * folders-only line too) can match its name, since rg enters it then and reads the ignore files in it; the walk repeats until no folder is added.
  * Each read and each walked entry counts against `budget` (the #48 walk's); over it, `unchecked` (fails closed).
  */
-function ignoreNegationBelow(cwd: string, top: string, fsr: RealPaths, budget: { left: number }): string | undefined {
+function ignoreNegationBelow(cwd: string, top: string, fsr: RealPaths, budget: { left: number }, globs: string[]): string | undefined {
 	const files: string[] = [];
 	const listed = gitListing(fsr, top, true);
 	const open = new Set(listed ? gitListing(fsr, top, false) ?? [] : []);
-	const walk: string[] = listed ? [] : [top];
+	const hidden: string[] = [];
+	const entered = new Set<string>();
+	const walk = (dirs: string[]): boolean => {
+		for (const dir of dirs) {
+			let ents: Dirent[];
+			try {
+				ents = readdirSync(dir, { withFileTypes: true });
+			} catch {
+				ents = []; // not a folder, gone or unreadable: rg lists nothing there either
+			}
+			if ((budget.left -= ents.length + 1) < 0) return false;
+			for (const e of ents) {
+				if (e.isDirectory() && !WALK_SKIP.has(e.name)) dirs.push(join(dir, e.name));
+				else if (!e.isDirectory() && IGNORE_FILES.has(e.name)) files.push(join(dir, e.name));
+			}
+		}
+		return true;
+	};
 	for (const rel of listed ?? []) {
 		const parts = rel.replace(/\/$/, "").split("/");
 		if (parts.some((x) => WALK_SKIP.has(x))) continue;
 		if (!rel.endsWith("/")) {
 			if (IGNORE_FILES.has(parts.at(-1) ?? "")) files.push(join(top, ...parts));
-		} else if (open.has(rel)) walk.push(join(top, ...parts));
+		} else if (open.has(rel)) entered.add(join(top, ...parts));
+		else hidden.push(join(top, ...parts));
 	}
-	for (const dir of walk) {
-		let ents: Dirent[];
-		try {
-			ents = readdirSync(dir, { withFileTypes: true });
-		} catch {
-			ents = []; // not a folder, gone or unreadable: rg lists nothing there either
+	if (!listed) entered.add(top);
+	if (!walk([...entered])) return "unchecked";
+	for (let done = 0; ; ) {
+		for (; done < files.length; done++) {
+			if (--budget.left < 0) return "unchecked";
+			let text: string | undefined;
+			try {
+				text = readRegularFile(files[done]);
+			} catch {
+				text = undefined; // unreadable: it may let in anything (fails closed)
+			}
+			if (letsInCredential(text)) return `${reportedName(cwd, files[done], fsr)} (lets in a credential file)`;
+			globs.push(...negations(text).map((n) => n.name));
 		}
-		if ((budget.left -= ents.length + 1) < 0) return "unchecked";
-		for (const e of ents) {
-			if (e.isDirectory() && !WALK_SKIP.has(e.name)) walk.push(join(dir, e.name));
-			else if (!e.isDirectory() && IGNORE_FILES.has(e.name)) files.push(join(dir, e.name));
-		}
+		const next = hidden.filter((d) => !entered.has(d) && globs.some((g) => (expandBraces(g) ?? ["*"]).some((a) => globMatcher(a, true).test(basename(d)))));
+		if (!next.length) return undefined;
+		next.forEach((d) => entered.add(d));
+		if (!walk(next)) return "unchecked";
 	}
-	for (const file of files) {
-		if (--budget.left < 0) return "unchecked";
-		let text: string | undefined;
-		try {
-			text = readRegularFile(file);
-		} catch {
-			text = undefined; // unreadable: it may let in anything (fails closed)
-		}
-		if (letsInCredential(text)) return `${reportedName(cwd, file, fsr)} (lets in a credential file)`;
-	}
-	return undefined;
 }
 
 /**
  * For plain rg and ag (#48): an ignore file (`IGNORE_FILES`) in start folder `top`, or in a folder above it up to the git root (the first
- * with a `.git`, else `/`), whose `!` line may let in a credential file (its last segment matches `.env`, `.env.local`, `.envrc` or `.npmrc`:
- * `!.env`, `!*.env*`, `!/.npmrc`, `!*`); an unreadable one counts. A fixed number of reads, no walk (`ignoreNegationBelow` reads the ones below the start). `unchecked` past 64 folders up.
+ * with a `.git`, else `/`), whose `!` line may let in a credential file (`letsInCredential`: `!.env`, `!*.env*`, `!/.npmrc`, `!.env.production`, `!*`); an
+ * unreadable one counts. Every `!` name of these files is added to `globs` (`ignoreNegationBelow` reads the files below the start). `unchecked` past 64 folders up.
  */
-function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | undefined {
+function ignoreNegation(cwd: string, top: string, fsr: RealPaths, globs: string[] = []): string | undefined {
 	for (let dir = top, n = 0, above = false; n < 64; n++) {
 		const names = fsr.names(dir) ?? [];
 		// Above the git root rg still reads `.ignore` and `.rgignore` (review I5), not `.gitignore`.
@@ -546,6 +570,7 @@ function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | unde
 				text = undefined; // unreadable: it may let in anything (fails closed)
 			}
 			if (letsInCredential(text)) return `${reportedName(cwd, join(dir, f), fsr)} (lets in a credential file)`;
+			globs.push(...negations(text).map((x) => x.name));
 		}
 		const up = dirname(dir);
 		if (up === dir) return undefined;
@@ -662,7 +687,8 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 					continue;
 				}
 				if (ignores) {
-					const lets = ignoreNegation(cwd, top, fsr) ?? ignoreNegationBelow(cwd, top, fsr, budget);
+					const globs: string[] = [];
+					const lets = ignoreNegation(cwd, top, fsr, globs) ?? ignoreNegationBelow(cwd, top, fsr, budget, globs);
 					if (lets) return lets;
 				}
 				// In a git repository, git lists the files: plain rg and ag read no ignored file. A reader that follows links is walked.

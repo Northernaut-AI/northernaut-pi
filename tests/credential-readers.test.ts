@@ -2387,3 +2387,65 @@ describe("follow-ups of the #74 re-review (#75 comment items)", () => {
 		for (const c of ["git show good", "git show HEAD:a.ts"]) assert.ok(await ranNoCheck(c, crew, d), c);
 	});
 });
+
+/** Fix round 1 of #79 (security review): fixtures hold `FAKE=1` files only. */
+const fixRepo = (base: string, name: string, files: Record<string, string>, track: string[]) => {
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "pipe" }).toString();
+	const d = join(base, name);
+	mkdirSync(d, { recursive: true });
+	git(d, "init", "-q");
+	for (const [f, text] of Object.entries(files)) {
+		mkdirSync(dirname(join(d, f)), { recursive: true });
+		writeFileSync(join(d, f), text);
+	}
+	if (track.length) {
+		git(d, "add", "-f", ...track);
+		git(d, "commit", "-qm", "init");
+	}
+	return { d, git: (...args: string[]) => git(d, ...args) };
+};
+
+describe("#79 fix round 1, group 2: ignore files below the start (C1, C2, M5)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79b-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const fx = (files: Record<string, string>) => fixRepo(base, `r${n++}`, { "src/a.ts": "FAKE\n", ...files }, ["src/a.ts"]).d;
+
+	test("C2: a `!` line that can match any credential name counts, not only four samples", async () => {
+		for (const line of ["!.env.production", "!.env.test", "!.env.prod.local", "!{.env,x}", "!.\\env", "!.env.*", "!*.production", "!.e*", "![.]env", "!.?nv", "!{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z}{1,2,3}{a,b,c}", "!.npmrc", "!.envrc", "!*"]) {
+			const d = fx({ ".gitignore": ".env*\n.npmrc\n", "sub/.ignore": `${line}\n`, "sub/.env": "FAKE=1\n", "sub/.env.production": "FAKE=1\n" });
+			assert.ok(await crewRefused("rg FAKE", d), line);
+		}
+	});
+	test("M5: a folders-only negation, or one for a name that is no credential, lets no file in: plain rg runs", async () => {
+		for (const [file, text] of [["pkg/.gitignore", "*\n!*/\n"], ["pkg/.ignore", "!src/\n"], [".gitignore", "dist/\n!dist/keep/\n.env\n"], ["sub/.ignore", "!*.ts\n!README.md\n!src\n!.gitignore\n"], ["sub/.rgignore", "# !.env\n"]]) {
+			const d = fx({ ".gitignore": ".env\n", [file]: text, "pkg/x.txt": "x\n", "sub/.env": "FAKE=1\n" });
+			for (const c of ["rg FAKE", "rg --files", "rg FAKE | head -3", "rg FAKE src"]) assert.ok(await ranNoCheck(c, crew, d), `${file} ${JSON.stringify(text)}: ${c}`);
+		}
+	});
+	test("C1: a negation inside a git-ignored folder that another ignore file lets rg enter again counts", async () => {
+		const rows: [string, Record<string, string>][] = [
+			["!sub/ in .ignore", { ".gitignore": "sub/\n", ".ignore": "!sub/\n", "sub/.ignore": "!.env\n", "sub/.env": "FAKE=1\n" }],
+			["!deep in .rgignore, deeper file", { ".gitignore": "deep/\n", ".rgignore": "!deep\n", "deep/x/.gitignore": "!.env\n", "deep/x/.env": "FAKE=1\n" }],
+			["a nested repository", { ".gitignore": "vendor/\n", ".ignore": "!vendor/\n", "vendor/s/.ignore": "!.env\n", "vendor/s/.env": "FAKE=1\n" }],
+			["a glob re-includes it", { ".gitignore": "build-a/\n", ".ignore": "!build-*/\n", "build-a/.ignore": "!.env\n", "build-a/.env": "FAKE=1\n" }],
+			["two levels of hidden folders", { ".gitignore": "a/\n", ".ignore": "!a/\n", "a/.gitignore": "b/\n", "a/.rgignore": "!b/\n", "a/b/.ignore": "!.env\n", "a/b/.env": "FAKE=1\n" }],
+		];
+		for (const [name, files] of rows) {
+			const d = fx(files);
+			if (name.includes("nested")) mkdirSync(join(d, "vendor/.git"), { recursive: true });
+			assert.ok(await crewRefused("rg FAKE", d), name);
+			assert.match(recursiveCredentialRead(d, shellWords("rg FAKE"), new RealPaths(500)) ?? "", /\(lets in a credential file\)$/, name);
+		}
+		// Without the re-including line the ignored folder is not entered, and nothing is walked for it: plain rg runs.
+		const d = fx({ ".gitignore": "sub/\n", "sub/.ignore": "!.env\n", "sub/.env": "FAKE=1\n" });
+		assert.ok(await ranNoCheck("rg FAKE", crew, d));
+		const e = fx({ ".gitignore": "sub/\n", ".ignore": "!other/\n", "sub/.ignore": "!.env\n", "sub/.env": "FAKE=1\n" });
+		assert.ok(await ranNoCheck("rg FAKE", crew, e));
+		// A re-included folder whose walk is over the budget counts as a credential read.
+		const f = fx({ ".gitignore": "sub/\n", ".ignore": "!sub/\n", "sub/a.txt": "x\n", "sub/b.txt": "x\n" });
+		assert.equal(recursiveCredentialRead(f, shellWords("rg FAKE"), new RealPaths(500), { left: 3 }), "unchecked");
+		assert.equal(recursiveCredentialRead(f, shellWords("rg FAKE"), new RealPaths(500), { left: 1000 }), undefined);
+	});
+});
