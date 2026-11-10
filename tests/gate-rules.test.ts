@@ -177,7 +177,7 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 			// The upper-case path does not exist: a case-sensitive file system, another folder.
 		}
 		assert.equal(isReadOnly(upper, proj, true, "win32"), sameFolder);
-		assert.equal(isReadOnly(upper, proj, true, "linux"), sameFolder);
+		assert.equal(isReadOnly(upper, proj, true, "linux"), proj.toUpperCase() === proj, "told it runs on Linux: case-sensitive, another folder");
 	});
 	test("without a project folder a cd is not read-only; the rest still is", () => {
 		assert.equal(isReadOnly("cd . && cat package.json", undefined, true), false);
