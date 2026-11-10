@@ -479,11 +479,60 @@ function rgExcludesFile(): string | undefined {
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
 const CREDENTIAL_SAMPLES = [".env", ".env.local", ".envrc", ".npmrc"];
 
+/** Whether ignore file `text` has a `!` line that can match a credential name (`CREDENTIAL_SAMPLES`); an unreadable file (undefined) may, so it counts. */
+function letsInCredential(text: string | undefined): boolean {
+	const lets = (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => l.slice(1).trim().replace(/\/$/, "").split("/").pop() ?? "");
+	return lets.some((g) => CREDENTIAL_SAMPLES.some((c) => globMatcher(g, true).test(c)));
+}
+
+/**
+ * For plain rg and ag (#75 item 1): the first ignore file below start folder `top` (not in `node_modules` or `.git`) with a `!` line that can let a
+ * credential file in (`letsInCredential`; `sub/.ignore` with `!.env` makes rg read a gitignored `sub/.env`). In a git repository the files come from
+ * git's listing, ignored ones too, and a folder git lists but does not ignore (a nested repository) is walked; else the folders are walked.
+ * Each read and each walked entry counts against `budget` (the #48 walk's); over it, `unchecked` (fails closed).
+ */
+function ignoreNegationBelow(cwd: string, top: string, fsr: RealPaths, budget: { left: number }): string | undefined {
+	const files: string[] = [];
+	const listed = gitListing(fsr, top, true);
+	const open = new Set(listed ? gitListing(fsr, top, false) ?? [] : []);
+	const walk: string[] = listed ? [] : [top];
+	for (const rel of listed ?? []) {
+		const parts = rel.replace(/\/$/, "").split("/");
+		if (parts.some((x) => WALK_SKIP.has(x))) continue;
+		if (!rel.endsWith("/")) {
+			if (IGNORE_FILES.has(parts.at(-1) ?? "")) files.push(join(top, ...parts));
+		} else if (open.has(rel)) walk.push(join(top, ...parts));
+	}
+	for (const dir of walk) {
+		let ents: Dirent[];
+		try {
+			ents = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			ents = []; // not a folder, gone or unreadable: rg lists nothing there either
+		}
+		if ((budget.left -= ents.length + 1) < 0) return "unchecked";
+		for (const e of ents) {
+			if (e.isDirectory() && !WALK_SKIP.has(e.name)) walk.push(join(dir, e.name));
+			else if (!e.isDirectory() && IGNORE_FILES.has(e.name)) files.push(join(dir, e.name));
+		}
+	}
+	for (const file of files) {
+		if (--budget.left < 0) return "unchecked";
+		let text: string | undefined;
+		try {
+			text = readRegularFile(file);
+		} catch {
+			text = undefined; // unreadable: it may let in anything (fails closed)
+		}
+		if (letsInCredential(text)) return `${reportedName(cwd, file, fsr)} (lets in a credential file)`;
+	}
+	return undefined;
+}
+
 /**
  * For plain rg and ag (#48): an ignore file (`IGNORE_FILES`) in start folder `top`, or in a folder above it up to the git root (the first
  * with a `.git`, else `/`), whose `!` line may let in a credential file (its last segment matches `.env`, `.env.local`, `.envrc` or `.npmrc`:
- * `!.env`, `!*.env*`, `!/.npmrc`, `!*`); an unreadable one counts. A fixed number of reads, no walk: a negation deeper below the start is
- * not seen. `unchecked` past 64 folders up.
+ * `!.env`, `!*.env*`, `!/.npmrc`, `!*`); an unreadable one counts. A fixed number of reads, no walk (`ignoreNegationBelow` reads the ones below the start). `unchecked` past 64 folders up.
  */
 function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | undefined {
 	for (let dir = top, n = 0, above = false; n < 64; n++) {
@@ -496,8 +545,7 @@ function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | unde
 			} catch {
 				text = undefined; // unreadable: it may let in anything (fails closed)
 			}
-			const lets = (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => l.slice(1).trim().replace(/\/$/, "").split("/").pop() ?? "");
-			if (lets.some((g) => CREDENTIAL_SAMPLES.some((c) => globMatcher(g, true).test(c)))) return `${reportedName(cwd, join(dir, f), fsr)} (lets in a credential file)`;
+			if (letsInCredential(text)) return `${reportedName(cwd, join(dir, f), fsr)} (lets in a credential file)`;
 		}
 		const up = dirname(dir);
 		if (up === dir) return undefined;
@@ -614,7 +662,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 					continue;
 				}
 				if (ignores) {
-					const lets = ignoreNegation(cwd, top, fsr);
+					const lets = ignoreNegation(cwd, top, fsr) ?? ignoreNegationBelow(cwd, top, fsr, budget);
 					if (lets) return lets;
 				}
 				// In a git repository, git lists the files: plain rg and ag read no ignored file. A reader that follows links is walked.
@@ -841,6 +889,14 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (sub === "archive" && args.some((a) => a.startsWith("--rem"))) return "unchecked"; // another repository's tree, which is not read here
 	const root = gitRoot(dir);
 	if (!root) return undefined; // no repository: git prints nothing
+	// `git archive --add-file <path>` (any unambiguous start of the option) packs a work-tree file: a credential file, or a link to one, is refused (#75 item 2).
+	if (sub === "archive") {
+		const added = args.flatMap((a, i) => (/^--a(d(d(-(f(i(le?)?)?)?)?)?)?(=|$)/.test(a) && "--add-file".startsWith(a.split("=")[0]) ? [a.includes("=") ? a.slice(a.indexOf("=") + 1) : args[i + 1] ?? ""] : []));
+		for (const p of added) {
+			const real = fsr.real(resolve(dir, p));
+			if ([p, real].some((x) => isCredentialName(x.replace(/\\/g, "/")) && !isEnvTemplate(dir, relative(dir, resolve(dir, p)).replace(/\\/g, "/"), real === resolve(dir, p)))) return p;
+		}
+	}
 	const files = trackedFiles(fsr, root);
 	if (!files) return "unchecked";
 	let ops = before.filter((a) => !a.startsWith("-") || a === "-");

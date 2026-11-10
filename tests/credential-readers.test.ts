@@ -281,10 +281,26 @@ describe("plain rg and ag count when an ignore file from the start up to the git
 		withFile("npm/.rgignore", "!/.npmrc\n", () => assert.match(reach("rg foo npm") ?? "", LETS));
 		withFile(".rgignore", "!**/.env.local\n", () => assert.match(reach("rg foo") ?? "", LETS));
 	});
-	test("a negation deeper below the start is not seen by plain rg (no walk); the hidden forms still walk", () => {
+	test("a negation below the start counts for plain rg and ag (#75 item 1); one for another file or in node_modules does not; the hidden forms still walk", () => {
 		withFile("sub/.gitignore", "!.env.local\n", () => {
-			assert.equal(reach("rg foo ."), undefined);
+			assert.equal(reach("rg foo ."), "sub/.gitignore (lets in a credential file)");
+			assert.equal(reach("ag foo"), "sub/.gitignore (lets in a credential file)");
+			assert.equal(reach("rg foo src"), undefined, "a folder that does not hold it");
 			assert.equal(reach("rg --hidden foo ."), ".env");
+		});
+		withFile("sub/deep/.ignore", "!.env.example\n!src\n!*.ts\n", () => assert.equal(reach("rg foo ."), undefined));
+		mkdirSync(join(n, "node_modules/x"), { recursive: true });
+		writeFileSync(join(n, "node_modules/x/.ignore"), "!*\n");
+		try {
+			assert.equal(reach("rg foo ."), undefined);
+		} finally {
+			rmSync(join(n, "node_modules"), { recursive: true, force: true });
+		}
+	});
+	test("a negation below the start over the walk budget is unchecked (fails closed)", () => {
+		withFile("sub/.ignore", "!*.ts\n", () => {
+			assert.equal(recursiveCredentialRead(n, shellWords("rg foo ."), new RealPaths(500), { left: 3 }), "unchecked");
+			assert.equal(recursiveCredentialRead(n, shellWords("rg foo ."), new RealPaths(500), { left: 100 }), undefined);
 		});
 	});
 	test("rg with a positive glob keeps its own rule: the glob decides", () => {
@@ -2180,4 +2196,68 @@ describe("readers wrapped in timeout, env, bash -c and the like (#72)", () => {
 		}
 		for (const c of ["rg FAKE src", "git log --oneline", "git status", "ls -a", "cat src/*"]) assert.ok(await ranNoCheck(c, crew, d), c);
 	});
+});
+
+describe("gaps left after #74 (#75): negation below the start, archive --add-file, Pi's shell settings", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-75-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "pipe" }).toString();
+	const repo = (name: string, files: Record<string, string>, track: string[]) => {
+		const d = join(base, name);
+		mkdirSync(d, { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
+		git(d, "add", "-f", ...track);
+		git(d, "commit", "-qm", "init");
+		return d;
+	};
+	const crew = { CREW_ROLE: "worker" };
+	const links = process.platform !== "win32";
+
+	test("item 1: `sub/.ignore` with `!.env` and a gitignored `sub/.env`: plain rg and ag are refused for crew; without the negation they run", async () => {
+		const d = repo("p75-neg", { ".gitignore": ".env\n", "sub/.env": "FAKE=1\n", "src/a.ts": "FAKE\n", "README.md": "x\n" }, [".gitignore", "src/a.ts", "README.md"]);
+		for (const c of ["rg FAKE", "rg FAKE .", "rg -n FAKE sub"]) assert.ok(await ranNoCheck(c, crew, d), `no negation: ${c}`);
+		assert.equal(recursiveCredentialRead(d, shellWords("ag FAKE"), new RealPaths(500)), undefined);
+		for (const [file, text] of [["sub/.ignore", "!.env\n"], ["sub/.rgignore", "!*.env*\n"], ["sub/.gitignore", "!.env\n"], ["sub/deep/.ignore", "!*\n"]]) {
+			mkdirSync(dirname(join(d, file)), { recursive: true });
+			writeFileSync(join(d, file), text);
+			for (const c of ["rg FAKE", "rg FAKE ."]) assert.ok(await crewRefused(c, d), `${file}: ${c}`);
+			assert.match(recursiveCredentialRead(d, shellWords("ag FAKE"), new RealPaths(500)) ?? "", /\(lets in a credential file\)$/, file);
+			rmSync(join(d, file));
+		}
+		// An ignored `.ignore` file (git does not list it as not ignored) and one in a not-yet-tracked nested folder still count.
+		writeFileSync(join(d, ".gitignore"), ".env\n.ignore\n");
+		writeFileSync(join(d, "sub/.ignore"), "!.env\n");
+		assert.ok(await crewRefused("rg FAKE", d));
+		rmSync(join(d, "sub/.ignore"));
+		// A person keeps today's rule.
+		writeFileSync(join(d, "sub/.ignore"), "!.env\n");
+		assert.deepEqual(await gateWith("rg FAKE", {}, { rating: 0 }, d), { verdict: undefined, asked: [] });
+	});
+	test("item 1: outside git the same walk reads the folders below the start", async () => {
+		const d = join(base, "p75-nogit");
+		mkdirSync(join(d, "sub"), { recursive: true });
+		writeFileSync(join(d, "sub/.env"), "FAKE=1\n");
+		assert.ok(await ranNoCheck("rg FAKE", crew, d));
+		writeFileSync(join(d, "sub/.ignore"), "!.env\n");
+		assert.ok(await crewRefused("rg FAKE", d));
+	});
+
+	test("item 2: git archive --add-file of a credential file or a link to one is refused for crew; a plain file is not", async () => {
+		const d = repo("p75-archive", { ".gitignore": ".env\nlnk\n", ".env": "FAKE=1\n", "src/a.ts": "x\n", ".env.example": "FAKE=\n" }, [".gitignore", "src/a.ts", ".env.example"]);
+		if (links) {
+			symlinkSync(".env", join(d, "lnk"));
+			symlinkSync("../.env", join(d, "src/b.ts"));
+		}
+		const refused = ["git archive HEAD --add-file=.env", "git archive HEAD --add-file .env", "git archive --add-file=.env HEAD", "git archive --add-f=.env HEAD", "git archive HEAD --add-file=src/../.env", `git archive HEAD --add-file=${sh(join(d, ".env"))}`, "git -C . archive HEAD --add-file=.env", "bash -c 'git archive HEAD --add-file=.env'"];
+		if (links) refused.push("git archive HEAD --add-file=lnk", "git archive HEAD --add-file lnk", "git archive HEAD --add-file=src/b.ts");
+		for (const c of refused) assert.ok(await crewRefused(c, d), c);
+		for (const c of ["git archive HEAD --add-file=src/a.ts", "git archive HEAD --add-virtual-file=x.txt:hello", "git archive HEAD --list", "git archive --list"]) {
+			assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		}
+	});
+
 });
