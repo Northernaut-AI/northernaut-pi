@@ -396,13 +396,30 @@ function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 	// With `core.ignorecase` (Windows' and macOS's default) git ignores `.ENV` lines without case, rg with case (#60): trust the skip only
 	// when git also ignores the file with case. Any value but a plain false counts as true (fails closed).
 	if (!ignoreCase.some((l) => !/ (false|no|off|0)$/i.test(l))) return true;
-	try {
-		fsr.count();
-		gitIn(root, root, ["-c", "core.ignorecase=false", "check-ignore", "-q", "--no-index", "--", relative(canonicalPath(root), canonicalPath(abs)).replace(/\\/g, "/")]);
-		return true;
-	} catch {
-		return false; // not ignored with case (exit 1), or git failed
+	return ignoredWithCase(root, abs, fsr);
+}
+
+/**
+ * Whether git ignores `abs` in repository `root` with case (`core.ignorecase=false`, #60). The paths the caller expects to ask about
+ * (`RealPaths.caseWanted`) go to git in one `check-ignore --stdin` call with this one, so a repository with many ignored folders costs one call,
+ * not one each (#66 item 3); a path asked later (found while walking an ignored folder) costs one more call. False when git fails or the budget is spent.
+ */
+function ignoredWithCase(root: string, abs: string, fsr: RealPaths): boolean {
+	const rel = (a: string) => relative(fsr.canonical(root), fsr.canonical(a)).replace(/\\/g, "/");
+	const verdicts = fsr.caseVerdicts;
+	if (!verdicts.has(`${root}\0${rel(abs)}`)) {
+		const asked = [...new Set([...(fsr.caseWanted.get(root) ?? []), abs].map(rel))].filter((r) => !verdicts.has(`${root}\0${r}`));
+		fsr.caseWanted.delete(root);
+		let ignored: Set<string> | undefined;
+		try {
+			fsr.count();
+			ignored = new Set(gitIn(root, root, ["-c", "core.ignorecase=false", "check-ignore", "--stdin", "-z", "--no-index"], 5000, `${asked.join("\0")}\0`).split("\0"));
+		} catch (e) {
+			ignored = (e as { status?: number }).status === 1 ? new Set() : undefined; // 1: none of them is ignored; else git failed
+		}
+		for (const r of asked) verdicts.set(`${root}\0${r}`, ignored?.has(r) ?? false);
 	}
+	return verdicts.get(`${root}\0${rel(abs)}`) === true;
 }
 /**
  * The global `core.excludesFile` as rg reads it (#53 re-review 4, I2): the `ignore` crate takes the first `excludesfile` line, in any
@@ -567,6 +584,8 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 				// `rgIgnores`: the full listing; a git-ignored file (not in the not-ignored listing) is left out only when rg surely skips it too.
 				const open = rgIgnores && listed ? new Set(gitListing(fsr, top, false) ?? []) : undefined;
 				const root = open?.size ? gitRoot(top) : undefined;
+				// The ignored folders and credential files the loop below may ask `rgSkipsIgnored` about: one batched git call (#66 item 3).
+				if (open && root) fsr.caseWanted.set(root, (listed ?? []).filter((rel) => !open.has(rel) && (rel.endsWith("/") || isCredentialName(rel))).map((rel) => join(top, rel)));
 				const skipped = (rel: string, abs: string) => !!open && !!root && !open.has(rel) && rgSkipsIgnored(root, abs, fsr);
 				const queue: string[] = [];
 				const ignoredDirs: string[] = [];
@@ -1199,6 +1218,16 @@ export class RealPaths {
 	 * dot, as bash does without `dotglob` (#66 item 2). Off by default and for PowerShell, which lists a dotfile for `*`: the gate matches it.
 	 */
 	skipDotfiles = false;
+	/** `git check-ignore` verdicts with case (`ignoredWithCase`) by repository and path, and the paths each repository's next call will ask about too. */
+	readonly caseVerdicts = new Map<string, boolean>();
+	readonly caseWanted = new Map<string, string[]>();
+	private canon = new Map<string, string>();
+
+	/** `canonicalPath(p)`, once per path for this tool call. */
+	canonical(p: string): string {
+		if (!this.canon.has(p)) this.canon.set(p, canonicalPath(p));
+		return this.canon.get(p)!;
+	}
 	private steps = new Map<string, string | undefined>();
 	readonly budget: number;
 	/** The OS whose name rules apply (a test can ask for darwin or win32 rules on Linux). */

@@ -1919,4 +1919,33 @@ describe("rarer gate gaps (#65, #66)", () => {
 		assert.ok(await crewRefused("cat .*", cwd));
 		assert.ok(await crewRefused("shopt -s dotglob; cat *", cwd));
 	}));
+	test("#66 item 3: with core.ignorecase the rg skip asks git about every ignored folder and file in one `check-ignore --stdin` call", { skip: process.platform === "win32" && "a shell wrapper around git" }, () => withHome(async () => {
+		const d = repo("p66-batch-ignore", { ".gitignore": ".env\ndist/\nout/\ncache/\ncoverage/\n", "src/a.ts": "foo\n", ".env": "FAKE=1\n", "dist/x.js": "foo\n", "out/y.js": "foo\n", "cache/z": "foo\n", "coverage/c": "foo\n" }, [".gitignore", "src/a.ts"]);
+		git(d, "config", "core.ignorecase", "true");
+		const bin = join(base, "p66-bin");
+		const log = join(base, "p66-git.log");
+		mkdirSync(bin);
+		const realGit = execFileSync("which", ["git"]).toString().trim();
+		writeFileSync(join(bin, "git"), `#!/bin/sh\necho "$@" >> '${log}'\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+		const saved = process.env.PATH;
+		process.env.PATH = `${bin}:${saved}`;
+		try {
+			writeFileSync(log, "");
+			assert.equal(recursiveCredentialRead(d, shellWords("rg --hidden FAKE"), new RealPaths(500), undefined, false, true), undefined);
+			const calls = readFileSync(log, "utf8").split("\n").filter((l) => l.includes("check-ignore"));
+			assert.equal(calls.length, 1, calls.join("\n"));
+			assert.ok(calls[0].includes("--stdin"), calls[0]);
+			// The same repository through the gate: an ignored `.env` still runs (ignored with case), a tracked or not ignored one does not.
+			assert.ok(await ranNoCheck("rg --hidden FAKE", crew, d));
+			writeFileSync(join(d, ".gitignore"), ".ENV\ndist/\nout/\n");
+			assert.ok(await crewRefused("rg --hidden FAKE", d), "ignored only without case: rg reads it");
+			// Over the call budget the verdict is "not ignored" (fails closed).
+			writeFileSync(join(d, ".gitignore"), ".env\ndist/\n");
+			const spent = new RealPaths(500);
+			spent.calls = spent.budget - 3;
+			assert.ok(recursiveCredentialRead(d, shellWords("rg --hidden FAKE"), spent, undefined, false, true) !== undefined);
+		} finally {
+			process.env.PATH = saved;
+		}
+	}));
 });
