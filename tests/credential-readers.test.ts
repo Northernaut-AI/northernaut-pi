@@ -1663,4 +1663,21 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 			assert.ok(await ranNoCheck("git diff --cached", crew, r), r);
 		}
 	}));
+	test("regression guard: the common read-only commands the #59 reviews checked still run for crew with no check, a gitignored .env and history present", () => withHome(async () => {
+		const d = repo("p58-common", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "foo\n", "README.md": "x\n" }, [".gitignore", "src/a.ts", "README.md"]);
+		writeFileSync(join(d, "src/a.ts"), "foo bar\n");
+		git(d, "commit", "-qam", "two");
+		writeFileSync(join(d, "src/a.ts"), "foo baz\n");
+		git(d, "config", "core.ignorecase", "true"); // the Windows and macOS default: a `.env` line still lets rg --hidden run (#60)
+		const skill = join(base, "p58-skills", "demo");
+		mkdirSync(skill, { recursive: true });
+		writeFileSync(join(skill, "SKILL.md"), "---\nname: demo\n---\n");
+		for (const c of ["git diff -- src", "git status", "git status --short", "git log --oneline", "git log --oneline -3 -- README.md", "git show HEAD --stat", "git diff --stat", "git diff", "git diff --cached",
+			"rg --hidden FAKE", "rg --hidden foo", "grep -rn foo src", "cat package.json 2>/dev/null; ls", `cd ${d} && git status --short && git diff -- src`]) {
+			assert.ok(await ranNoCheck(c, crew, d), c);
+		}
+		for (const tool of [read("src/a.ts"), read(join(skill, "SKILL.md")), grepTool({ pattern: "foo", path: "src" }), grepTool({ pattern: "foo", path: "." }), grepTool({ pattern: "name", path: skill })]) {
+			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
+		}
+	}));
 });
