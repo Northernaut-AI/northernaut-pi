@@ -1194,6 +1194,11 @@ export class RealPaths {
 	readonly gitLists = new Map<string, string[] | undefined>();
 	/** Set while a Pi tool's path is checked: that path is one path, never a glob or a brace word (#67). */
 	literal = false;
+	/**
+	 * Set for a bash command that does not change how bash globs (`bashSkipsDotfiles`): `*`, `?` and `[...]` then match no name that starts with a
+	 * dot, as bash does without `dotglob` (#66 item 2). Off by default and for PowerShell, which lists a dotfile for `*`: the gate matches it.
+	 */
+	skipDotfiles = false;
 	private steps = new Map<string, string | undefined>();
 	readonly budget: number;
 	/** The OS whose name rules apply (a test can ask for darwin or win32 rules on Linux). */
@@ -2100,7 +2105,7 @@ function isUnder(child: string, parent: string): boolean {
 }
 
 /** The paths a glob matches from `dir`, walked as the kernel does; a string when it cannot be checked. */
-function globTargets(dir: string, pattern: string, roots: string[], budget: { left: number }, fsr: RealPaths): string[] | string {
+function globTargets(dir: string, pattern: string, roots: string[], budget: { left: number }, fsr: RealPaths, dots = true): string[] | string {
 	const { root } = parse(pattern);
 	let paths = [root ? resolve(dir, root) : dir];
 	for (const seg of pattern.slice(root.length).split(SEP)) {
@@ -2115,7 +2120,8 @@ function globTargets(dir: string, pattern: string, roots: string[], budget: { le
 			for (const p of paths) {
 				const names = fsr.names(p) ?? []; // not a folder, or gone: bash matches nothing there either
 				budget.left -= names.length + 1;
-				for (const n of names) if (re.test(n)) next.push(join(p, n));
+				// Without `dots` a name that starts with a dot needs a segment that starts with one (`[` stays: bash versions differ; fails closed).
+				for (const n of names) if (re.test(n) && (dots || !n.startsWith(".") || ".[".includes(seg[0]))) next.push(join(p, n));
 			}
 			if (next.length > GLOB_LIMIT || budget.left < 0) return `${pattern} (matches too many paths to check)`;
 			paths = next;
@@ -2128,11 +2134,18 @@ function globTargets(dir: string, pattern: string, roots: string[], budget: { le
 function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
 	// The word as written (bash) and as Pi's path code rewrites it (#69).
 	return [...new Set([word, piPath(word)])].flatMap((form) => {
-		const found = globTargets(cwd, form, [], { left: GLOB_BUDGET }, fsr);
+		const found = globTargets(cwd, form, [], { left: GLOB_BUDGET }, fsr, !fsr.skipDotfiles);
 		if (typeof found === "string") throw new Error(found);
 		return [...found, form]; // also the word itself: bash passes a glob that matches nothing on as it is, and a quoted `[x]` is literal
 	});
 }
+
+/**
+ * Whether bash expands `*` and `?` in `command` without dotfiles (its default): no `dotglob`, `GLOBIGNORE`, `shopt`, `-O`, `BASHOPTS`, `SHELLOPTS`, no
+ * `source`, `eval` or `.` that may set one, and none set in the environment (`BASH_ENV` runs a file). Set `RealPaths.skipDotfiles` from it (#66).
+ */
+export const bashSkipsDotfiles = (command: string) => !/dotglob|globignore|shopt|bashopts|shellopts/i.test(command) && !/(^|[\s;&|(])-O/.test(command)
+	&& !/(^|[\s;&|(])(source|eval)(\s|$)|(^|[;&|(])\s*\.\s/.test(command) && !process.env.GLOBIGNORE && !process.env.BASH_ENV && !process.env.BASHOPTS && !process.env.SHELLOPTS;
 
 /** The paths a word names: a Pi tool's path (`fsr.literal`) is one path, never a glob (#67); a shell word with glob characters is expanded. */
 function wordPaths(cwd: string, word: string, fsr: RealPaths): string[] {

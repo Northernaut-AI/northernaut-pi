@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, credentialReadIn, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, readerLinkHits, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -1880,5 +1880,43 @@ describe("rarer gate gaps (#65, #66)", () => {
 		// The `cd` to the project itself (Claude Code's prefix) keeps its own rules: the path limit still leaves a credential file out.
 		const tracked = repo("p65-cd-root", { "a.ts": "x\n", "src/b.ts": "y\n", ".env": "FAKE=1\n" }, ["a.ts", "src/b.ts", ".env"]);
 		assert.ok(await crewRefused(`cd "${tracked}" && git log -p`, tracked));
+	}));
+	test("#66 item 2: bash's `*`, `?` and `[...]` match no dotfile, so `cat /dir/*` with a .env in /dir is no credential read; `.*`, a literal name, dotglob and PowerShell still are", () => withHome(async () => {
+		const dir = join(base, "p66-dots");
+		mkdirSync(dir);
+		for (const f of [".env", "notes.txt", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
+		const cwd = repo("p66-dots-proj", { "a.ts": "x\n" }, ["a.ts"]);
+		const ask = async (c: string, tool = "bash") => {
+			const yes = await gateWith("", {}, { ui: "Yes", rating: 0, tool: { toolName: tool, input: { command: c } } }, cwd);
+			const no = await gateWith("", {}, { ui: "No", rating: 0, tool: { toolName: tool, input: { command: c } } }, cwd);
+			return yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length; // asked, never Jev
+		};
+		const runs = async (c: string, tool = "bash") => JSON.stringify(await gateWith("", {}, { tool: { toolName: tool, input: { command: c } } }, cwd)) === JSON.stringify({ verdict: undefined, asked: [] });
+		for (const c of [`cat ${dir}/*`, `cat ${dir}/?otes.txt ${dir}/a*`, `cat ${dir}/[a-z]*`, `head -1 ${dir}/*`]) assert.ok(await runs(c), c);
+		for (const c of [`cat ${dir}/.*`, `cat ${dir}/.e*`, `cat ${dir}/.env`, `cat ${dir}/.en?`, `cat ${dir}/[.]env`, `cat ${dir}/*  ${dir}/.env`, `shopt -s dotglob; cat ${dir}/*`, `bash -O dotglob -c 'cat ${dir}/*'`, `GLOBIGNORE=x; cat ${dir}/*`, `source ./x.sh; cat ${dir}/*`, `. ./x.sh; cat ${dir}/*`]) {
+			assert.ok(await ask(c), c);
+		}
+		// PowerShell lists a dotfile for `*`.
+		assert.ok(await ask(`cat ${dir}/*`, "powershell"));
+		// The resolver itself: off by default (the old behaviour), on only when the gate sets it.
+		assert.deepEqual(readerLinkHits(cwd, ["cat", `${dir}/*`]), [`${dir}/* (a credential file)`]);
+		const dotless = new RealPaths();
+		dotless.skipDotfiles = true;
+		assert.deepEqual(readerLinkHits(cwd, ["cat", `${dir}/*`], dotless), []);
+		assert.deepEqual(readerLinkHits(cwd, ["cat", `${dir}/.*`], dotless), [`${dir}/.* (a credential file)`]);
+		assert.equal(bashSkipsDotfiles("cat *"), true);
+		for (const c of ["shopt -s dotglob", "echo $GLOBIGNORE", "bash -O dotglob", "eval x", ". ./x"]) assert.equal(bashSkipsDotfiles(c), false, c);
+		// An environment that changes globbing (BASH_ENV runs a file) turns the rule off.
+		process.env.BASH_ENV = "/nonexistent";
+		try {
+			assert.equal(bashSkipsDotfiles("cat *"), false);
+		} finally {
+			delete process.env.BASH_ENV;
+		}
+		// For a crew role the same: a `.env` in the project is not read by `cat *`, but is by `cat .*`.
+		writeFileSync(join(cwd, ".env"), "FAKE=1\n");
+		assert.ok(await ranNoCheck("cat *", crew, cwd));
+		assert.ok(await crewRefused("cat .*", cwd));
+		assert.ok(await crewRefused("shopt -s dotglob; cat *", cwd));
 	}));
 });
