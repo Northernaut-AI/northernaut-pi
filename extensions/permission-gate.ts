@@ -20,16 +20,17 @@
  *      `/`, `/proc` or below (`recursiveEnvironReader`), or `printsEnvironment` (printenv, a bare env/set/export/declare -x,
  *      /proc/self/environ, and a command that prints a stored credential: gh auth token, git credential fill... `printsCredentials`):
  *      ask, never Jev; for crew roles also a recursive read that reaches a credential file in the project (`recursiveCredentialRead`:
- *      `grep -r`, `rg --hidden`/`-uu`, `ag -u`, `ack`, `git grep --no-index`) or a git diff/show/patch that may print a tracked one
- *      (#53); in every session a remote URL listing when a URL in the git config holds userinfo (`printsRemoteUrl`, #53). A granted
- *      text is no grant for a link made after it.
+ *      `grep -r`, `rg --hidden`/`-uu`, `ag -u`, `ack`, `git grep --no-index`) or a git diff/show/patch that may print a tracked one,
+ *      or one deleted from history (#53, #55); in every session a remote URL listing when a URL in the git config holds userinfo
+ *      (`printsRemoteUrl`, #53), or a recursive read of the .git folders below its start when a git config there holds one
+ *      (`gitConfigReads`, #55). A granted text is no grant for a link made after it.
  *   6. crew roles: a command that is exactly one of CREW_GRANTED_COMMANDS (trimmed), or one of CREW_ALLOWED_COMMANDS
  *      (the product's own commands), alone or followed by plain arguments ([A-Za-z0-9_.,:=/+-] words): allowed.
  *   6b. any other environment reader (`readsEnvironment`: `env VAR=x cmd`, process.env..., any link that cannot be resolved):
  *      ask, never Jev, which rates printing a secret as safe. With no UI (crew steps) that is the plain unchecked refusal.
  *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
  * - read/grep/find/ls: the path is a credential file in the home folder (for grep and find also a folder above one), or a git config
- *   file whose URLs hold a token (for grep and find also a repository whose .git/config holds one): ask (#53). For crew roles also a
+ *   file whose URLs hold a token (for grep and find also any repository or submodule config below the path, #55): ask (#53). For crew roles also a
  *   grep that reaches a credential file in the project (`recursiveCredentialRead`, #48).
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
@@ -108,15 +109,18 @@ export default function (pi: ExtensionAPI) {
 			// A word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text;
 			// and a recursive read that starts at `/`, `/proc` or below it (`grep -r KEY /proc/self`, `rg KEY /`).
 			const segments = shellSegments(command);
+			// For the recursive readers a redirection's target is never a search start (`grep -r KEY > out` searches `.`); an input file
+			// stays a read (#55 follow-up). The link checks keep every target: `echo x > dangle` writes through a dangling link (review I4).
+			const searches = shellSegments(command, false);
 			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
-			const recursive = segments.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
+			const recursive = searches.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
 			// Before the grants: what is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a
 			// command that only prints the environment. A dangling link counts here only as a reader's file operand.
 			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => readsFileOperands(w, process.platform)).flatMap((w) => w.slice(1)), fsr);
 			// Crew roles: a recursive read that reaches a credential file in the project (`grep -r KEY .` with a .env), #48.
-			const credentialRead = !!role && segments.some((w, n) => recursiveCredentialRead(ctx.cwd, w, fsr, undefined, segments.slice(0, n).some(changesFolder)) !== undefined);
+			const credentialRead = !!role && searches.some((w, n) => recursiveCredentialRead(ctx.cwd, w, fsr, undefined, searches.slice(0, n).some(changesFolder)) !== undefined);
 			// In every session: a remote URL listing, or a read of a git config file, when a URL there holds a token (#53).
-			const remote = printsRemoteUrl(ctx.cwd, command) || segments.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined);
+			const remote = printsRemoteUrl(ctx.cwd, command) || searches.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined);
 			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command) || remote) return ask(ctx, "Unchecked command", command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;

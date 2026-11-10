@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_READ_CHARS, RealPaths, homeCredentialPaths, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_READ_CHARS, RealPaths, WALK_ENTRIES, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
@@ -665,10 +665,10 @@ describe("git diff, log -p and show on a tracked credential file, for crew roles
 		const full = new RealPaths(0);
 		assert.equal(recursiveCredentialRead(repo, shellWords("git diff"), full), ".env");
 	});
-	test("one git listing per repository and tool call (review M4)", () => {
+	test("one git listing per repository and tool call (review M4), and one listing of deleted files (#55)", () => {
 		const fsr = new RealPaths(500);
 		for (const c of ["git log -p", "git show"]) recursiveCredentialRead(repo, shellWords(c), fsr);
-		assert.equal(fsr.gitLists.size, 1);
+		assert.deepEqual([...fsr.gitLists.keys()].map((k) => k.split("\0")[1]), ["tracked", "deleted"]);
 	});
 	test("from a subfolder: the whole repository counts, and a pathspec is read from the subfolder", () => {
 		assert.equal(reach("git diff HEAD~1", join(repo, "src")), "../.env");
@@ -746,11 +746,12 @@ describe("#53 re-review: the exact repros (R1 to R10), and the narrowed stops", 
 			assert.ok(await asPerson(c, token), c);
 			assert.ok(await crewRefused(c, token), c);
 		}
-		for (const input of [{ pattern: "url", path: "." }, { pattern: "url", path: ".git" }, { pattern: "url" }, { pattern: "*", path: "." }]) {
-			const toolName = "path" in input && input.pattern === "*" ? "find" : "grep";
-			assert.ok(await asPerson("", token, { toolName, input }), JSON.stringify(input));
-			assert.ok(await crewRefused("", token, { toolName, input }), JSON.stringify(input));
+		for (const input of [{ pattern: "url", path: "." }, { pattern: "url", path: ".git" }, { pattern: "url" }]) {
+			assert.ok(await asPerson("", token, { toolName: "grep", input }), JSON.stringify(input));
+			assert.ok(await crewRefused("", token, { toolName: "grep", input }), JSON.stringify(input));
 		}
+		// Pi's find tool runs fd, which prints names only (#55 review M2): it runs.
+		assert.deepEqual(await gateWith("", { CREW_ROLE: "worker" }, { tool: { toolName: "find", input: { pattern: "*", path: "." } } }, token), { verdict: undefined, asked: [] });
 		// The .git folder is not read: plain rg, `-u` (no-ignore only), grep's --exclude-dir, a start below the root, ack.
 		for (const c of ["rg url", "rg -u url", "grep -rn --exclude-dir=.git url .", "grep -rn url src"]) assert.equal(isReadOnly(c, token, true), true, c);
 		for (const e of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
@@ -969,5 +970,459 @@ describe("#53 re-review 2: N1 to N4", () => {
 			assert.ok(await crewRefused(c), c);
 		}
 		for (const c of ["git commit -m ../x", "gh pr create -t ../x", "git commit -m 'x'", "gh pr create -t 'x'", "git commit --message ../x"]) assert.deepEqual(outsidePathsInCommand(proj, c), [], c);
+	});
+});
+
+/** #55 and #56: fixture repositories, a fixture home and fake URLs only; no test reads a real credential file or the real git config. */
+describe("the gate gaps left after #53 (#55, #56)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-cred-gaps-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "ignore" });
+	const repo = (name: string, files: Record<string, string>, track: string[], at = base) => {
+		const d = join(at, name);
+		mkdirSync(d, { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
+		if (track.length) {
+			git(d, "add", "-f", ...track);
+			git(d, "commit", "-qm", "init");
+		}
+		return d;
+	};
+	const home = join(base, "home");
+	mkdirSync(home);
+	writeFileSync(join(home, "system-gitconfig"), "");
+	const KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
+	const withHome = async (fn: () => Promise<void>) => {
+		const saved = KEYS.map((k) => process.env[k]);
+		[process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, join(home, ".config"), join(home, "system-gitconfig")];
+		for (const k of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"]) delete process.env[k];
+		try {
+			await fn();
+		} finally {
+			KEYS.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+		}
+	};
+	const crew = { CREW_ROLE: "worker" };
+	const grepTool = (input: Record<string, unknown>) => ({ toolName: "grep", input });
+
+	test("#56: a gitignored untracked .env: crew `rg --hidden FAKE` runs with no Jev, as Pi's grep tool does; no-ignore forms, globs and other readers are refused", () => withHome(async () => {
+		const d = repo("ignored", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		for (const c of ["rg --hidden FAKE", "rg -. FAKE", "rg --hidden -n FAKE .", `cd ${d} && rg --hidden FAKE`, "rg --hidden FAKE | sort", "rg --hidden -g '!*.md' FAKE"]) assert.ok(await ranNoCheck(c, crew, d), c);
+		for (const c of ["rg -uu FAKE", "rg -uuu FAKE", "rg --hidden -u FAKE", "rg --hidden --no-ignore FAKE", "rg --hidden --no-ignore-vcs FAKE", "rg --unrestricted FAKE", "rg --hidden -g .env FAKE", "rg --hidden --iglob '*.ENV' FAKE", "rg -g '{.env,x}' FAKE", "rg --hidden -g '*.{env,ts}' FAKE", "rg -g '.e\\nv' FAKE",
+			"ag --hidden FAKE", "ag -u FAKE", "grep -r FAKE .", "ack FAKE", "git grep --no-index FAKE"]) assert.ok(await crewRefused(c, d), c);
+		// A positive glob overrides .gitignore in Pi's grep tool too (a #53 gap): refused.
+		assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: ".", glob: ".env" })));
+		assert.deepEqual(await gateWith("", crew, { tool: grepTool({ pattern: "FAKE", path: ".", glob: "*.ts" }) }, d), { verdict: undefined, asked: [] });
+		// A config file may add `--no-ignore`: with RIPGREP_CONFIG_PATH set, shell rg takes the full listing; `--no-config` and Pi's grep
+		// tool (which runs rg with `--no-config`) do not read it (review M1).
+		process.env.RIPGREP_CONFIG_PATH = join(home, "rgrc");
+		assert.ok(await crewRefused("rg --hidden FAKE", d));
+		assert.ok(await ranNoCheck("rg --no-config --hidden FAKE", crew, d));
+		assert.deepEqual(await gateWith("", crew, { tool: grepTool({ pattern: "FAKE", path: "." }) }, d), { verdict: undefined, asked: [] });
+		delete process.env.RIPGREP_CONFIG_PATH;
+		// A person session keeps today's rule.
+		assert.ok(await ranNoCheck("rg --hidden FAKE", {}, d));
+	}));
+	test("#56: a tracked, not ignored or let-in .env is refused for crew `rg --hidden FAKE`", () => withHome(async () => {
+		const tracked = repo("tracked", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".env", "src/a.ts"]);
+		const open = repo("open", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, ["src/a.ts"]);
+		const letIn = repo("letin", { ".gitignore": ".env*\n!.env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		for (const [name, d] of Object.entries({ tracked, open, letIn })) {
+			assert.ok(await crewRefused("rg --hidden FAKE", d), name);
+			assert.equal(isReadOnly("rg --hidden FAKE", d, true, process.platform, new RealPaths(500), true), false, name);
+		}
+	}));
+	test("#55 item 3: a `submodule.*.url` with userinfo counts as a remote URL does; a plain one does not", async () => {
+		const leaky = repo("subleak", {}, []);
+		git(leaky, "config", "submodule.lib.url", "https://FAKE@example.invalid/lib.git");
+		const plain = repo("subplain", {}, []);
+		git(plain, "config", "submodule.lib.url", "https://example.invalid/lib.git");
+		for (const c of ["git config --get submodule.lib.url", "git config submodule.lib.url", "git remote -v"]) {
+			assert.equal(printsRemoteUrl(leaky, c), true, c);
+			assert.equal(printsRemoteUrl(plain, c), false, c);
+		}
+		for (const c of ["git config --get submodule.lib.url", "cat .git/config"]) {
+			assert.ok(await asPerson(c, leaky), c);
+			assert.ok(await crewRefused(c, leaky), c);
+		}
+		assert.equal(isReadOnly("cat .git/config", plain, true), true);
+	});
+	test("#55 item 1: a recursive read from a folder above repositories reads every .git below it: a token URL at any depth counts; plain URLs run", async () => {
+		const parent = join(base, "parent");
+		const a = repo("a", { "x.ts": "url\n" }, ["x.ts"], parent);
+		git(a, "config", "remote.origin.url", "https://example.invalid/a.git");
+		const b = repo("deep/b", { "y.ts": "url\n" }, ["y.ts"], parent);
+		git(b, "config", "remote.origin.url", "https://FAKE@example.invalid/b.git");
+		const tool = grepTool({ pattern: "url", path: ".." });
+		for (const [c, cwd] of [["grep -rn url .", parent], ["grep -rn url ..", a], ["grep -rn url */", parent], ["rg --hidden url", parent], ["find . -type f -exec cat {} +", parent]] as [string, string][]) {
+			assert.equal(isReadOnly(c, cwd, true), false, c);
+			assert.ok(await asPerson(c, cwd), c);
+			assert.ok(await crewRefused(c, cwd), c);
+		}
+		assert.ok(await asPerson("", a, tool));
+		assert.ok(await crewRefused("", a, tool));
+		// The .git folders are not read, or hold plain URLs only.
+		for (const [c, cwd] of [["grep -rn --exclude-dir=.git url .", parent], ["rg url", parent], ["grep -rn url .", a]] as [string, string][]) assert.ok(await ranNoCheck(c, crew, cwd), c);
+		for (const c of ["grep -rn --exclude-dir=.git url ..", "rg url .."]) assert.ok(await ranNoCheck(c, {}, a), c);
+		assert.deepEqual(await gateWith("", crew, { tool: grepTool({ pattern: "url", path: "." }) }, a), { verdict: undefined, asked: [] });
+		// Over the resolver's budget the search cannot finish: not read-only (fails closed).
+		assert.equal(isReadOnly("grep -rn url ..", a, true, process.platform, new RealPaths(2)), false);
+	});
+	test("#55 item 1: a nested clone inside the project counts, untracked or ignored", async () => {
+		for (const ignore of ["", "vendor/\n"]) {
+			const d = repo(`nested${ignore ? "-ignored" : ""}`, { ".gitignore": ignore, "src/a.ts": "url\n" }, [".gitignore", "src/a.ts"]);
+			const x = repo("vendor/x", { "z.ts": "url\n" }, ["z.ts"], d);
+			git(x, "config", "remote.origin.url", "https://u:FAKE@example.invalid/x.git");
+			assert.ok(await crewRefused("grep -rn url .", d), ignore);
+			assert.ok(await asPerson("grep -rn url .", d), ignore);
+			assert.ok(await ranNoCheck("grep -rn url src", crew, d), ignore);
+		}
+	});
+	test("#55 item 2: submodule configs under .git/modules (and an embedded submodule .git) count for a recursive read and a config read", async () => {
+		const src = repo("libsrc", { "l.ts": "x\n" }, ["l.ts"]);
+		const sup = repo("super", { "a.ts": "url\n" }, ["a.ts"]);
+		git(sup, "submodule", "add", "-q", src, "lib");
+		git(join(sup, "lib"), "config", "remote.origin.url", "https://FAKE@example.invalid/lib.git"); // writes .git/modules/lib/config
+		const emb = repo("embedded", { "a.ts": "url\n" }, ["a.ts"]);
+		const inner = repo("inner", { "i.ts": "x\n" }, ["i.ts"], emb);
+		git(inner, "config", "remote.origin.url", "https://FAKE@example.invalid/inner.git");
+		git(emb, "add", "inner"); // a gitlink whose .git folder stays in the work tree
+		git(emb, "commit", "-qm", "inner");
+		for (const d of [sup, emb]) {
+			for (const c of ["grep -rn url .", "rg --hidden url"]) {
+				assert.ok(await crewRefused(c, d), `${d}: ${c}`);
+				assert.ok(await asPerson(c, d), `${d}: ${c}`);
+			}
+			assert.ok(await crewRefused("", d, grepTool({ pattern: "url", path: "." })), d);
+			assert.ok(await ranNoCheck("grep -rn --exclude-dir=.git url .", crew, d), d);
+		}
+		for (const c of ["cat .git/modules/lib/config", "grep -n url .git/modules/lib/config"]) {
+			assert.ok(await asPerson(c, sup), c);
+			assert.ok(await crewRefused(c, sup), c);
+		}
+		assert.ok(await crewRefused("", sup, { toolName: "read", input: { path: ".git/modules/lib/config" } }));
+	});
+	test("#55 item 4: a credential file deleted from history (or renamed away) counts for crew history readers; work-tree-only forms and pathspecs do not", async () => {
+		const d = repo("history", { ".env": "FAKE=1\n", "src/a.ts": "x\n", "old/.env.example": "FAKE=\n" }, [".env", "src/a.ts", "old/.env.example"]);
+		git(d, "rm", "-q", ".env", "old/.env.example");
+		git(d, "commit", "-qm", "drop");
+		const renamed = repo("renamed", { ".npmrc": "FAKE=1\n", "src/a.ts": "x\n" }, [".npmrc", "src/a.ts"]);
+		git(renamed, "mv", ".npmrc", "npmrc.bak");
+		git(renamed, "commit", "-qm", "move");
+		const reach = (c: string, cwd = d, fsr = new RealPaths(500)) => recursiveCredentialRead(cwd, shellWords(c), fsr);
+		for (const c of ["git log -p", "git log -p --all", "git show HEAD", "git show HEAD~1", "git diff HEAD~1 HEAD", "git grep FAKE HEAD~1", "git format-patch --stdout -2", "git whatchanged -p"]) assert.equal(reach(c), ".env", c);
+		assert.ok([".npmrc", "npmrc.bak"].includes(reach("git log -p", renamed) ?? ""), "renamed away (round 1 M4 also names the new path)");
+		for (const c of ["git diff", "git diff --cached", "git grep FAKE", "git log --stat", "git log -p -- src", "git show HEAD -- src", "git log --oneline", "git log -p -- old"]) assert.equal(reach(c), undefined, c);
+		assert.equal(reach("git log -p", d, new RealPaths(0)), "unchecked"); // over the budget: fails closed
+		const clean = repo("history-clean", { "src/a.ts": "x\n" }, ["src/a.ts"]);
+		assert.equal(reach("git log -p", clean), undefined);
+		assert.ok(await crewRefused("git log -p", d));
+		assert.ok(await crewRefused("git show HEAD~1", d));
+		assert.ok(await ranNoCheck("git log --stat", crew, d));
+		assert.ok(await ranNoCheck("git log -p", {}, d)); // a person session keeps today's rule
+	});
+	test("#55 follow-up: a redirection's target is never a recursive read's start; an input file is still read", async () => {
+		const d = repo("redirect", { ".env": "FAKE=1\n", "src/a.ts": "foo\n" }, ["src/a.ts"]);
+		const FORMS = ["grep -r KEY > out", "grep -r KEY >> out", "grep -r KEY >out", "grep -r KEY 2> err", "grep -r KEY 2>err", "grep -r KEY &> out", "grep -r KEY &>> out", "grep -r KEY >| out",
+			"grep -r KEY 2>&1 > out", "grep -r KEY > out 2>&1", "grep -r KEY {fd}>out", "grep -r KEY < src/a.ts", "grep -r KEY <<EOF\nx\nEOF", "grep -r KEY <<< x", "grep -r KEY | tee x", "rg --hidden KEY > out", "rg -uu KEY 2>&1 >out"];
+		for (const c of FORMS) assert.ok(await crewRefused(c, d), c);
+		assert.deepEqual(shellSegments("grep -r KEY 2>&1 > out", false), [["grep", "-r", "KEY"]]);
+		assert.deepEqual(shellSegments("cat < .git/config", false), [["cat", ".git/config"], ["cat"]]);
+		assert.deepEqual(shellSegments("diff <(cat .env) x", false), shellSegments("diff <(cat .env) x"));
+		// The read-only side as today: a clean start with a redirection goes to Jev; `2>/dev/null` stays read-only.
+		for (const c of ["grep -rn foo src > out", "grep -rn foo src 2>&1 | tee x", "grep -rn foo src >> out 2>&1"]) assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		assert.ok(await ranNoCheck("grep -rn foo src 2>/dev/null", crew, d));
+		// An input file is still read: `cat < .git/config` with a token URL is asked about (person) and refused (crew).
+		const token = repo("redirect-token", {}, []);
+		git(token, "config", "remote.origin.url", "https://FAKE@example.invalid/r.git");
+		assert.ok(await asPerson("cat < .git/config", token));
+		assert.ok(await crewRefused("cat < .git/config", token));
+	});
+	test("#55 follow-up: Pi's read tool (and grep/find on the file itself) on a project credential file is asked about as `cat .env` is", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, async () => {
+		const d = join(base, "tools");
+		mkdirSync(join(d, "sub"), { recursive: true });
+		for (const f of [".env", ".env.production", "sub/.env", ".npmrc", ".envrc"]) writeFileSync(join(d, f), "FAKE=1\n");
+		writeFileSync(join(d, ".env.example"), "FAKE=\n");
+		writeFileSync(join(d, "notes.txt"), "x\n");
+		symlinkSync(".env", join(d, "link"));
+		const read = (path: string) => ({ toolName: "read", input: { path } });
+		for (const path of [".env", ".env.production", "sub/.env", "link", join(d, ".env"), "@.env", ".npmrc", ".envrc", "./sub/../.env"]) {
+			assert.ok(await asPerson("", d, read(path)), path);
+			assert.ok(await crewRefused("", d, read(path)), path);
+			if (!path.startsWith("@")) assert.ok(await asPerson(`cat ${path}`, d), `cat ${path}`); // the shell rule it matches (`@` is Pi's own prefix)
+		}
+		const tool = grepTool({ pattern: "FAKE", path: ".env" });
+		assert.ok(await asPerson("", d, tool));
+		assert.ok(await crewRefused("", d, tool));
+		// Pi's find tool prints names only (review M2).
+		assert.deepEqual(await gateWith("", crew, { tool: { toolName: "find", input: { pattern: "*", path: "sub/.env" } } }, d), { verdict: undefined, asked: [] });
+		for (const path of [".env.example", "notes.txt"]) for (const env of [{}, crew] as Record<string, string>[]) assert.deepEqual(await gateWith("", env, { tool: read(path) }, d), { verdict: undefined, asked: [] }, path);
+		assert.deepEqual(await gateWith("", {}, { tool: { toolName: "ls", input: { path: ".env" } } }, d), { verdict: undefined, asked: [] });
+	});
+	test("git history from a session folder reached through a link (git reports the real path): a pathspec still leaves a tracked .env out", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+		const d = repo("vialink", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".env", "src/a.ts"]);
+		writeFileSync(join(d, "src/a.ts"), "y\n");
+		git(d, "commit", "-qam", "two");
+		const link = join(base, "vialink-link");
+		symlinkSync(d, link);
+		const ro = (c: string, platform: NodeJS.Platform = process.platform) => isReadOnly(c, link, true, platform, new RealPaths(500), true);
+		for (const c of ["git diff -- src", "git log -p -- src", "git diff --stat", "git status", "git diff"]) assert.equal(ro(c), true, c);
+		assert.equal(ro("git diff -- src", "win32"), true, "win32 rules");
+		assert.equal(ro("git log -p"), false);
+		writeFileSync(join(d, ".env"), "FAKE=2\n");
+		assert.equal(ro("git diff"), false, "a changed tracked .env");
+		assert.equal(ro("git diff -- src"), true, "the pathspec leaves it out");
+	});
+	const links = process.platform !== "win32";
+	test("round 1 C1: a recursive read that starts inside an ignored folder walks it for clones and bare repositories", () => withHome(async () => {
+		const d = repo("r1-c1", { ".gitignore": "vendor/\nmirrors/\n", "src/a.ts": "url\n" }, [".gitignore", "src/a.ts"]);
+		const x = repo("vendor/x", { "z.ts": "url\n" }, ["z.ts"], d);
+		git(x, "config", "remote.origin.url", "https://u:FAKE@example.invalid/x.git");
+		mkdirSync(join(d, "mirrors", "m"), { recursive: true });
+		git(join(d, "mirrors", "m"), "init", "-q", "--bare");
+		git(join(d, "mirrors", "m"), "config", "remote.origin.url", "https://FAKE@example.invalid/m.git");
+		for (const c of ["grep -rn url vendor", "grep -rn url vendor/", "grep -rn url ./vendor", "rg --hidden url vendor", "grep -rn url mirrors"]) {
+			assert.ok(await asPerson(c, d), c);
+			assert.ok(await crewRefused(c, d), c);
+		}
+		assert.ok(await crewRefused("", d, grepTool({ pattern: "url", path: "vendor" })));
+		assert.ok(await ranNoCheck("grep -rn url src", crew, d));
+	}));
+	test("round 1 I1, I2, M4: a credential file added by any commit counts (merge, amended away, another branch, renamed); `git reflog -p` is a history reader", () => withHome(async () => {
+		const reach = (c: string, cwd: string) => recursiveCredentialRead(cwd, shellWords(c), new RealPaths(500));
+		const merged = repo("r1-merge", { "a.ts": "x\n" }, ["a.ts"]);
+		git(merged, "checkout", "-qb", "side");
+		writeFileSync(join(merged, ".env"), "FAKE=1\n");
+		git(merged, "add", "-f", ".env");
+		git(merged, "commit", "-qm", "side");
+		git(merged, "checkout", "-q", "main");
+		git(merged, "merge", "-q", "--no-ff", "--no-commit", "side");
+		git(merged, "rm", "-q", "--cached", ".env");
+		git(merged, "commit", "-qm", "merge");
+		git(merged, "branch", "-qD", "side");
+		rmSync(join(merged, ".env"));
+		assert.equal(reach("git log -p", merged), ".env", "a deletion made in a merge");
+		// A .env that only a merge commit adds (in neither parent), later deleted: only `-m` shows it.
+		const evil = repo("r1-evil", { "a.ts": "x\n" }, ["a.ts"]);
+		git(evil, "checkout", "-qb", "side");
+		writeFileSync(join(evil, "b.ts"), "y\n");
+		git(evil, "add", "b.ts");
+		git(evil, "commit", "-qm", "side");
+		git(evil, "checkout", "-q", "main");
+		git(evil, "merge", "-q", "--no-ff", "--no-commit", "side");
+		writeFileSync(join(evil, ".env"), "FAKE=1\n");
+		git(evil, "add", "-f", ".env");
+		git(evil, "commit", "-qm", "merge");
+		git(evil, "rm", "-q", ".env");
+		git(evil, "commit", "-qm", "drop");
+		assert.equal(reach("git log -p -m", evil), ".env", "added only in a merge commit");
+		const amended = repo("r1-amend", { ".env": "FAKE=1\n", "c.ts": "x\n" }, [".env", "c.ts"]);
+		git(amended, "rm", "-q", "--cached", ".env");
+		git(amended, "commit", "-q", "--amend", "-m", "c");
+		rmSync(join(amended, ".env"));
+		for (const c of ["git log -g -p", "git log --reflog -p", "git log -p -g main", "git reflog -p"]) assert.equal(reach(c, amended), ".env", c);
+		assert.equal(reach("git reflog", amended), undefined);
+		assert.ok(await crewRefused("git reflog -p", amended));
+		const other = repo("r1-branch", { "a.ts": "x\n" }, ["a.ts"]);
+		git(other, "checkout", "-qb", "other");
+		writeFileSync(join(other, ".env"), "FAKE=1\n");
+		git(other, "add", "-f", ".env");
+		git(other, "commit", "-qm", "other");
+		git(other, "checkout", "-q", "main");
+		assert.equal(reach("git log -p other", other), ".env", "on another branch, never deleted");
+		const renamed = repo("r1-rename", { ".npmrc": "FAKE=1\n", "a.ts": "x\n" }, [".npmrc", "a.ts"]);
+		git(renamed, "mv", ".npmrc", "npmrc.bak");
+		git(renamed, "commit", "-qm", "mv");
+		git(renamed, "mv", "npmrc.bak", "old.txt");
+		git(renamed, "commit", "-qm", "mv2");
+		writeFileSync(join(renamed, "old.txt"), "");
+		git(renamed, "commit", "-qam", "empty");
+		for (const c of ["git log -p -- npmrc.bak", "git log -p -- old.txt"]) assert.ok(reach(c, renamed) !== undefined, c);
+		assert.equal(reach("git log -p -- a.ts", renamed), undefined);
+	}));
+	test("round 1 I3: Pi's read tool on a credential file outside the project, or through a link that leads out, is asked about", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const out = join(base, "r1-outside");
+		mkdirSync(out);
+		writeFileSync(join(out, ".env"), "FAKE=1\n");
+		writeFileSync(join(out, "notes.txt"), "x\n");
+		const d = join(base, "r1-i3");
+		mkdirSync(d);
+		symlinkSync(join(out, ".env"), join(d, "envlink"));
+		symlinkSync(join(out, "notes.txt"), join(d, "noteslink"));
+		const read = (path: string) => ({ toolName: "read", input: { path } });
+		for (const path of [join(out, ".env"), "../r1-outside/.env", "envlink", "noteslink"]) {
+			assert.ok(await asPerson("", d, read(path)), path);
+			assert.ok(await crewRefused("", d, read(path)), path);
+		}
+		// A plain file outside the project still runs: Pi loads skills with the read tool from outside the project.
+		for (const env of [{}, crew] as Record<string, string>[]) assert.deepEqual(await gateWith("", env, { tool: read(join(out, "notes.txt")) }, d), { verdict: undefined, asked: [] });
+	}));
+	test("round 1 I4: a write through a dangling link or a link loop is asked about before Jev, as before the redirect change", { skip: !links && "symlinks need admin rights on Windows" }, async () => {
+		const d = join(base, "r1-i4");
+		mkdirSync(join(d, "src"), { recursive: true });
+		writeFileSync(join(d, "src/a.ts"), "a\n");
+		symlinkSync("/nonexistent-r1/x", join(d, "dangle"));
+		symlinkSync("loop2", join(d, "loop1"));
+		symlinkSync("loop1", join(d, "loop2"));
+		for (const c of ["echo x > dangle", "echo x >> loop1", "sed s/a/b/ src/a.ts > dangle"]) {
+			assert.ok(await asPerson(c, d), c);
+			const { verdict, asked } = await gateWith(c, crew, { rating: 0 }, d); // as on main: after the grants (step 6b), never Jev
+			assert.ok(verdict?.block === true && !asked.length, c);
+		}
+	});
+	test("round 1 I5: an .ignore or .rgignore above the repository voids the rg skip", () => withHome(async () => {
+		for (const [name, up] of [[".ignore", 1], [".rgignore", 2]] as [string, number][]) {
+			const top = join(base, `r1-i5-${up}`);
+			const d = repo(join(...Array(up).fill("x"), "proj"), { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"], top);
+			writeFileSync(join(top, name), "!.env\n");
+			assert.ok(await crewRefused("rg --hidden FAKE", d), name);
+			assert.ok(await crewRefused("rg FAKE .", d), `${name}: plain rg`);
+			assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), `${name}: Pi grep`);
+		}
+	}));
+	test("round 1 I6: a large ignored folder (only folders count) does not ask a person or stop crew `rg --hidden`", () => withHome(async () => {
+		const d = repo("r1-i6", { ".gitignore": ".venv/\n", "src/a.ts": "foo\n" }, [".gitignore", "src/a.ts"]);
+		git(d, "config", "remote.origin.url", "https://example.invalid/r.git");
+		mkdirSync(join(d, ".venv"));
+		for (let i = 0; i < WALK_ENTRIES + 500; i++) writeFileSync(join(d, ".venv", `f${i}`), "");
+		for (const c of ["grep -rn foo .", "rg --hidden foo"]) assert.ok(await ranNoCheck(c, {}, d), c);
+		assert.deepEqual(await gateWith("", {}, { tool: grepTool({ pattern: "foo", path: "." }) }, d), { verdict: undefined, asked: [] });
+		assert.ok(await ranNoCheck("rg --hidden foo", crew, d));
+		rmSync(join(d, ".venv"), { recursive: true, force: true });
+	}));
+	test("round 1 M2, M5, M6: rg -g '!.git' skips .git; a custom rg type outside git; NTFS ::$DATA", () => withHome(async () => {
+		const token = repo("r1-m2", { "a.ts": "url\n" }, ["a.ts"]);
+		git(token, "config", "remote.origin.url", "https://FAKE@example.invalid/r.git");
+		assert.ok(await ranNoCheck("rg --hidden -g '!.git' url", {}, token));
+		assert.ok(await asPerson("rg --hidden -g '!src' url", token));
+		const plainDir = join(base, "r1-m5");
+		mkdirSync(plainDir);
+		writeFileSync(join(plainDir, ".env"), "FAKE=1\n");
+		assert.ok(await crewRefused("rg --type-add c:.env -tc FAKE", plainDir));
+		assert.ok(await ranNoCheck("rg -t ts FAKE", crew, plainDir));
+		assert.ok(await crewRefused("", plainDir, { toolName: "read", input: { path: ".env::$DATA" } }));
+	}));
+	test("round 2 N1: a credential file a rename or copy created, then deleted, counts", () => withHome(async () => {
+		const reach = (c: string, cwd: string) => recursiveCredentialRead(cwd, shellWords(c), new RealPaths(500));
+		const fromNotes = repo("r2-n1a", { "notes.txt": "FAKE=1\n", "a.ts": "x\n" }, ["notes.txt", "a.ts"]);
+		git(fromNotes, "mv", "notes.txt", ".env");
+		git(fromNotes, "commit", "-qm", "mv");
+		git(fromNotes, "rm", "-q", ".env");
+		git(fromNotes, "commit", "-qm", "rm");
+		const fromTemplate = repo("r2-n1b", { ".env.example": "KEY=\nOTHER=1\nMORE=2\nLAST=3\n", "a.ts": "x\n" }, [".env.example", "a.ts"]);
+		git(fromTemplate, "mv", ".env.example", ".env");
+		writeFileSync(join(fromTemplate, ".env"), "KEY=FAKE\nOTHER=1\nMORE=2\nLAST=3\n");
+		git(fromTemplate, "commit", "-qam", "fill");
+		git(fromTemplate, "rm", "-q", ".env");
+		git(fromTemplate, "commit", "-qm", "rm");
+		for (const d of [fromNotes, fromTemplate]) {
+			for (const c of ["git show HEAD", "git log -p", "git log -p -- .env"]) assert.equal(reach(c, d), ".env", `${d}: ${c}`);
+			assert.ok(await crewRefused("git show HEAD", d), d);
+		}
+	}));
+	test("round 2 N4: the history list does not depend on log.showRoot, diff.renames or log.diffMerges", () => withHome(async () => {
+		const reach = (c: string, cwd: string) => recursiveCredentialRead(cwd, shellWords(c), new RealPaths(500));
+		const root = repo("r2-n4-root", { ".env": "FAKE=1\n" }, [".env"]);
+		git(root, "config", "log.showRoot", "false");
+		writeFileSync(join(root, "a.ts"), "x\n");
+		git(root, "add", "a.ts");
+		git(root, "rm", "-q", ".env");
+		git(root, "commit", "-qm", "rm");
+		assert.equal(reach("git log -p", root), ".env", "log.showRoot=false");
+		const copy = repo("r2-n4-copy", { "notes.txt": "A=1\nB=2\nC=3\nD=4\n" }, ["notes.txt"]);
+		git(copy, "config", "diff.renames", "copies");
+		writeFileSync(join(copy, ".env"), "A=1\nB=2\nC=3\nFAKE=4\n");
+		writeFileSync(join(copy, "notes.txt"), "A=1\nB=2\nC=3\nD=4\nE=5\n"); // a changed source: git reads the new file as its copy (C)
+		git(copy, "add", "-f", ".env", "notes.txt");
+		git(copy, "commit", "-qm", "copy");
+		git(copy, "rm", "-q", ".env");
+		git(copy, "commit", "-qm", "rm");
+		assert.equal(reach("git log -p", copy), ".env", "diff.renames=copies");
+		const merge = repo("r2-n4-merge", { "a.ts": "x\n" }, ["a.ts"]);
+		git(merge, "config", "log.diffMerges", "combined");
+		git(merge, "checkout", "-qb", "side");
+		writeFileSync(join(merge, "b.ts"), "y\n");
+		git(merge, "add", "b.ts");
+		git(merge, "commit", "-qm", "side");
+		git(merge, "checkout", "-q", "main");
+		git(merge, "merge", "-q", "--no-ff", "--no-commit", "side");
+		writeFileSync(join(merge, ".env"), "FAKE=1\n");
+		git(merge, "add", "-f", ".env");
+		git(merge, "commit", "-qm", "merge");
+		git(merge, "rm", "-q", ".env");
+		git(merge, "commit", "-qm", "rm");
+		assert.equal(reach("git log -p -m", merge), ".env", "log.diffMerges=combined");
+	}));
+	test("round 2 N2, N3: `-g '!.git'` with a later positive glob still reads .git; `--no-config` as a pattern is no option", () => withHome(async () => {
+		const token = repo("r2-n2", { "a.ts": "url\n" }, ["a.ts"]);
+		git(token, "config", "remote.origin.url", "https://u:FAKE@example.invalid/r.git");
+		for (const c of ["rg --hidden -g '!.git' -g '*' FAKE", "rg --hidden -g '!.git' -g '**' FAKE", "rg --hidden -uu -g '!.git' -g '*' FAKE"]) {
+			assert.ok(await asPerson(c, token), c);
+			assert.ok(await crewRefused(c, token), c);
+		}
+		assert.ok(await ranNoCheck("rg --hidden -g '!.git' FAKE", {}, token));
+		const d = repo("r2-n3", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		process.env.RIPGREP_CONFIG_PATH = join(home, "rgrc");
+		try {
+			assert.ok(await crewRefused("rg --hidden -e FAKE -e --no-config", d));
+			assert.ok(await ranNoCheck("rg --hidden --no-config -e FAKE", crew, d));
+		} finally {
+			delete process.env.RIPGREP_CONFIG_PATH;
+		}
+	}));
+	test("round 2: Pi's read and grep tools on a process environment file or /proc are asked about (person) and refused (crew)", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const d = join(base, "r2-proc");
+		mkdirSync(d);
+		symlinkSync("/proc/self/environ", join(d, "envx"));
+		symlinkSync("/proc/self", join(d, "selfdir"));
+		const read = (path: string) => ({ toolName: "read", input: { path } });
+		// A path that starts with `-` is no option (review 3 R3-1): Pi resolves `-x/..` by text, the folder need not exist.
+		const up = "/..".repeat(d.split("/").length + 1);
+		const dashed = ["-x", "--x", "-", "-e"].map((p) => `${p}${up}/proc/self/environ`);
+		for (const tool of [read("/proc/self/environ"), read("/proc/1/environ"), read("/proc/thread-self/environ"), read("/proc/1/task/1/environ"), read("envx"), read("selfdir/environ"), grepTool({ pattern: "KEY", path: "/proc/self/environ" }), grepTool({ pattern: "KEY", path: "/proc" }),
+			...dashed.map(read), grepTool({ pattern: "KEY", path: dashed[0] })]) {
+			assert.ok(await asPerson("", d, tool), JSON.stringify(tool));
+			assert.ok(await crewRefused("", d, tool), JSON.stringify(tool));
+		}
+	}));
+	test("round 2: ~/.ssh private keys and ~/.pi/agent/auth.json are home credential files; known_hosts and public keys are not", () => withHome(async () => {
+		mkdirSync(join(home, ".ssh"), { recursive: true });
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+		for (const f of [".ssh/id_ed25519", ".ssh/id_ed25519.pub", ".ssh/known_hosts", ".pi/agent/auth.json"]) writeFileSync(join(home, f), "FAKE\n");
+		const d = join(base, "r2-home");
+		mkdirSync(d, { recursive: true });
+		const read = (path: string) => ({ toolName: "read", input: { path } });
+		for (const f of ["~/.ssh/id_ed25519", "~/.ssh/config", "~/.pi/agent/auth.json"]) {
+			assert.notDeepEqual(homeCredentialPaths(`cat ${f}`, d), [], f);
+			assert.ok(await asPerson(`cat ${f}`, d), f);
+			assert.ok(await asPerson("", d, read(f)), f);
+			assert.ok(await crewRefused("", d, read(f)), f);
+		}
+		// A glob below ~/.ssh counts unless it can match only known_hosts* or *.pub (review 3 R3-2).
+		for (const c of ["cat ~/.ssh/id_*", "cat ~/.ssh/id*", "head ~/.ssh/id_rsa*", "cat ~/.ss*/id_rsa", "cat ~/.ssh/my?key"]) {
+			assert.notDeepEqual(homeCredentialPaths(c, d), [], c);
+			assert.ok(await asPerson(c, d), c);
+		}
+		for (const c of ["cat ~/.ssh/*.pub", "cat ~/.ssh/known_hosts*"]) assert.deepEqual(homeCredentialPaths(c, d), [], c);
+		for (const f of ["~/.ssh/known_hosts", "~/.ssh/id_ed25519.pub"]) {
+			assert.deepEqual(homeCredentialPaths(`cat ${f}`, d), [], f);
+			assert.deepEqual(await gateWith("", {}, { tool: read(f) }, d), { verdict: undefined, asked: [] }, f);
+		}
+	}));
+	test("round 3 R3-3: with diff.renames=false a pathspec on the name a credential file was renamed to still counts", () => withHome(async () => {
+		const d = repo("r3-renames-off", { ".npmrc": "FAKE=1\n", "a.ts": "x\n" }, [".npmrc", "a.ts"]);
+		git(d, "config", "diff.renames", "false");
+		git(d, "mv", ".npmrc", "npmrc.bak");
+		git(d, "commit", "-qm", "mv");
+		assert.equal(recursiveCredentialRead(d, shellWords("git log -p -- npmrc.bak"), new RealPaths(500)), "npmrc.bak");
+		assert.ok(await crewRefused("git log -p -- npmrc.bak", d));
+	}));
+	test("round 3 R3-1: a shell recursive read reads the words after `--` as starts", () => {
+		assert.equal(recursiveEnvironReader("/", shellWords("rg KEY -- -x/../proc/self")), "environ");
+		assert.equal(recursiveEnvironReader("/", shellWords("grep -r KEY -- -d/../proc")), "environ");
 	});
 });
