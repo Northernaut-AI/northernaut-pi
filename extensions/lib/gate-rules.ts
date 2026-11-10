@@ -478,34 +478,23 @@ function rgExcludesFile(): string | undefined {
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
 
-/** The `!` lines of ignore file `text` as names: the last segment, escapes removed, and whether the line is for folders only (a trailing `/`). An unreadable file (undefined) counts as `!*`. */
+/** The `!` lines of ignore file `text` as names: the last segment (`*` when a class holds a `/`), escapes removed, and whether the line is for folders only (a trailing `/`). An unreadable file (undefined) counts as `!*`. */
 function negations(text: string | undefined): { name: string; dirOnly: boolean }[] {
 	return (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => {
 		const body = l.slice(1).trim();
-		return { name: (body.replace(/\/+$/, "").split("/").pop() ?? "").replace(/\\(.)/g, "$1"), dirOnly: body.endsWith("/") };
+		// A `/` inside a class (`[,-/]`) is no separator: the line may match any name (`*`), #84 A.
+		return { name: /\[[^\]]*\/[^\]]*\]/.test(body) ? "*" : (body.replace(/\/+$/, "").split("/").pop() ?? "").replace(/\\(.)/g, "$1"), dirOnly: body.endsWith("/") };
 	});
 }
-const PLAIN_EXTENSION = /\.(ts|tsx|js|jsx|mjs|cjs|md|txt|json|css|scss|html|py|go|rs|java|c|h|cpp|yml|yaml|toml|lock|svg|png|jpg|gif|pdf|log|map|sh)$/i;
+/** The only wildcard line that is no credential re-include (#84 A): `*.<ext>` with a code, document or image extension; `yml`, `yaml`, `json`, `toml`, `sh` and `txt` are not on it (`.env.yaml` is a credential file). */
+const PLAIN_EXTENSION = /^\*\.(ts|tsx|js|jsx|mjs|cjs|md|css|scss|html|py|go|rs|java|c|h|cpp|lock|svg|png|jpg|gif|pdf|log|map)$/i;
 /**
- * Whether glob `name` (escapes removed, braces expanded) can match a credential name (#83 R1): it starts with `.env` or `.npmrc`, or a name that
- * the glob matches and `isCredentialName` accepts (not a template such as `.env.example`) can be built from it: each `*` as nothing, `x` or a piece of `.env.`/`.envrc`/`.npmrc`, `?` as `x`, `.` or a letter of them, a class as each of its characters. Too many braces or too many forms: it can (fails closed).
+ * Whether glob `name` (escapes removed, braces expanded) may let a credential file in: it starts with `.env` or `.npmrc` (not a template such as
+ * `.env.example`), or it has any glob character (`*`, `?`, `[`) and is no `PLAIN_EXTENSION` line. No name is tried one by one: what a wildcard may match is
+ * not worked out (#84 A). Too many braces: it may (fails closed).
  */
 function couldBeCredential(name: string): boolean {
-	const globs = expandBraces(name);
-	if (!globs) return true;
-	return globs.some((a) => {
-		if (/^\.(env|npmrc)/i.test(a) && !ENV_TEMPLATES.has(a.toLowerCase())) return true;
-		if (!/[*?[]/.test(a)) return false;
-		let forms = [""];
-		for (const t of a.match(/\*+|\?|\[[^\]]*\]|[^*?[]+|\[/g) ?? []) {
-			const fills = t[0] === "*" ? ["", "x", ".env", ".env.", "env", "env.", "nv", "nv.", "v", "rc", "npmrc", "envrc"] : t === "?" ? ["x", ".", "n", "e", "v", "p", "m", "r", "c"] : t.length > 2 && t[0] === "[" ? [...new Set(["x", ...t.slice(1, -1).replace(/^[!^]/, "")])] : [t];
-			forms = forms.flatMap((f) => fills.map((x) => f + x));
-			if (forms.length > 5000) return true;
-		}
-		const matches = globMatcher(a, true);
-		// shortcut: `*.ts` can match `.env.ts`, but a source, document or image extension is not read as one (`!*.ts` is common); add one here if a project's credential file ends in it.
-		return forms.some((f) => isCredentialName(f) && !ENV_TEMPLATES.has(f.toLowerCase()) && !PLAIN_EXTENSION.test(f) && matches.test(f));
-	});
+	return (expandBraces(name) ?? ["*"]).some((a) => (/^\.(env|npmrc)/i.test(a) && !ENV_TEMPLATES.has(a.toLowerCase())) || (/[*?[]/.test(a) && !PLAIN_EXTENSION.test(a)));
 }
 /** Whether ignore file `text` has a `!` line that can let a credential file in (`couldBeCredential`); a folders-only line (`!dir/`) lets in no file; an unreadable file counts. */
 const letsInCredential = (text: string | undefined) => negations(text).some((n) => !n.dirOnly && couldBeCredential(n.name));

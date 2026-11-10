@@ -2599,7 +2599,7 @@ describe("#83 gap 1: a wildcard negation is matched against the credential rules
 			const d = fixRepo(base, `r${n++}`, { ".gitignore": ".env.eu\n.env.qa\n.env.a\n", "s/.ignore": `${line}\n`, "s/.env.eu": "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", "s/.ignore", "a.ts"]).d;
 			assert.ok(await crewRefused("rg FAKE", d), line);
 		}
-		for (const line of ["!*.ts", "!*.md", "!src/*.js", "!README*", "!.env.example", "![a-z]*.txt"]) {
+		for (const line of ["!*.ts", "!*.md", "!src/*.js", "!**/*.png", "!.env.example", "!src", "!*/"]) {
 			const d = fixRepo(base, `r${n++}`, { ".gitignore": ".env\n", "s/.ignore": `${line}\n`, "s/.env": "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", "s/.ignore", "a.ts"]).d;
 			assert.ok(await ranNoCheck("rg FAKE", crew, d), line);
 		}
@@ -2664,6 +2664,22 @@ describe("#83 gap 3: `git replace` relabels objects, and a replace ref makes his
 		git("replace", "-f", y, x);
 		assert.equal(git("show", "HEAD:a.ts").trim(), "FAKE=1"); // what real git prints
 		for (const c of ["git show HEAD:a.ts", `git show ${y}`, "git log -p", "git show HEAD", "git diff HEAD~0 --", "git cat-file -p HEAD:a.ts"]) assert.ok(await crewRefused(c, d), c);
+	});
+});
+
+describe("#84 A: any glob character in a `!` line counts, but a plain code, document or image extension", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-84a-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const fx = (line: string) => fixRepo(base, `r${n++}`, { ".gitignore": ".env*\n.npmrc\n", "s/.ignore": `${line}\n`, "s/.env": "FAKE=1\n", "s/.env.staging": "FAKE=1\n", "s/.npmrc": "FAKE=1\n", "s/.envrc": "FAKE=1\n", "a.ts": "x\n" }, [".gitignore", "s/.ignore", "a.ts"]).d;
+	test("every probe of the review is refused", async () => {
+		for (const line of ["!.[a-z]nv*", "![!a]env.staging", "![^x]env.staging", "![,-/]env.staging", "!*c", "!.*c", "!*[c]", "!*.yml", "!*.yaml", "!*.json", "!*.toml", "!*.sh", "!*.txt", "!*.local.json", "!README*", "![a-z]*.txt", "!**/*.json", "!?"]) {
+			assert.ok(await crewRefused("rg FAKE", fx(line)), line);
+		}
+	});
+	test("`*.ts`-style lines and folder lines still let plain rg run", async () => {
+		for (const line of ["!*.ts", "!*.md", "!**/*.png", "!*/", "!src/", "!{*.ts,*.js}"]) assert.ok(await ranNoCheck("rg FAKE", crew, fx(line)), line);
 	});
 });
 
