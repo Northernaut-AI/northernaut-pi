@@ -170,15 +170,18 @@ export function readerLinkHits(cwd: string, words: string[], fsr = new RealPaths
 	const hits = new Set<string>();
 	try {
 		for (const v of fileOperands(words).flatMap(wordValues)) {
-			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
-				const [given, ...real] = candidatePaths(cwd, p, fsr);
-				const noLink = real.every((c) => c.rel === given.rel);
-				// Outside the project too: a person's `cat ../other/.env` is asked about, as Pi's read tool is (#61).
-				const credential = [given, ...real].some((c) => isCredentialName(c.rel));
-				if (credential && !isEnvTemplate(cwd, given.rel, noLink)) hits.add(`${v} (a credential file)`);
-				else if (given.outside || noLink) continue;
-				else if (real.some((c) => c.outside)) hits.add(`${v} (a link that leads outside the project)`);
-				else if (isTier2Path(cwd, p, [], fsr)) hits.add(`${v} (a link to a Tier 2 path)`);
+			for (const p of wordPaths(cwd, v, fsr)) {
+				// A shell reads the word as written and Pi's tools as `piPath` rewrites it: both are checked (#69).
+				for (const rewrite of piPath(p) === p ? [true] : [true, false]) {
+					const [given, ...real] = candidatePaths(cwd, p, fsr, rewrite);
+					const noLink = real.every((c) => c.rel === given.rel);
+					// Outside the project too: a person's `cat ../other/.env` is asked about, as Pi's read tool is (#61).
+					const credential = [given, ...real].some((c) => isCredentialName(c.rel));
+					if (credential && !isEnvTemplate(cwd, given.rel, noLink)) hits.add(`${v} (a credential file)`);
+					else if (given.outside || noLink) continue;
+					else if (real.some((c) => c.outside)) hits.add(`${v} (a link that leads outside the project)`);
+					else if (isTier2Path(cwd, p, [], fsr)) hits.add(`${v} (a link to a Tier 2 path)`);
+				}
 			}
 		}
 	} catch {
@@ -233,7 +236,7 @@ export function recursiveEnvironReader(cwd: string | undefined, words: string[],
 	try {
 		for (const v of found.starts) {
 			if (!cwd && !isAbsolute(v)) continue;
-			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd ?? "/", v, fsr) : [v]) {
+			for (const p of wordPaths(cwd ?? "/", v, fsr)) {
 				const abs = resolve(cwd ?? "/", p);
 				const real = physicalTarget(cwd ?? "/", p, fsr); // a `..` after a link goes to the parent of the link's target
 				for (const t of [abs, real].map((x) => x.replace(/\\/g, "/"))) if (/^([a-z]:)?\/$|^\/proc(\/|$)/i.test(t)) return "environ";
@@ -545,7 +548,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 	const hit = (dir: string, base: string, rel: string) => isCredentialName(base) && !isEnvTemplate(dir, base, true) && reads(rel, base);
 	try {
 		for (const v of starts.length ? starts : ["."]) {
-			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
+			for (const p of wordPaths(cwd, v, fsr)) {
 				const top = physicalTarget(cwd, p, fsr);
 				if (!fsr.entries(top)) {
 					// A file start: its name as given and where it leads.
@@ -1128,6 +1131,8 @@ export class RealPaths {
 	private lists = new Map<string, { byName: Map<string, Dirent>; folded: Set<string> } | undefined>();
 	/** git's file listings, once per repository and kind for each tool call (#53 review M4). */
 	readonly gitLists = new Map<string, string[] | undefined>();
+	/** Set while a Pi tool's path is checked: that path is one path, never a glob or a brace word (#67). */
+	literal = false;
 	private steps = new Map<string, string | undefined>();
 	readonly budget: number;
 	/** The OS whose name rules apply (a test can ask for darwin or win32 rules on Linux). */
@@ -1237,9 +1242,12 @@ function piPath(raw: string): string {
 	return p;
 }
 
-/** Paths to check for a tool's target: as given, and where it really points. Outside cwd counts as Tier 2. */
-export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths()): { rel: string; outside: boolean }[] {
-	const target = piPath(raw);
+/**
+ * Paths to check for a tool's target: as given, and where it really points. Outside cwd counts as Tier 2. `rewrite` false: `raw` as a
+ * shell reads it, with no `piPath` rewrite (a shell word, or a tool that reads the path as written, #69).
+ */
+export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths(), rewrite = true): { rel: string; outside: boolean }[] {
+	const target = rewrite ? piPath(raw) : raw;
 	const abs = resolve(isAbsolute(target) ? target : join(cwd, target));
 	const root = fsr.real(resolve(cwd));
 	// Also as the kernel walks a `..` after a link: to the parent of the link's target (physicalTarget).
@@ -2057,9 +2065,17 @@ function globTargets(dir: string, pattern: string, roots: string[], budget: { le
 
 /** A crew command's glob word as bash expands it (paths through `fsr`); too many matches cannot be checked: it throws. */
 function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
-	const found = globTargets(cwd, piPath(word), [], { left: GLOB_BUDGET }, fsr);
-	if (typeof found === "string") throw new Error(found);
-	return found;
+	// The word as written (bash) and as Pi's path code rewrites it (#69).
+	return [...new Set([word, piPath(word)])].flatMap((form) => {
+		const found = globTargets(cwd, form, [], { left: GLOB_BUDGET }, fsr);
+		if (typeof found === "string") throw new Error(found);
+		return found.length ? found : [form]; // bash passes a glob that matches nothing on as the word itself: `cat app/[slug]/.env`
+	});
+}
+
+/** The paths a word names: a Pi tool's path (`fsr.literal`) is one path, never a glob (#67); a shell word with glob characters is expanded. */
+function wordPaths(cwd: string, word: string, fsr: RealPaths): string[] {
+	return fsr.literal || !GLOB_CHARS.test(word) ? [word] : globPaths(cwd, word, fsr);
 }
 
 /**
@@ -2833,11 +2849,14 @@ function withSubmodules(dir: string, fsr: RealPaths): string[] | undefined {
 export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths()): string | undefined {
 	try {
 		const home = homedir();
-		for (const v of words.slice(1).flatMap(wordValues).filter((x) => /config|[*?[]/i.test(x))) {
-			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
-				const abs = resolve(cwd, piPath(p.replace(HOME_WORD, () => home)));
-				const file = [abs, fsr.real(abs)].find(isGitConfigFile);
-				if (file && configHoldsUserinfo(cwd, file)) return `${v} (a git config file whose URLs hold a token)`;
+		// Every word, whatever its name: a link (`cfglink`) leads to a `.git/config` (#70). Each is checked as written and as Pi rewrites it (#69).
+		for (const v of words.slice(1).flatMap(wordValues)) {
+			for (const p of wordPaths(cwd, v, fsr)) {
+				const q = p.replace(HOME_WORD, () => home);
+				for (const abs of new Set([resolve(cwd, q), resolve(cwd, piPath(q))])) {
+					const file = [abs, fsr.real(abs)].find(isGitConfigFile);
+					if (file && configHoldsUserinfo(cwd, file)) return `${v} (a git config file whose URLs hold a token)`;
+				}
 			}
 		}
 		const reader = words.slice(commandIndex(words));
@@ -2845,13 +2864,15 @@ export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths
 		const follow = !!recursiveStarts(reader)?.follow;
 		const budget = { left: WALK_ENTRIES };
 		for (const v of new Set([...(recursiveStarts(reader)?.starts ?? []), ...walked])) {
-			for (const p of walked.has(v) && GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
-				const real = fsr.real(resolve(cwd, piPath(p.replace(HOME_WORD, () => home))));
-				if (/(^|\/)\.git(\/|$)/i.test(real.replace(/\\/g, "/"))) return `${v} (a recursive read inside .git)`;
-				if (!walked.has(v)) continue;
-				for (const config of gitConfigsBelow(real, follow, fsr, budget)) {
-					fsr.count();
-					if (configHoldsUserinfo(real, config)) return `${v} (a recursive read of a .git folder whose URLs hold a token)`;
+			for (const p of walked.has(v) ? wordPaths(cwd, v, fsr) : [v]) {
+				const q = p.replace(HOME_WORD, () => home);
+				for (const real of new Set([fsr.real(resolve(cwd, q)), fsr.real(resolve(cwd, piPath(q)))])) {
+					if (/(^|\/)\.git(\/|$)/i.test(real.replace(/\\/g, "/"))) return `${v} (a recursive read inside .git)`;
+					if (!walked.has(v)) continue;
+					for (const config of gitConfigsBelow(real, follow, fsr, budget)) {
+						fsr.count();
+						if (configHoldsUserinfo(real, config)) return `${v} (a recursive read of a .git folder whose URLs hold a token)`;
+					}
 				}
 			}
 		}
@@ -2965,26 +2986,58 @@ export function homeCredentialPaths(command: string, cwd?: string): string[] {
 export function toolReadsCredential(cwd: string, tool: string, input: Record<string, unknown>, fsr = new RealPaths(), crew = false): string | undefined {
 	if (!["read", "grep", "find", "ls"].includes(tool)) return undefined;
 	const raw = String(input.path ?? input.file_path ?? ".");
+	const was = fsr.literal;
+	fsr.literal = true; // a tool's path is one path, never a glob (#67)
+	try {
+		for (const form of toolPathForms(cwd, tool, raw)) {
+			const hit = formReadsCredential(cwd, tool, input, raw, form, fsr, crew);
+			if (hit) return hit;
+		}
+		return undefined;
+	} finally {
+		fsr.literal = was;
+	}
+}
+
+/**
+ * The paths a Pi tool may read for `raw` (#69): as Pi rewrites it (`piPath`, the same `resolveToCwd` in read, grep, find, ls, edit and write of
+ * Pi 1.4.0 and 1.5.0), and as written, for a caller whose tool reads the path as written (crew's Claude Code engine). `read` also tries
+ * Pi's variants of a path that does not exist (`resolveReadPath`: narrow no-break space before AM/PM, NFD, curly quotes). A hit on any form counts.
+ */
+function toolPathForms(cwd: string, tool: string, raw: string): string[] {
+	const pi = piPath(raw);
+	const forms = [pi, raw];
+	if (tool === "read") {
+		const abs = resolve(cwd, pi);
+		const nfd = abs.normalize("NFD");
+		const curly = (p: string) => p.replace(/'/g, "\u2019");
+		forms.push(abs.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, curly(abs), curly(nfd));
+	}
+	return [...new Set(forms)];
+}
+
+/** `toolReadsCredential` for one form of the path (`toolPathForms`); `raw` is what the tool was given, for the message. */
+function formReadsCredential(cwd: string, tool: string, input: Record<string, unknown>, raw: string, form: string, fsr: RealPaths, crew: boolean): string | undefined {
 	const folder = tool === "grep" || tool === "find";
-	const real = fsr.real(resolve(cwd, piPath(raw)));
-	if (isHomeCredentialPath(cwd, raw, folder) || isHomeCredentialPath(undefined, real, folder)) return `${raw} (a credential file in the home folder)`;
+	const real = fsr.real(resolve(cwd, form));
+	if (isHomeCredentialPath(cwd, form, folder) || isHomeCredentialPath(undefined, real, folder)) return `${raw} (a credential file in the home folder)`;
 	if (tool === "ls") return undefined;
 	// Pi's `find` runs `fd`, which prints names, not content (review M2): only the home rule above applies to it.
 	if (tool === "find") return undefined;
 	// A process's environment (`/proc/self/environ`, also through a link) or a read at or below `/proc` or `/`: Pi's tools read it as `cat` would (#43, review 2).
 	// The path is tested directly too, and given after `--`: a path that starts with `-` is no option (review 3 R3-1).
 	const atProc = (p: string) => /^([a-z]:)?\/$|^\/proc(\/|$)/i.test(p.replace(/\\/g, "/"));
-	if (atProc(resolve(cwd, piPath(raw))) || atProc(real) || ["environ", "unchecked"].includes(recursiveEnvironReader(cwd, ["rg", "-e", "x", "--", piPath(raw)], fsr) ?? "")) return `${raw} (a process environment file)`;
+	if (atProc(resolve(cwd, form)) || atProc(real) || ["environ", "unchecked"].includes(recursiveEnvironReader(cwd, ["rg", "-e", "x", "--", form], fsr) ?? "")) return `${raw} (a process environment file)`;
 	// A credential file (`.env`, `.env.production`; not a template) as `cat` reads it, through a link (`readerLinkHits`, #55 follow-up), also
 	// outside the project, given or real (review I3), and a link in the project that leads out of it.
 	if (tool === "read" || !fsr.entries(real)) {
-		const hit = readerLinkHits(cwd, ["cat", piPath(raw)], fsr).find((h) => / \((a credential file|too large to check|a link that leads outside the project)\)$/.test(h));
+		const hit = readerLinkHits(cwd, ["cat", form], fsr).find((h) => / \((a credential file|too large to check|a link that leads outside the project)\)$/.test(h));
 		if (hit) return hit;
 	}
-	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", "-e", "x", "--", raw] : ["read", raw], fsr);
-	if (config || !crew || tool !== "grep") return config;
 	const glob = typeof input.glob === "string" ? ["--glob", input.glob] : [];
-	return recursiveCredentialRead(cwd, ["rg", "--hidden", "--no-config", ...glob, "-e", String(input.pattern ?? ""), "--", piPath(raw)], fsr, undefined, false, true);
+	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", "-e", "x", "--", form] : ["read", form], fsr);
+	if (config || !crew || tool !== "grep") return config;
+	return recursiveCredentialRead(cwd, ["rg", "--hidden", "--no-config", ...glob, "-e", String(input.pattern ?? ""), "--", form], fsr, undefined, false, true);
 }
 
 /**
