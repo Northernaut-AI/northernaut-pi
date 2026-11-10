@@ -13,10 +13,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
-      - run: npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.5.0
+      - run: npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.5.2
       - name: Typecheck (tools pinned here, not in package.json; ADR 0005)
         run: |
-          npm install --no-save --ignore-scripts --no-audit --no-fund typescript@7.0.2 @types/node@24.19.2 @earendil-works/pi-coding-agent@1.5.0 @earendil-works/pi-ai@1.5.0 typebox@1.3.27
+          npm install --no-save --ignore-scripts --no-audit --no-fund typescript@7.0.2 @types/node@24.19.2 @earendil-works/pi-coding-agent@1.5.2 @earendil-works/pi-ai@1.5.2 typebox@1.3.27
           npm run typecheck
       - run: npm test
         env:

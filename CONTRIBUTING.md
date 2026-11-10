@@ -18,4 +18,4 @@ Write an ADR first when a change adds a dependency, or changes the gate, the rou
 
 ## Releasing
 
-Change the `## [x.y.z] - unreleased` heading of `CHANGELOG.md` to `## [x.y.z] - YYYY-MM-DD`, set the same version in `package.json`, merge, then push the tag `vx.y.z`. The Release workflow checks that the tag equals `v` plus the `package.json` version, runs the tests (including e2e with Pi 1.5.0), and creates a GitHub release from that CHANGELOG section. A missing, empty or undated section stops the release. To roll back, reinstall the previous tag (`git checkout vX.Y.Z`); fix-runner pins this package by ref.
+Change the `## [x.y.z] - unreleased` heading of `CHANGELOG.md` to `## [x.y.z] - YYYY-MM-DD`, set the same version in `package.json`, merge, then push the tag `vx.y.z`. The Release workflow checks that the tag equals `v` plus the `package.json` version, runs the tests (including e2e with Pi 1.5.2), and creates a GitHub release from that CHANGELOG section. A missing, empty or undated section stops the release. To roll back, reinstall the previous tag (`git checkout vX.Y.Z`); fix-runner pins this package by ref.

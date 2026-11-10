@@ -185,7 +185,7 @@ describe("#69: the path the tool really reads is checked (Pi's rewrite, and the 
 			pi = await import("@earendil-works/pi-coding-agent");
 		} catch (e) {
 			if (process.env.CREW_E2E_REQUIRED === "1") throw e;
-			return t.skip("Pi 1.5.0 is not installed (npm install --no-save, as ci.yml does)");
+			return t.skip("Pi 1.5.2 is not installed (npm install --no-save, as ci.yml does)");
 		}
 		const cwd = resolve(base, "pin");
 		const raws = ["a b/x", "a　b/x", "a b", "@cfg", "@@cfg", "@a b", "plain/x", "./x/../y", "~/x", "~", "file://" + join(cwd, "u/x"), "a b", "a b"];

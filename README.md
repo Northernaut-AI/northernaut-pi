@@ -4,7 +4,7 @@ Shared Pi package for every Northernaut project: skills, prompt templates and ex
 
 ## Requirements
 - Node.js 24 (see `.node-version`; minimum 22.19)
-- Pi 1.5.0 (tested; peers `~1.5.0`): `npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.5.0`
+- Pi 1.5.2 (tested; peers `~1.5.0`): `npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.5.2`
 - Git Bash on Windows
 - Docker (optional): only needed when crew runs with a sandbox (`CREW_SANDBOX`); `extensions/sandbox-bash.ts` spawns `docker`
 
