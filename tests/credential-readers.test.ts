@@ -1159,4 +1159,18 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		for (const path of [".env.example", "notes.txt"]) for (const env of [{}, crew] as Record<string, string>[]) assert.deepEqual(await gateWith("", env, { tool: read(path) }, d), { verdict: undefined, asked: [] }, path);
 		assert.deepEqual(await gateWith("", {}, { tool: { toolName: "ls", input: { path: ".env" } } }, d), { verdict: undefined, asked: [] });
 	});
+	test("git history from a session folder reached through a link (git reports the real path): a pathspec still leaves a tracked .env out", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+		const d = repo("vialink", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".env", "src/a.ts"]);
+		writeFileSync(join(d, "src/a.ts"), "y\n");
+		git(d, "commit", "-qam", "two");
+		const link = join(base, "vialink-link");
+		symlinkSync(d, link);
+		const ro = (c: string, platform: NodeJS.Platform = process.platform) => isReadOnly(c, link, true, platform, new RealPaths(500), true);
+		for (const c of ["git diff -- src", "git log -p -- src", "git diff --stat", "git status", "git diff"]) assert.equal(ro(c), true, c);
+		assert.equal(ro("git diff -- src", "win32"), true, "win32 rules");
+		assert.equal(ro("git log -p"), false);
+		writeFileSync(join(d, ".env"), "FAKE=2\n");
+		assert.equal(ro("git diff"), false, "a changed tracked .env");
+		assert.equal(ro("git diff -- src"), true, "the pathspec leaves it out");
+	});
 });

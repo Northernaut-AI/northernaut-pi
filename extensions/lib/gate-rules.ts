@@ -297,7 +297,7 @@ function gitFiles(top: string, ignored: boolean, depth = 0, tracked = false): st
 	if (!root) return undefined;
 	const list = (args: string[]) => gitIn(root, top, ["ls-files", "-z", ...args, "--", ".", ":(exclude,glob)**/node_modules/**"]).split("\0").filter(Boolean);
 	try {
-		if (resolve(gitIn(root, top, ["rev-parse", "--show-toplevel"]).trim()) !== realpathSync(root)) return undefined;
+		if (canonicalPath(gitIn(root, top, ["rev-parse", "--show-toplevel"]).trim()) !== canonicalPath(root)) return undefined;
 		const out: string[] = [];
 		for (const entry of list(["--cached", "--stage"])) {
 			const [meta, path = ""] = entry.split("\t");
@@ -311,6 +311,18 @@ function gitFiles(top: string, ignored: boolean, depth = 0, tracked = false): st
 	}
 }
 
+/**
+ * `p` as the OS names it (`realpathSync.native`): links resolved, on Windows the long name for an 8.3 one (`FURKAN~1`), the real case and
+ * backslashes, so a path git reports (`C:/Users/Furkan Kaya/x`) and one from the session folder compare equal. A path that does not
+ * exist: its parent's real path and its name.
+ */
+function canonicalPath(p: string): string {
+	try {
+		return realpathSync.native(resolve(p));
+	} catch {
+		return dirname(resolve(p)) === resolve(p) ? resolve(p) : join(canonicalPath(dirname(resolve(p))), basename(p));
+	}
+}
 const lstatSafe = (p: string) => {
 	try {
 		return lstatSync(p);
