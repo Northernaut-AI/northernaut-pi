@@ -40,7 +40,8 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, bashSkipsDotfiles, credentialReadIn, crewStateHit, environFileLink, gitConfigReads, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
+import { piShells } from "./lib/pi-shell.ts";
+import { FS_BUDGET, RealPaths, bashSkipsDotfiles, withNested, credentialReadIn, crewStateHit, environFileLink, feedsContentReader, gitConfigReads, hasUnknownWrapperOption, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, relabelsObjects, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -95,13 +96,17 @@ export default function (pi: ExtensionAPI) {
 			let tier2: string[];
 			try {
 				const bash = event.toolName === "bash";
-				fsr.skipDotfiles = bash && bashSkipsDotfiles(command); // bash's `*` matches no dotfile (#66)
-				outside = role ? outsidePathsInCommand(ctx.cwd, command, fsr, bash) : [];
+				fsr.skipDotfiles = bash && piShells(ctx.cwd).every((shell) => bashSkipsDotfiles(command, shell)); // Pi's shell settings decide too, a project file only to be stricter (#75); bash's `*` matches no dotfile (#66)
+				// A script a command runs (`bash -c`, `zsh -c`) is scanned as its own command, under the same dotfile rule: the whole command's, so its `-O dotglob` or `-o globdots` counts (#75 review C3).
+				const scripts: string[] = [];
+				withNested(shellSegments(command, false), 0, scripts);
+				const scan = <T>(run: (text: string) => T[]): T[] => scripts.flatMap(run);
+				outside = role ? [...outsidePathsInCommand(ctx.cwd, command, fsr, bash), ...scan((t) => outsidePathsInCommand(ctx.cwd, t, fsr, bash))] : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr, !!role);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
 				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (readsFileOperands(w, process.platform) ? readerLinkHits(ctx.cwd, w, fsr) : []));
 				// A credential file in the home folder (`~/.git-credentials`), in every session (#53).
-				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...linked, ...homeCredentialPaths(command, ctx.cwd)])];
+				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...scan((t) => tier2PathsInCommand(ctx.cwd, t, extraTier2, !!role, fsr, bash)), ...linked, ...homeCredentialPaths(command, ctx.cwd)])];
 			} catch (e) {
 				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
 			}
@@ -112,7 +117,9 @@ export default function (pi: ExtensionAPI) {
 			const segments = shellSegments(command);
 			// For the recursive readers a redirection's target is never a search start (`grep -r KEY > out` searches `.`); an input file
 			// stays a read (#55 follow-up). The link checks keep every target: `echo x > dangle` writes through a dangling link (review I4).
-			const searches = shellSegments(command, false);
+			// A script a command runs (`bash -c`, `eval`, `env -S`) is read as the commands it holds; one that cannot be read is unchecked (#72).
+			const nested = withNested(shellSegments(command, false));
+			const searches = nested ?? [];
 			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
 			const recursive = searches.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
 			// Before the grants: what is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a
@@ -121,8 +128,8 @@ export default function (pi: ExtensionAPI) {
 			// Crew roles: a recursive read that reaches a credential file in the project (`grep -r KEY .` with a .env), #48.
 			const credentialRead = !!role && searches.some((_, n) => credentialReadIn(ctx.cwd, searches, n, fsr) !== undefined);
 			// In every session: a remote URL listing, or a read of a git config file, when a URL there holds a token (#53).
-			const remote = printsRemoteUrl(ctx.cwd, command) || searches.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined);
-			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command) || remote) return ask(ctx, "Unchecked command", command);
+			const remote = printsRemoteUrl(ctx.cwd, command) || searches.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined) || searches.some(relabelsObjects) || searches.some(hasUnknownWrapperOption) || searches.some(feedsContentReader);
+			if (link === "environ" || readerLink !== undefined || !nested || recursive || credentialRead || printsEnvironment(command) || remote) return ask(ctx, "Unchecked command", command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
 			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand, withNested } from "../extensions/lib/gate-rules.ts";
 
 /** A path as a bash command spells it: `/` for `\` (bash eats a `\`, so the gate refuses one), a name with a space as one quoted word. */
 const sh = (p: string) => {
@@ -18,7 +18,11 @@ const gitPath = (p: string) => p.replace(/\\/g, "/");
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
 const noProc = process.platform === "win32" && "no /proc on Windows";
+// The gate reads Pi's shell settings (#75): none of the machine's own may change a test.
+const agentDir = mkdtempSync(join(tmpdir(), "gate-cred-agent-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
 after(() => rmSync(proj, { recursive: true, force: true }));
+after(() => rmSync(agentDir, { recursive: true, force: true }));
 
 /** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
 async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No"; tool?: { toolName: string; input: Record<string, unknown> } } = {}, cwd = proj) {
@@ -281,10 +285,26 @@ describe("plain rg and ag count when an ignore file from the start up to the git
 		withFile("npm/.rgignore", "!/.npmrc\n", () => assert.match(reach("rg foo npm") ?? "", LETS));
 		withFile(".rgignore", "!**/.env.local\n", () => assert.match(reach("rg foo") ?? "", LETS));
 	});
-	test("a negation deeper below the start is not seen by plain rg (no walk); the hidden forms still walk", () => {
+	test("a negation below the start counts for plain rg and ag (#75 item 1); one for another file or in node_modules does not; the hidden forms still walk", () => {
 		withFile("sub/.gitignore", "!.env.local\n", () => {
-			assert.equal(reach("rg foo ."), undefined);
+			assert.equal(reach("rg foo ."), "sub/.gitignore (lets in a credential file)");
+			assert.equal(reach("ag foo"), "sub/.gitignore (lets in a credential file)");
+			assert.equal(reach("rg foo src"), undefined, "a folder that does not hold it");
 			assert.equal(reach("rg --hidden foo ."), ".env");
+		});
+		withFile("sub/deep/.ignore", "!.env.example\n!src\n!*.ts\n", () => assert.equal(reach("rg foo ."), undefined));
+		mkdirSync(join(n, "node_modules/x"), { recursive: true });
+		writeFileSync(join(n, "node_modules/x/.ignore"), "!*\n");
+		try {
+			assert.equal(reach("rg foo ."), undefined);
+		} finally {
+			rmSync(join(n, "node_modules"), { recursive: true, force: true });
+		}
+	});
+	test("a negation below the start over the walk budget is unchecked (fails closed)", () => {
+		withFile("sub/.ignore", "!*.ts\n", () => {
+			assert.equal(recursiveCredentialRead(n, shellWords("rg foo ."), new RealPaths(500), { left: 3 }), "unchecked");
+			assert.equal(recursiveCredentialRead(n, shellWords("rg foo ."), new RealPaths(500), { left: 100 }), undefined);
 		});
 	});
 	test("rg with a positive glob keeps its own rule: the glob decides", () => {
@@ -2129,4 +2149,430 @@ describe("rarer gate gaps (#65, #66)", () => {
 			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
 		}
 	}));
+});
+
+describe("readers wrapped in timeout, env, bash -c and the like (#72)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-wrap-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "pipe" }).toString();
+	const d = join(base, "p72");
+	mkdirSync(join(d, "src"), { recursive: true });
+	git(d, "init", "-q");
+	writeFileSync(join(d, ".env"), "FAKE=1\n");
+	writeFileSync(join(d, "src/a.ts"), "FAKE\n");
+	git(d, "add", "-f", ".env", "src/a.ts");
+	git(d, "commit", "-qm", "init");
+	const crew = { CREW_ROLE: "worker" };
+	/** A reader's words wrapped in each runner of the issue. */
+	const WRAPS = (inner: string) => [`timeout 5 ${inner}`, `timeout -k 2 5 ${inner}`, `nice -n 5 ${inner}`, `nohup ${inner}`, `env ${inner}`, `env -u X ${inner}`, `env X=1 ${inner}`, `env -S '${inner}'`, `stdbuf -oL ${inner}`,
+		`stdbuf -o L ${inner}`, `ionice -c 3 ${inner}`, `bash -c "${inner}"`, `sh -c '${inner}'`, `zsh -c '${inner}'`, `eval ${inner}`, `echo x | xargs ${inner}`, `timeout 9 bash -c "env X=1 ${inner}"`, `watch -n 1 ${inner}`];
+
+	test("#48 check: rg --hidden with a credential file below the start is refused for crew in every wrapper", async () => {
+		assert.ok(await crewRefused("rg --hidden FAKE", d), "unwrapped");
+		for (const c of WRAPS("rg --hidden FAKE")) assert.ok(await crewRefused(c, d), c);
+	});
+	test("#68 glob rule: rg -g '*' is refused in every wrapper, for a person too", async () => {
+		for (const c of ["rg -g '*' FAKE", ...WRAPS("rg -g '*' FAKE")]) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.ok(await asPerson(c, d), c);
+		}
+	});
+	test("history reader: git log -p and git show with a tracked .env are refused for crew in every wrapper", async () => {
+		for (const inner of ["git log -p", "git show HEAD"]) {
+			assert.ok(await crewRefused(inner, d), inner);
+			for (const c of WRAPS(inner)) assert.ok(await crewRefused(c, d), c);
+		}
+	});
+	test("the credential walk sees a cd inside the script", async () => {
+		assert.ok(await crewRefused("bash -c 'cd src && git log -p'", d));
+		assert.ok(await crewRefused("cd src && bash -c 'git log -p'", d));
+	});
+	test("a script that cannot be read is unchecked: a variable as the command, nesting past the limit, PowerShell's encoded command", async () => {
+		assert.equal(withNested(shellSegments("bash -c '$CMD --hidden FAKE'")), undefined);
+		assert.equal(withNested(shellSegments("eval \"$x\"")), undefined);
+		assert.equal(withNested(shellSegments("sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c ls\\\\\\\"\\\"'\"")), undefined);
+		assert.equal(withNested(shellSegments("pwsh -EncodedCommand abc")), undefined);
+		for (const c of ["bash -c '$CMD --hidden FAKE'", "eval \"$x\"", "pwsh -EncodedCommand abc"]) assert.ok(await crewRefused(c, d), c);
+	});
+	test("the common reads still run: rg with a pattern and git status, wrapped or not, go to Jev as before", async () => {
+		for (const c of ["timeout 5 rg FAKE src", "bash -c 'git status'", "nice -n 5 rg FAKE src", "timeout 5 git log --oneline", "timeout 5 git status --short", "sh -c 'ls -a'", "bash -c 'rg FAKE src'"]) {
+			assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		}
+		for (const c of ["rg FAKE src", "git log --oneline", "git status", "ls -a", "cat src/*"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
+});
+
+describe("gaps left after #74 (#75): negation below the start, archive --add-file, Pi's shell settings", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-75-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "pipe" }).toString();
+	const repo = (name: string, files: Record<string, string>, track: string[]) => {
+		const d = join(base, name);
+		mkdirSync(d, { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(d, f)), { recursive: true });
+			writeFileSync(join(d, f), text);
+		}
+		git(d, "add", "-f", ...track);
+		git(d, "commit", "-qm", "init");
+		return d;
+	};
+	const crew = { CREW_ROLE: "worker" };
+	const links = process.platform !== "win32";
+
+	test("item 1: `sub/.ignore` with `!.env` and a gitignored `sub/.env`: plain rg and ag are refused for crew; without the negation they run", async () => {
+		const d = repo("p75-neg", { ".gitignore": ".env\n", "sub/.env": "FAKE=1\n", "src/a.ts": "FAKE\n", "README.md": "x\n" }, [".gitignore", "src/a.ts", "README.md"]);
+		for (const c of ["rg FAKE", "rg FAKE .", "rg -n FAKE sub"]) assert.ok(await ranNoCheck(c, crew, d), `no negation: ${c}`);
+		assert.equal(recursiveCredentialRead(d, shellWords("ag FAKE"), new RealPaths(500)), undefined);
+		for (const [file, text] of [["sub/.ignore", "!.env\n"], ["sub/.rgignore", "!*.env*\n"], ["sub/.gitignore", "!.env\n"], ["sub/deep/.ignore", "!*\n"]]) {
+			mkdirSync(dirname(join(d, file)), { recursive: true });
+			writeFileSync(join(d, file), text);
+			for (const c of ["rg FAKE", "rg FAKE ."]) assert.ok(await crewRefused(c, d), `${file}: ${c}`);
+			assert.match(recursiveCredentialRead(d, shellWords("ag FAKE"), new RealPaths(500)) ?? "", /\(lets in a credential file\)$/, file);
+			rmSync(join(d, file));
+		}
+		// An ignored `.ignore` file (git does not list it as not ignored) and one in a not-yet-tracked nested folder still count.
+		writeFileSync(join(d, ".gitignore"), ".env\n.ignore\n");
+		writeFileSync(join(d, "sub/.ignore"), "!.env\n");
+		assert.ok(await crewRefused("rg FAKE", d));
+		rmSync(join(d, "sub/.ignore"));
+		// A person keeps today's rule.
+		writeFileSync(join(d, "sub/.ignore"), "!.env\n");
+		assert.deepEqual(await gateWith("rg FAKE", {}, { rating: 0 }, d), { verdict: undefined, asked: [] });
+	});
+	test("item 1: outside git the same walk reads the folders below the start", async () => {
+		const d = join(base, "p75-nogit");
+		mkdirSync(join(d, "sub"), { recursive: true });
+		writeFileSync(join(d, "sub/.env"), "FAKE=1\n");
+		assert.ok(await ranNoCheck("rg FAKE", crew, d));
+		writeFileSync(join(d, "sub/.ignore"), "!.env\n");
+		assert.ok(await crewRefused("rg FAKE", d));
+	});
+
+	test("item 2: git archive --add-file of a credential file or a link to one is refused for crew; a plain file is not", async () => {
+		const d = repo("p75-archive", { ".gitignore": ".env\nlnk\n", ".env": "FAKE=1\n", "src/a.ts": "x\n", ".env.example": "FAKE=\n" }, [".gitignore", "src/a.ts", ".env.example"]);
+		if (links) {
+			symlinkSync(".env", join(d, "lnk"));
+			symlinkSync("../.env", join(d, "src/b.ts"));
+		}
+		const refused = ["git archive HEAD --add-file=.env", "git archive HEAD --add-file .env", "git archive --add-file=.env HEAD", "git archive --add-f=.env HEAD", "git archive HEAD --add-file=src/../.env", `git archive HEAD --add-file=${sh(join(d, ".env"))}`, "git -C . archive HEAD --add-file=.env", "bash -c 'git archive HEAD --add-file=.env'"];
+		if (links) refused.push("git archive HEAD --add-file=lnk", "git archive HEAD --add-file lnk", "git archive HEAD --add-file=src/b.ts");
+		for (const c of refused) assert.ok(await crewRefused(c, d), c);
+		for (const c of ["git archive HEAD --add-file=src/a.ts", "git archive HEAD --add-virtual-file=x.txt:hello", "git archive HEAD --list", "git archive --list"]) {
+			assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		}
+	});
+
+	describe("item 3: the dotfile rule follows Pi's shell settings", () => {
+		const dir = gitPath(join(base, "p75-dots")); // bash spelling: a `\` is its escape
+		mkdirSync(dir);
+		for (const f of [".env", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
+		const cwd = repo("p75-dots-proj", { "a.ts": "x\n" }, ["a.ts"]);
+		const withSettings = async (global: unknown, project: unknown, fn: () => Promise<void>) => {
+			const g = join(agentDir, "settings.json");
+			const p = join(cwd, ".pi/settings.json");
+			const text = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
+			if (global !== undefined) writeFileSync(g, text(global));
+			if (project !== undefined) {
+				mkdirSync(join(cwd, ".pi"), { recursive: true });
+				writeFileSync(p, text(project));
+			}
+			try {
+				await fn();
+			} finally {
+				rmSync(g, { force: true });
+				rmSync(join(cwd, ".pi"), { recursive: true, force: true });
+			}
+		};
+		const asked = async (c: string) => {
+			const yes = await gateWith("", {}, { ui: "Yes", rating: 0, tool: { toolName: "bash", input: { command: c } } }, cwd);
+			const no = await gateWith("", {}, { ui: "No", rating: 0, tool: { toolName: "bash", input: { command: c } } }, cwd);
+			return yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length;
+		};
+		const runs = async (c: string) => JSON.stringify(await gateWith("", {}, { tool: { toolName: "bash", input: { command: c } } }, cwd)) === JSON.stringify({ verdict: undefined, asked: [] });
+		const cmd = `cat ${dir}/*`;
+		test("default: no settings, a bash shellPath and a harmless prefix keep the rule (the `*` skips .env)", async () => {
+			assert.ok(await runs(cmd));
+			await withSettings({ shellPath: "/usr/bin/bash" }, undefined, async () => assert.ok(await runs(cmd)));
+			await withSettings({ shellPath: "C:\\Program Files\\Git\\bin\\bash.exe", shellCommandPrefix: "export CI=1" }, undefined, async () => assert.ok(await runs(cmd)));
+			await withSettings({ theme: "dark" }, { shellCommandPrefix: "" }, async () => assert.ok(await runs(cmd)));
+		});
+		test("a non-bash shellPath keeps dotfiles in: `cat dir/*` is asked about", async () => {
+			for (const shellPath of ["/bin/zsh", "/usr/bin/fish", "/bin/sh", "~/.local/bin/mybash", "C:\\msys\\zsh.exe"]) {
+				await withSettings({ shellPath }, undefined, async () => assert.ok(await asked(cmd), shellPath));
+			}
+			await withSettings({ shellPath: "/bin/bash" }, { shellPath: "/bin/zsh" }, async () => assert.ok(await asked(cmd), "the project's setting wins"));
+			// A project file never turns the rule on: Pi loads it only for a trusted project, so the agent folder's settings decide (C6).
+			await withSettings({ shellPath: "/bin/zsh" }, { shellPath: "/bin/bash" }, async () => assert.ok(await asked(cmd), "a project bash does not undo a global zsh"));
+			await withSettings({ shellPath: "/bin/zsh" }, { shellPath: "" }, async () => assert.ok(await asked(cmd), "a project empty shellPath does not undo it"));
+			await withSettings({ shellCommandPrefix: "shopt -s dotglob" }, { shellCommandPrefix: "" }, async () => assert.ok(await asked(cmd), "a project empty prefix does not undo a global one"));
+			await withSettings({ shellCommandPrefix: "shopt -s dotglob" }, { shellCommandPrefix: "true" }, async () => assert.ok(await asked(cmd), "nor does a harmless one"));
+			await withSettings({ shellCommandPrefix: "shopt -s dotglob" }, undefined, async () => assert.ok(await asked(cmd), "global alone"));
+			await withSettings({ shellPath: "/bin/bash" }, { theme: "dark" }, async () => assert.ok(await runs(cmd), "a project file with no shell key changes nothing"));
+			await withSettings(undefined, "{not json", async () => assert.ok(await asked(cmd), "an unreadable project file"));
+		});
+		test("a prefix that may change globbing keeps dotfiles in", async () => {
+			for (const prefix of ["shopt -s dotglob", "shopt -s expand_aliases\nsource ~/.bash_aliases", "export GLOBIGNORE=x", "set -o noglob", "setopt globdots", "source ~/.bashrc", "eval \"$(x)\"", "shopt -s dot''glob"]) {
+				await withSettings({ shellCommandPrefix: prefix }, undefined, async () => assert.ok(await asked(cmd), prefix));
+				await withSettings(undefined, { shellCommandPrefix: prefix }, async () => assert.ok(await asked(cmd), `project: ${prefix}`));
+			}
+		});
+		test("a settings file that cannot be read, or holds the keys as something else, keeps dotfiles in", async () => {
+			for (const bad of ["{not json", "[]", "null", { shellPath: 5 }, { shellCommandPrefix: ["shopt"] }]) {
+				await withSettings(bad, undefined, async () => assert.ok(await asked(cmd), JSON.stringify(bad)));
+				await withSettings(undefined, bad, async () => assert.ok(await asked(cmd), `project: ${JSON.stringify(bad)}`));
+			}
+		});
+		test("bashSkipsDotfiles itself, and a zsh or setopt in the command", () => {
+			assert.equal(bashSkipsDotfiles("cat *"), true);
+			assert.equal(bashSkipsDotfiles("cat *", { shellPath: "/bin/zsh" }), false);
+			assert.equal(bashSkipsDotfiles("cat *", { shellPath: "/usr/bin/bash.exe", shellCommandPrefix: "export A=1" }), true);
+			assert.equal(bashSkipsDotfiles("cat *", { shellCommandPrefix: "shopt -s dotglob" }), false);
+			assert.equal(bashSkipsDotfiles("cat *", null), false);
+			for (const c of ["zsh -c 'cat *(D)'", "zsh -o globdots -c 'cat *'", "bash -eO dot''glob -c 'cat *'", "setopt globdots; cat *", "set -o globdots; cat *", "fish -c 'cat *'", "ksh -c 'cat *'"]) assert.equal(bashSkipsDotfiles(c), false, c);
+			for (const c of ["rg foo *", "ls -a *", "cat src/*", "echo hello && cat *"]) assert.equal(bashSkipsDotfiles(c), true, c);
+		});
+	});
+});
+
+describe("follow-ups of the #74 re-review (#75 comment items)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-75c-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "pipe" }).toString();
+	const crew = { CREW_ROLE: "worker" };
+
+	test("item 1: the arithmetic forms that build GLOBIGNORE keep dotfiles in, by the reader itself", async () => {
+		for (const c of ["a=GLOB; (( ${a}IGNORE=1 )); cat *", "(( ${a}IGNORE=1 )); cat *", "a=GLOB; (( ${a}IGNORE = 1 )); cat *", "a=GLOB; x=$(( ${a}IGNORE=1 )); cat *", "x=$(( ${a}IGNORE=1 )); cat *", "(( $a=1 )); cat *",
+			"for (( i=0; i<${n}; i++ )); do cat *; done", "(( GLOBIGNORE=1 )); cat *"]) assert.equal(bashSkipsDotfiles(c), false, c);
+		for (const c of ["cat *", "echo hi && cat src/*"]) assert.equal(bashSkipsDotfiles(c), true, c);
+		// At the gate: a `.env` in a folder outside the project is read by `cat dir/*` once the off-switch is set, so the command is asked about.
+		const dir = gitPath(join(base, "dots"));
+		mkdirSync(dir);
+		for (const f of [".env", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
+		const cwd = join(base, "proj");
+		mkdirSync(cwd);
+		const asked = async (c: string) => {
+			const yes = await gateWith(c, {}, { ui: "Yes", rating: 0 }, cwd);
+			const no = await gateWith(c, {}, { ui: "No", rating: 0 }, cwd);
+			return yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length;
+		};
+		assert.deepEqual(await gateWith(`cat ${dir}/*`, {}, {}, cwd), { verdict: undefined, asked: [] });
+		for (const c of ["a=GLOB; (( ${a}IGNORE=1 )); cat DIR/*", "x=$(( ${a:=GLOB}IGNORE=1 )); cat DIR/*", "(( ${a}IGNORE=1 )) && cat DIR/*"]) assert.ok(await asked(c.replace("DIR", dir)), c);
+	});
+
+	test("item 2: a blob or tree a ref names itself (`git tag t <blob>`) is refused when no commit holds it as a path; a tree is read for its listing only by show and cat-file", async () => {
+		const d = join(base, "p75-refs");
+		mkdirSync(d);
+		git(d, "init", "-q");
+		writeFileSync(join(d, "a.ts"), "x\n");
+		git(d, "add", "a.ts");
+		git(d, "commit", "-qm", "init");
+		const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: d, input: "FAKE=3\n" }).toString().trim(); // content of a credential file, no path anywhere
+		const tree = execFileSync("git", ["mktree"], { cwd: d, input: `100644 blob ${blob}\t.env\n` }).toString().trim();
+		git(d, "tag", "t", blob);
+		git(d, "tag", "tt", tree);
+		git(d, "tag", "-a", "-m", "m", "at", blob);
+		const mainBlob = git(d, "rev-parse", "HEAD:a.ts").trim();
+		const mainTree = git(d, "rev-parse", "HEAD^{tree}").trim();
+		git(d, "tag", "good", mainBlob);
+		git(d, "tag", "goodtree", mainTree);
+		for (const c of ["git show t", "git cat-file -p t", "git cat-file blob t", "git show t^{blob}", "git cat-file -p t^{blob}", "git show at", "git show at^{}", "git archive tt", "git diff HEAD tt", "git diff-tree -p HEAD tt", "git show tt:.env", "git cat-file -p tt:.env",
+			"git log -p t", "bash -c 'git show t'"]) {
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git show tt", "git cat-file -p tt", "git show good", "git cat-file -p good", "git show goodtree", "git show HEAD:a.ts", `git show ${mainBlob}`, "git archive HEAD", "git archive goodtree", "git diff HEAD goodtree", "git log --oneline"]) {
+			assert.equal(recursiveCredentialRead(d, shellWords(c), new RealPaths(500)), undefined, c);
+		}
+		for (const c of ["git show good", "git show HEAD:a.ts"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
+});
+
+/** Fix round 1 of #79 (security review): fixtures hold `FAKE=1` files only. */
+const fixRepo = (base: string, name: string, files: Record<string, string>, track: string[]) => {
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd, stdio: "pipe" }).toString();
+	const d = join(base, name);
+	mkdirSync(d, { recursive: true });
+	git(d, "init", "-q");
+	for (const [f, text] of Object.entries(files)) {
+		mkdirSync(dirname(join(d, f)), { recursive: true });
+		writeFileSync(join(d, f), text);
+	}
+	if (track.length) {
+		git(d, "add", "-f", ...track);
+		git(d, "commit", "-qm", "init");
+	}
+	return { d, git: (...args: string[]) => git(d, ...args) };
+};
+
+describe("#79 fix round 1, group 2: ignore files below the start (C1, C2, M5)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79b-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const fx = (files: Record<string, string>) => fixRepo(base, `r${n++}`, { "src/a.ts": "FAKE\n", ...files }, ["src/a.ts"]).d;
+
+	test("C2: a `!` line that can match any credential name counts, not only four samples", async () => {
+		for (const line of ["!.env.production", "!.env.test", "!.env.prod.local", "!{.env,x}", "!.\\env", "!.env.*", "!*.production", "!.e*", "![.]env", "!.?nv", "!{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z}{1,2,3}{a,b,c}", "!.npmrc", "!.envrc", "!*"]) {
+			const d = fx({ ".gitignore": ".env*\n.npmrc\n", "sub/.ignore": `${line}\n`, "sub/.env": "FAKE=1\n", "sub/.env.production": "FAKE=1\n" });
+			assert.ok(await crewRefused("rg FAKE", d), line);
+		}
+	});
+	test("M5: a folders-only negation, or one for a name that is no credential, lets no file in: plain rg runs", async () => {
+		for (const [file, text] of [["pkg/.gitignore", "*\n!*/\n"], ["pkg/.ignore", "!src/\n"], [".gitignore", "dist/\n!dist/keep/\n.env\n"], ["sub/.ignore", "!*.ts\n!README.md\n!src\n!.gitignore\n"], ["sub/.rgignore", "# !.env\n"]]) {
+			const d = fx({ ".gitignore": ".env\n", [file]: text, "pkg/x.txt": "x\n", "sub/.env": "FAKE=1\n" });
+			for (const c of ["rg FAKE", "rg --files", "rg FAKE | head -3", "rg FAKE src"]) assert.ok(await ranNoCheck(c, crew, d), `${file} ${JSON.stringify(text)}: ${c}`);
+		}
+	});
+	test("C1: a negation inside a git-ignored folder that another ignore file lets rg enter again counts", async () => {
+		const rows: [string, Record<string, string>][] = [
+			["!sub/ in .ignore", { ".gitignore": "sub/\n", ".ignore": "!sub/\n", "sub/.ignore": "!.env\n", "sub/.env": "FAKE=1\n" }],
+			["!deep in .rgignore, deeper file", { ".gitignore": "deep/\n", ".rgignore": "!deep\n", "deep/x/.gitignore": "!.env\n", "deep/x/.env": "FAKE=1\n" }],
+			["a nested repository", { ".gitignore": "vendor/\n", ".ignore": "!vendor/\n", "vendor/s/.ignore": "!.env\n", "vendor/s/.env": "FAKE=1\n" }],
+			["a glob re-includes it", { ".gitignore": "build-a/\n", ".ignore": "!build-*/\n", "build-a/.ignore": "!.env\n", "build-a/.env": "FAKE=1\n" }],
+			["two levels of hidden folders", { ".gitignore": "a/\n", ".ignore": "!a/\n", "a/.gitignore": "b/\n", "a/.rgignore": "!b/\n", "a/b/.ignore": "!.env\n", "a/b/.env": "FAKE=1\n" }],
+		];
+		for (const [name, files] of rows) {
+			const d = fx(files);
+			if (name.includes("nested")) mkdirSync(join(d, "vendor/.git"), { recursive: true });
+			assert.ok(await crewRefused("rg FAKE", d), name);
+			assert.match(recursiveCredentialRead(d, shellWords("rg FAKE"), new RealPaths(500)) ?? "", /\(lets in a credential file\)$/, name);
+		}
+		// Without the re-including line the ignored folder is not entered, and nothing is walked for it: plain rg runs.
+		const d = fx({ ".gitignore": "sub/\n", "sub/.ignore": "!.env\n", "sub/.env": "FAKE=1\n" });
+		assert.ok(await ranNoCheck("rg FAKE", crew, d));
+		const e = fx({ ".gitignore": "sub/\n", ".ignore": "!other/\n", "sub/.ignore": "!.env\n", "sub/.env": "FAKE=1\n" });
+		assert.ok(await ranNoCheck("rg FAKE", crew, e));
+		// A re-included folder whose walk is over the budget counts as a credential read.
+		const f = fx({ ".gitignore": "sub/\n", ".ignore": "!sub/\n", "sub/a.txt": "x\n", "sub/b.txt": "x\n" });
+		assert.equal(recursiveCredentialRead(f, shellWords("rg FAKE"), new RealPaths(500), { left: 3 }), "unchecked");
+		assert.equal(recursiveCredentialRead(f, shellWords("rg FAKE"), new RealPaths(500), { left: 1000 }), undefined);
+	});
+});
+
+describe("#79 fix round 1, group 3: the dotfile rule holds only for a command that sets no variable from data (C4)", () => {
+	const FORMS = ["read v < f; (( v )); cat *", "read v < f; a[v]=0; cat *", "read v < f; [[ v -eq 0 ]]; cat *", "mapfile v < f; (( v )); cat *", "readarray v < f; (( v )); cat *", "rea''d v < f; (( v )); cat *",
+		"x=GLOB; a[${x}IGNORE=1]=0; cat *", "x=GLOB; : $[${x}IGNORE=1]; cat *", "x=GLOB; [[ ${x}IGNORE=1 -eq 1 ]]; cat *", "x=GLOB; [[ 1 -eq ${x}IGNORE=1 ]]; cat *", "x=GLOB; : ${y:${x}IGNORE=1}; cat *",
+		"x=GLOB; : ${y[${x}IGNORE=1]}; cat *", "x=GLOB; declare -i v; v=${x}IGNORE=1; cat *", "typeset -i v; v=1; cat *", "local -i v; cat *", "declare -n r=x; cat *", "x=GLOB; arr=([${x}IGNORE=1]=z); cat *", "let v=1; cat *",
+		"x=GLOB; (( ${x}IGNORE=1 )); cat *", "x=$(( 1 )); cat *", "(( i++ )); cat *", "echo ${HOME}; cat *", "[[ -f x ]] && cat *"];
+	test("every form is false at the reader itself", () => {
+		for (const c of FORMS) assert.equal(bashSkipsDotfiles(c), false, c);
+		for (const c of ["cat *", "echo hi && cat src/*", "cd \"/x\" && git status", "export FOO=1; cat *", "rg foo src; ls -a", "for f in a b; do cat $f; done"]) assert.equal(bashSkipsDotfiles(c), true, c);
+	});
+	test("at the gate a `.env` outside the project that `cat dir/*` may reach is asked about for each form", async () => {
+		const base = mkdtempSync(join(tmpdir(), "gate-79c-"));
+		try {
+			const dir = gitPath(join(base, "dots"));
+			mkdirSync(dir);
+			for (const f of [".env", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
+			const cwd = join(base, "proj");
+			mkdirSync(cwd);
+			writeFileSync(join(cwd, "f"), "GLOBIGNORE=x\n");
+			for (const c of FORMS.filter((x) => !x.includes("[[ -f")).map((x) => x.replace("cat *", `cat ${dir}/*`))) {
+				const yes = await gateWith(c, {}, { ui: "Yes", rating: 0 }, cwd);
+				const no = await gateWith(c, {}, { ui: "No", rating: 0 }, cwd);
+				assert.ok(yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length, c);
+			}
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("#79 fix round 1, group 4: a script a shell runs gets the dotfile, glob and path scan (C3)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79d-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	const d = fixRepo(base, "r", { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n" }, ["src/a.ts"]).d;
+	const FORMS = ["bash -O dotglob -c 'cat *'", "bash -eO dot''glob -c 'cat *'", "zsh -c 'cat *(D)'", "zsh -o globdots -c 'cat *'", "bash -c 'cat .e*'", "sh -c 'cat .*'", "sh -c \"sh -c 'cat .e*'\"", "bash -O dotglob -c 'cat ./*'"];
+	test("crew is refused, a person is asked, for each form", async () => {
+		for (const c of FORMS) {
+			assert.ok(await crewRefused(c, d), c);
+			const person = await gateWith(c, {}, { ui: "No", rating: 0 }, d);
+			assert.equal(person.verdict?.block, true, c);
+		}
+	});
+	test("a script that names no dotfile still runs", async () => {
+		for (const c of ["bash -c 'cat src/*'", "sh -c 'ls src'", "bash -O dotglob -c 'cat src/*'", "bash -c 'cat *'"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
+	});
+});
+
+describe("#79 fix round 1, group 5: a blob relabelled by a tree, a note or the index is no path (C5, I5)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79e-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	// A repository whose `.env` blob is dangling: added with `git add -f`, then removed from the index.
+	const dangling = () => {
+		const r = fixRepo(base, `r${n++}`, { "src/a.ts": "FAKE\n", ".env": "FAKE=1\n" }, ["src/a.ts"]);
+		r.git("add", "-f", ".env");
+		const x = r.git("rev-parse", ":.env").trim();
+		r.git("rm", "-q", "--cached", ".env");
+		return { ...r, x };
+	};
+	const asked = async (c: string, d: string) => (await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block === true;
+	test("C5: `<tree>:<path>` of a tree no commit holds is refused for crew, by hash and by tag", async () => {
+		const { d, git, x } = dangling();
+		const tree = execFileSync("git", ["mktree"], { cwd: d, input: `100644 blob ${x}\tnotes.txt\n` }).toString().trim();
+		git("tag", "tt", tree);
+		for (const c of [`git show ${tree}:notes.txt`, "git show tt:notes.txt", `git cat-file -p ${tree}:notes.txt`, "git cat-file -p tt:notes.txt"]) {
+			assert.ok(await crewRefused(c, d), c);
+		}
+		for (const c of ["git show HEAD:src/a.ts", "git show HEAD~0:src/a.ts"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
+	test("I5: a blob labelled by a note or the index counts as no path: its read is refused", async () => {
+		const { d, git, x } = dangling();
+		git("notes", "add", "-C", x, "HEAD");
+		assert.ok(await crewRefused(`git show ${x}`, d));
+		for (const c of ["git show HEAD", "git log -1"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
+	test("I5: the commands that label a blob are refused for crew and asked for a person", async () => {
+		const { d, x } = dangling();
+		for (const c of [`git notes add -C ${x} HEAD`, `git notes add -c ${x} HEAD`, `git notes add --reuse-message=${x} HEAD`, `git update-index --add --cacheinfo 100644,${x},notes.txt`, `git update-index --index-info`, `git mktree`, `git read-tree HEAD`, `git hash-object -w .env`, `git hash-object -tw x`, `timeout 5 git mktree`, `bash -c 'git mktree'`, `git -C . mktree`]) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.ok(await asked(c, d), c);
+		}
+		for (const c of ["git notes list", "git notes show HEAD", "git status", "git hash-object src/a.ts", "git update-index --refresh"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict?.block === true, false, c);
+	});
+});
+
+describe("#79 fix round 1, group 6: an option a wrapper is not known to take makes the inner command unchecked (I1)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79f-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	// `.env` untracked and not ignored: `rg --hidden FAKE` reads it.
+	const d = fixRepo(base, "r", { "src/a.ts": "FAKE\n", ".env": "FAKE=1\n" }, ["src/a.ts"]).d;
+	test("an abbreviated or unlisted long option, or an unlisted short one, is refused for crew and asked for a person", async () => {
+		for (const w of ["nice --adj 5", "nice --adjust=5", "timeout --kill 5 5", "timeout --sig KILL 5", "stdbuf --out L", "stdbuf --o L", "ionice --cl 3", "ionice --classd 3", "time --out o", "sudo --user x", "sudo -h host", "env --argv0 x", "xargs --max-a 1", "nice -z 5", "timeout -x 5", "ionice -z 3", "stdbuf -z L"]) {
+			const c = `${w} rg --hidden FAKE`;
+			assert.ok(await crewRefused(c, d), c);
+			assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block, true, c);
+		}
+	});
+	test("a long option that is written in full is parsed, and the inner reader is checked as before", async () => {
+		for (const w of ["nice --adjustment 5", "timeout --kill-after 5 5", "timeout --signal KILL 5", "stdbuf --output L", "ionice --class 3", "time --output o", "nice -n 5", "timeout -k 5 -s KILL 5", "stdbuf -oL", "ionice -c3", "nohup", "nice -5"]) {
+			const c = `${w} rg --hidden FAKE`;
+			assert.ok(await crewRefused(c, d), c); // refused because `--hidden` reads the `.env`, which shows the command word was found
+			const ok = `${w} rg FAKE src`;
+			assert.equal((await gateWith(ok, crew, { rating: 0 }, d)).verdict, undefined, ok);
+		}
+	});
+});
+
+describe("#79 fix round 1, group 7: xargs and parallel that feed a content reader are unchecked (I3, I4)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-79g-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	const d = fixRepo(base, "r", { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n" }, ["src/a.ts", ".gitignore"]).d;
+	const FEEDS = ["ls -a | xargs grep FAKE", "fd -H . | xargs cat", "git ls-files -o | xargs cat", "ls | xargs -I{} cat {}", "ls | xargs -n1 head", "ls | xargs -0 rg FAKE", "echo x | xargs rg FAKE src", "ls | timeout 5 xargs cat", "ls | xargs git show",
+		"parallel rg --hidden ::: FAKE", "parallel -j1 rg --hidden ::: FAKE", "parallel --jobs 1 rg --hidden ::: FAKE", "parallel cat ::: .env", "ls | parallel grep FAKE", "parallel -j 2 cat :::: list"];
+	test("each is refused for crew and asked for a person", async () => {
+		for (const c of FEEDS) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block, true, c);
+		}
+	});
+	test("xargs and parallel that run no reader still run", async () => {
+		for (const c of ["ls | xargs echo", "ls | xargs -n1 mkdir -p", "parallel echo ::: a b"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
+	});
 });

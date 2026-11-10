@@ -477,15 +477,88 @@ function rgExcludesFile(): string | undefined {
 
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
-const CREDENTIAL_SAMPLES = [".env", ".env.local", ".envrc", ".npmrc"];
+
+/** The `!` lines of ignore file `text` as names: the last segment, escapes removed, and whether the line is for folders only (a trailing `/`). An unreadable file (undefined) counts as `!*`. */
+function negations(text: string | undefined): { name: string; dirOnly: boolean }[] {
+	return (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => {
+		const body = l.slice(1).trim();
+		return { name: (body.replace(/\/+$/, "").split("/").pop() ?? "").replace(/\\(.)/g, "$1"), dirOnly: body.endsWith("/") };
+	});
+}
+/** Names a credential file may have, for a glob to be tried against: its `isCredentialName` forms and the usual `.env.<x>` ones. */
+const CREDENTIAL_NAMES = [".env", ".env.local", ".envrc", ".npmrc", ".env.production", ".env.test", ".env.development", ".env.prod.local"];
+/** Whether glob `name` (escapes removed, braces expanded) can match a credential name: it starts with `.env` or `.npmrc` (`isCredentialName`; not a template such as `.env.example`), or a wildcard in it matches one of `CREDENTIAL_NAMES`. Too many braces: it can (fails closed). */
+function couldBeCredential(name: string): boolean {
+	return (expandBraces(name) ?? ["*"]).some((a) => (/^\.(env|npmrc)/i.test(a) && !ENV_TEMPLATES.has(a.toLowerCase())) || (/[*?[]/.test(a) && CREDENTIAL_NAMES.some((c) => globMatcher(a, true).test(c))));
+}
+/** Whether ignore file `text` has a `!` line that can let a credential file in (`couldBeCredential`); a folders-only line (`!dir/`) lets in no file; an unreadable file counts. */
+const letsInCredential = (text: string | undefined) => negations(text).some((n) => !n.dirOnly && couldBeCredential(n.name));
+
+/**
+ * For plain rg and ag (#75 item 1): the first ignore file below start folder `top` (not in `node_modules` or `.git`) with a `!` line that can let a
+ * credential file in (`letsInCredential`; `sub/.ignore` with `!.env` makes rg read a gitignored `sub/.env`). In a git repository the files come from
+ * git's listing, ignored ones too, and a folder git lists but does not ignore (a nested repository) is walked; else the folders are walked.
+ * A folder git hides as ignored (`sub/`) is walked too when a `!` line (`globs`: these of the files above the start, and the ones read here, a
+ * folders-only line too) can match its name, since rg enters it then and reads the ignore files in it; the walk repeats until no folder is added.
+ * Each read and each walked entry counts against `budget` (the #48 walk's); over it, `unchecked` (fails closed).
+ */
+function ignoreNegationBelow(cwd: string, top: string, fsr: RealPaths, budget: { left: number }, globs: string[]): string | undefined {
+	const files: string[] = [];
+	const listed = gitListing(fsr, top, true);
+	const open = new Set(listed ? gitListing(fsr, top, false) ?? [] : []);
+	const hidden: string[] = [];
+	const entered = new Set<string>();
+	const walk = (dirs: string[]): boolean => {
+		for (const dir of dirs) {
+			let ents: Dirent[];
+			try {
+				ents = readdirSync(dir, { withFileTypes: true });
+			} catch {
+				ents = []; // not a folder, gone or unreadable: rg lists nothing there either
+			}
+			if ((budget.left -= ents.length + 1) < 0) return false;
+			for (const e of ents) {
+				if (e.isDirectory() && !WALK_SKIP.has(e.name)) dirs.push(join(dir, e.name));
+				else if (!e.isDirectory() && IGNORE_FILES.has(e.name)) files.push(join(dir, e.name));
+			}
+		}
+		return true;
+	};
+	for (const rel of listed ?? []) {
+		const parts = rel.replace(/\/$/, "").split("/");
+		if (parts.some((x) => WALK_SKIP.has(x))) continue;
+		if (!rel.endsWith("/")) {
+			if (IGNORE_FILES.has(parts.at(-1) ?? "")) files.push(join(top, ...parts));
+		} else if (open.has(rel)) entered.add(join(top, ...parts));
+		else hidden.push(join(top, ...parts));
+	}
+	if (!listed) entered.add(top);
+	if (!walk([...entered])) return "unchecked";
+	for (let done = 0; ; ) {
+		for (; done < files.length; done++) {
+			if (--budget.left < 0) return "unchecked";
+			let text: string | undefined;
+			try {
+				text = readRegularFile(files[done]);
+			} catch {
+				text = undefined; // unreadable: it may let in anything (fails closed)
+			}
+			if (letsInCredential(text)) return `${reportedName(cwd, files[done], fsr)} (lets in a credential file)`;
+			globs.push(...negations(text).map((n) => n.name));
+		}
+		const next = hidden.filter((d) => !entered.has(d) && globs.some((g) => (expandBraces(g) ?? ["*"]).some((a) => globMatcher(a, true).test(basename(d)))));
+		if (!next.length) return undefined;
+		next.forEach((d) => entered.add(d));
+		if (!walk(next)) return "unchecked";
+	}
+}
 
 /**
  * For plain rg and ag (#48): an ignore file (`IGNORE_FILES`) in start folder `top`, or in a folder above it up to the git root (the first
- * with a `.git`, else `/`), whose `!` line may let in a credential file (its last segment matches `.env`, `.env.local`, `.envrc` or `.npmrc`:
- * `!.env`, `!*.env*`, `!/.npmrc`, `!*`); an unreadable one counts. A fixed number of reads, no walk: a negation deeper below the start is
- * not seen. `unchecked` past 64 folders up.
+ * with a `.git`, else `/`), whose `!` line may let in a credential file (`letsInCredential`: `!.env`, `!*.env*`, `!/.npmrc`, `!.env.production`, `!*`); an
+ * unreadable one counts. Every `!` name of these files is added to `globs` (`ignoreNegationBelow` reads the files below the start). `unchecked` past 64 folders up.
  */
-function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | undefined {
+function ignoreNegation(cwd: string, top: string, fsr: RealPaths, globs: string[] = []): string | undefined {
 	for (let dir = top, n = 0, above = false; n < 64; n++) {
 		const names = fsr.names(dir) ?? [];
 		// Above the git root rg still reads `.ignore` and `.rgignore` (review I5), not `.gitignore`.
@@ -496,8 +569,8 @@ function ignoreNegation(cwd: string, top: string, fsr: RealPaths): string | unde
 			} catch {
 				text = undefined; // unreadable: it may let in anything (fails closed)
 			}
-			const lets = (text ?? "!*").split(/\r?\n/).filter((l) => l.startsWith("!")).map((l) => l.slice(1).trim().replace(/\/$/, "").split("/").pop() ?? "");
-			if (lets.some((g) => CREDENTIAL_SAMPLES.some((c) => globMatcher(g, true).test(c)))) return `${reportedName(cwd, join(dir, f), fsr)} (lets in a credential file)`;
+			if (letsInCredential(text)) return `${reportedName(cwd, join(dir, f), fsr)} (lets in a credential file)`;
+			globs.push(...negations(text).map((x) => x.name));
 		}
 		const up = dirname(dir);
 		if (up === dir) return undefined;
@@ -614,7 +687,8 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 					continue;
 				}
 				if (ignores) {
-					const lets = ignoreNegation(cwd, top, fsr);
+					const globs: string[] = [];
+					const lets = ignoreNegation(cwd, top, fsr, globs) ?? ignoreNegationBelow(cwd, top, fsr, budget, globs);
 					if (lets) return lets;
 				}
 				// In a git repository, git lists the files: plain rg and ag read no ignored file. A reader that follows links is walked.
@@ -763,13 +837,14 @@ function gitWorkDir(cwd: string, words: string[], k: number, si: number): string
 /**
  * The revision words of a history reader as `fromLog` reads them (#66 item 1). A word that names a blob or a tree through a prefix
  * (`<rev>:<path>`, `<rev>^{tree}`) is read as that prefix's commit, when the prefix peels to one (`<prefix>^{commit}`); else, like a word that
- * names a blob or tree by itself (a hash, `<blob>^{blob}`, `<tag>^{}` of a blob), it must be listed by a ref, the reflog, a commit or the index
- * (`git rev-list --objects --all --reflog --indexed-objects`), else `stray` names it. A tag word must be listed too (its message prints; a listed
+ * names a blob or tree by itself (a hash, `<blob>^{blob}`, `<tag>^{}` of a blob), it must be held as a path by a commit of a ref or the reflog or by
+ * the index (`atPath`: a blob a ref names itself is not, #75), else `stray` names it; a tree read for its listing (`listsTrees`: `show`, `cat-file`) only
+ * has to be listed (`git rev-list --objects --all --reflog --indexed-objects`). A tag word must be listed too (its message prints; a listed
  * tag lists its target); one that peels to a commit is read as that history. Types come from one `git cat-file
  * --batch-check` (the word, its full peel, its prefix as a commit), the list from one `rev-list`, once per repository and tool call; undefined
  * when git fails or is over budget (fails closed).
  */
-function namedObjects(root: string, words: string[], fsr: RealPaths): { revs: string[]; stray?: string } | undefined {
+function namedObjects(root: string, words: string[], fsr: RealPaths, listsTrees = false): { revs: string[]; stray?: string } | undefined {
 	try {
 		fsr.count();
 		const prefix = (w: string) => /^((?:[^:{}]|\{[^{}]*\})+):(?!\/)/.exec(w)?.[1] ?? /^(.+?)\^\{[^{}]*\}$/.exec(w)?.[1];
@@ -787,16 +862,34 @@ function namedObjects(root: string, words: string[], fsr: RealPaths): { revs: st
 			listed ??= new Set(fsr.gitLists.get(`${root}\0objects`));
 			return listed.has(oid);
 		};
+		// The blobs and trees a commit's tree or the index holds as a path: a ref that names a blob or tree itself (`git tag t <blob>`) lists it too, but
+		// its path is unknown (#75 comment item 2). The commits come from one `rev-list`, their objects from a second one on stdin.
+		let pathListed: Set<string> | undefined;
+		const atPath = (oid: string) => {
+			if (!fsr.gitLists.has(`${root}\0pathobjects`)) {
+				fsr.count();
+				// A notes commit's tree holds any blob under a name of its own (`git notes add -C <blob>`), so notes are no path (#79 review I5).
+				const notes = gitIn(root, root, ["for-each-ref", "--format=%(refname)", "refs/notes/"]).split("\n").filter(Boolean);
+				const skip = new Set(notes.flatMap((n) => [...gitIn(root, root, ["rev-list", n], 30_000).split("\n"), ...gitIn(root, root, ["reflog", "show", "--format=%H", n], 30_000).split("\n")]));
+				const commits = gitIn(root, root, ["rev-list", "--all", "--reflog"], 30_000).split("\n").filter((c) => !skip.has(c)).join("\n");
+				fsr.gitLists.set(`${root}\0pathobjects`, gitIn(root, root, ["rev-list", "--objects", "--no-object-names", "--indexed-objects", "--stdin"], 30_000, commits).split("\n"));
+			}
+			pathListed ??= new Set(fsr.gitLists.get(`${root}\0pathobjects`));
+			return pathListed.has(oid);
+		};
 		words.forEach((w, i) => {
 			const [oid, type] = lines[3 * i].split(" ");
 			const peeledType = lines[3 * i + 1].split(" ")[1];
 			const pfx = prefix(w);
 			if (type === "blob" || type === "tree") {
 				if (pfx && lines[3 * i + 2].split(" ")[1] === "commit") return void revs.push(pfx);
-				if (!isListed(oid)) stray ??= `${w} (a ${type} that no ref, reflog, commit or the index lists)`;
+				// A tree's listing holds names only (`git show`, `cat-file`); any other reader prints the files in it.
+				if (type === "tree" && listsTrees ? !isListed(oid) : !atPath(oid)) stray ??= `${w} (a ${type} that no commit or the index lists as a path)`;
 			} else if (type === "tag") {
 				if (!isListed(oid)) stray ??= `${w} (a tag that no ref or reflog lists)`;
-				else if (peeledType === "commit") revs.push(w); // a listed tag's blob or tree target is listed with it
+				else if (peeledType === "commit") revs.push(w);
+				// A tag of a blob or tree names it by itself too (#75).
+				else if (peeledType === "tree" && listsTrees ? false : !atPath(lines[3 * i + 1].split(" ")[0])) stray ??= `${w} (a tag of a ${peeledType} that no commit or the index lists as a path)`;
 			} else revs.push(w);
 		});
 		return { revs, stray };
@@ -841,6 +934,14 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (sub === "archive" && args.some((a) => a.startsWith("--rem"))) return "unchecked"; // another repository's tree, which is not read here
 	const root = gitRoot(dir);
 	if (!root) return undefined; // no repository: git prints nothing
+	// `git archive --add-file <path>` (any unambiguous start of the option) packs a work-tree file: a credential file, or a link to one, is refused (#75 item 2).
+	if (sub === "archive") {
+		const added = args.flatMap((a, i) => (/^--a(d(d(-(f(i(le?)?)?)?)?)?)?(=|$)/.test(a) && "--add-file".startsWith(a.split("=")[0]) ? [a.includes("=") ? a.slice(a.indexOf("=") + 1) : args[i + 1] ?? ""] : []));
+		for (const p of added) {
+			const real = fsr.real(resolve(dir, p));
+			if ([p, real].some((x) => isCredentialName(x.replace(/\\/g, "/")) && !isEnvTemplate(dir, relative(dir, resolve(dir, p)).replace(/\\/g, "/"), real === resolve(dir, p)))) return p;
+		}
+	}
 	const files = trackedFiles(fsr, root);
 	if (!files) return "unchecked";
 	let ops = before.filter((a) => !a.startsWith("-") || a === "-");
@@ -853,7 +954,11 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (sub === "bundle") ops = ops.slice(2); // `bundle create <file> <revs>`
 	if (sub === "show" || sub === "cat-file") {
 		const blobs = ops.filter((o) => blobPath(o) !== undefined);
-		if (!unclear && blobs.length && blobs.length === ops.length) return undefined; // only blobs that are no credential file
+		// Only blobs that are no credential file; but a `<tree>:<path>` whose tree no commit holds can relabel a dangling `.env` blob (#79 review C5).
+		if (!unclear && blobs.length && blobs.length === ops.length) {
+			const named = namedObjects(root, blobs, fsr, true);
+			return named ? named.stray : "unchecked";
+		}
 		ops = ops.filter((o) => blobPath(o) === undefined);
 	}
 	// After a `cd` the words are read from another folder (#53 review R10), and an unclear object ignores them: no pathspec leaves anything out.
@@ -888,7 +993,7 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	const all = history ? fromLog(`${root}\0deleted`, ["--all", "--reflog"]) : [];
 	// A blob or tree word is part of a commit's tree (`FETCH_HEAD:dir`, `FETCH_HEAD^{tree}`: that commit's history counts), or a bare object no ref,
 	// reflog, commit or the index lists (a `.env` from `git hash-object -w`, a dangling commit's tree): refused (#66 item 1).
-	const objects = history && revs.length ? namedObjects(root, revs, fsr) : { revs: [] as string[], stray: undefined };
+	const objects = history && revs.length ? namedObjects(root, revs, fsr, sub === "show" || sub === "cat-file") : { revs: [] as string[], stray: undefined };
 	const beyond = history && revs.length && objects ? fromLog(`${root}\0named\0${objects.revs.join("\0")}`, [...objects.revs, "--not", "--all", "--reflog"]) : [];
 	if (objects?.stray) return objects.stray;
 	if (!all || !beyond || !objects || (history && args.some((a) => a === "--stdin" || a === "--alternate-refs"))) return "unchecked";
@@ -1711,14 +1816,18 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 			hits.add(`${w} (built from a variable, cannot be checked)`);
 			return;
 		}
-		if (!/[./\\]/.test(w)) return;
-		if (/[*?[]/.test(w)) {
+		const glob = /[*?[]/.test(w);
+		// A bare `*` names no path, unless the shell matches dotfiles (`bash -O dotglob -c 'cat *'`): then it reaches a `.env` (#75 review C3).
+		const bare = !/[./\\]/.test(w);
+		if (bare && !(glob && !fsr.skipDotfiles)) return;
+		if (glob) {
 			let matches: string[] = [];
 			try {
-				matches = crew ? globPaths(cwd, w, fsr) : globSync(w, { cwd });
+				matches = crew || !fsr.skipDotfiles ? globPaths(cwd, w, fsr) : globSync(w, { cwd });
 			} catch (e) {
-				// A crew glob with too many matches, or over the budget, cannot be checked: the gate turns this into an ask.
+				// A glob with too many matches, or over the budget, cannot be checked: the gate turns this into an ask.
 				if (crew) throw e;
+				if (bare) hits.add(`${w} (matches too many paths to check)`);
 				matches = [];
 			}
 			for (const m of matches.length ? matches : [w.replace(/[*?]/g, "x")]) {
@@ -1833,11 +1942,12 @@ const GH_WRITE_VERBS = new Set([
 	"transfer", "pin", "unpin", "develop", "archive", "unarchive", "rename", "sync", "fork", "set", "add", "remove",
 	"cancel", "rerun", "enable", "disable", "ready", "revert", "update-branch",
 ]);
-const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice"]);
+const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice", "timeout", "stdbuf", "ionice"]);
 /** A wrapper's options whose value is the next word. env's `-S` is not one: its value is the command line (isOutbound splits it). */
 const WRAPPER_VALUE_OPTS: Record<string, string[]> = {
-	env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n"], exec: ["-a"], time: ["-o", "-f", "--output", "--format"],
+	env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n", "--adjustment"], exec: ["-a"], time: ["-o", "-f", "--output", "--format"],
 	xargs: ["-I", "-n", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"],
+	timeout: ["-k", "-s", "--kill-after", "--signal"], stdbuf: ["-i", "-o", "-e", "--input", "--output", "--error"], ionice: ["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"],
 };
 /** Shell keywords and builtins that come before the real command word (`{ cd; }`, `if :; then cd; fi`, `builtin cd`). */
 const KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "case", "esac", "in", "builtin", "coproc", "time", "exec", "nohup", "env", "command", "function", "select", "[[", "]]"]);
@@ -1854,16 +1964,61 @@ function commandName(word: string): string {
 	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
 }
 
-/** Index of the real command word, skipping VAR=x assignments, wrappers like env/command and shell keywords. */
-function commandIndex(words: string[]): number {
+/** The options a wrapper is known to take (#79 review I1): long ones by exact name, and the letters a short one may start with. */
+const WRAPPER_OPTS: Record<string, { long: string[]; short: string }> = {
+	env: { long: ["--ignore-environment", "--null", "--debug", "--split-string"], short: "i0vuCS" }, sudo: { long: ["--non-interactive", "--stdin", "--login", "--shell", "--set-home", "--background", "--preserve-env"], short: "bEHikKnPSsBugCDpRrTtU" },
+	nice: { long: [], short: "n0123456789" }, exec: { long: [], short: "acl" }, time: { long: ["--portability", "--append", "--verbose", "--quiet"], short: "pavqof" }, command: { long: [], short: "pvV" }, nohup: { long: [], short: "" },
+	xargs: { long: ["--null", "--no-run-if-empty", "--verbose", "--interactive", "--open-tty", "--exit", "--show-limits", "--replace", "--eof"], short: "0rtpxoielInLPsdEa" }, timeout: { long: ["--foreground", "--preserve-status", "--verbose"], short: "ksv" },
+	stdbuf: { long: [], short: "ioe" }, ionice: { long: ["--ignore"], short: "cnpPut" },
+};
+
+/**
+ * Index of the real command word, skipping VAR=x assignments, wrappers like env/command and shell keywords. `unknown` is set when a wrapper
+ * has an option that is not in `WRAPPER_OPTS` (`nice --adj 5 rg`, `sudo --user x rg`): a value may be taken as the command, so the inner command
+ * is unchecked (#79 review I1). `wrappers` lists the wrappers passed.
+ */
+function walkWrappers(words: string[]): { index: number; unknown: boolean; wrappers: string[] } {
 	let i = 0;
 	let wrapper = "";
-	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")))) {
-		if (WRAPPERS.has(commandName(words[i]))) wrapper = commandName(words[i]);
-		else if (WRAPPER_VALUE_OPTS[wrapper]?.includes(words[i])) i++; // `env -u CREW_ROLE crew bench`: CREW_ROLE is no command
+	const wrappers: string[] = [];
+	let unknown = false;
+	let duration = false; // `timeout 5 cmd`: the first word that is no option is the duration, not the command (#72)
+	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")) || (duration && !words[i].startsWith("-")))) {
+		if (WRAPPERS.has(commandName(words[i]))) {
+			[wrapper, duration] = [commandName(words[i]), commandName(words[i]) === "timeout"];
+			wrappers.push(wrapper);
+		} else if (WRAPPER_VALUE_OPTS[wrapper]?.includes(words[i])) i++; // `env -u CREW_ROLE crew bench`: CREW_ROLE is no command
+		else if (duration && !words[i].startsWith("-")) duration = false;
+		else if (wrapper && words[i].startsWith("-") && words[i] !== "-" && words[i] !== "--") {
+			const opts = WRAPPER_OPTS[wrapper];
+			const long = words[i].startsWith("--");
+			const known = long ? [...(opts?.long ?? []), ...(WRAPPER_VALUE_OPTS[wrapper] ?? [])].includes(words[i].split("=")[0]) : (opts?.short ?? "").includes(words[i][1]);
+			if (opts && !known) unknown = true;
+		}
 		i++;
 	}
-	return i;
+	return { index: i, unknown, wrappers };
+}
+
+function commandIndex(words: string[]): number {
+	return walkWrappers(words).index;
+}
+
+const CONTENT_READERS = new Set(["cat", "type", "head", "tail", "od", "hexdump", "xxd", "sort", "grep", "egrep", "fgrep", "rg", "ag", "ack", "wc", "git", "less", "more", "nl", "tac", "strings", "sed", "awk", "cut", "paste", "diff", "cmp", "bat"]);
+
+/**
+ * Whether a simple command is `xargs` or `parallel` running a program that reads the files it is given (`ls -a | xargs grep FAKE`, `parallel rg
+ * --hidden ::: FAKE`): the files come from stdin or after `:::`, which is not read here, so the command is unchecked (#79 review I3, I4).
+ */
+export function feedsContentReader(words: string[]): boolean {
+	const { index, wrappers } = walkWrappers(words);
+	if (wrappers.includes("xargs")) return CONTENT_READERS.has(commandName(words[index] ?? ""));
+	return commandName(words[index] ?? "") === "parallel" && words.slice(index + 1).some((w) => CONTENT_READERS.has(commandName(w)));
+}
+
+/** Whether a simple command passes an option a wrapper is not known to take (`walkWrappers`). */
+export function hasUnknownWrapperOption(words: string[]): boolean {
+	return walkWrappers(words).unknown;
 }
 
 /** First non-option word after the command, skipping options that take a value. */
@@ -1986,8 +2141,13 @@ function shellScripts(words: string[]): string[] | undefined {
 			const eq = rest.find((w) => w.startsWith("--command="));
 			if (eq) out.push(eq.slice("--command=".length));
 			if (k >= 0) out.push(rest.slice(k + 1).find((w) => !w.startsWith("-")) ?? "");
-		} else if (name === "eval" || name === "watch") out.push(rest.filter((w) => !w.startsWith("-")).join(" "));
-		else if (name === "parallel" || name === "rush") out.push(rest.filter((w) => !w.startsWith("-")).join(" ")); // each job runs in a shell
+		} else if (name === "eval") out.push(rest.join(" ")); // every word is the command's: `eval rg --hidden x` keeps `--hidden` (#72)
+		else if (name === "watch" || name === "parallel" || name === "rush") {
+			// Leading options (and a value of watch's `-n`) are the program's own; the command after them keeps its options (#72). Each job runs in a shell.
+			let k = 0;
+			while (k < rest.length && rest[k].startsWith("-")) k += name === "watch" && /^(-n|--interval)$/.test(rest[k]) ? 2 : 1;
+			out.push(rest.slice(k).join(" "));
+		}
 		else if (name === "ssh") out.push(rest.join(" "));
 		else if (name === "pwsh" || name === "powershell") {
 			if (at(/^-e(c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i) >= 0) return undefined;
@@ -2033,6 +2193,30 @@ function shellScripts(words: string[]): string[] | undefined {
 			const opt = rest[k] ?? "";
 			const value = opt.replace(/^(-[A-Za-z]*S|--split-string=?)/, "");
 			if (k >= 0) out.push([value || (rest[k + 1] ?? ""), ...rest.slice(k + (value ? 1 : 2))].join(" "));
+		}
+	}
+	return out;
+}
+
+/**
+ * `segments` with the segments of each script a command runs (`shellScripts`: `bash -c`, `eval`, `env -S`, a git alias...) put right after it,
+ * nested scripts too, so every recursive-reader, history and glob check also reads the inner command (#72). Undefined when that cannot be
+ * done (fails closed): a script that cannot be read (PowerShell's `-EncodedCommand`), nesting past `MAX_OUTBOUND_DEPTH`, or an inner command
+ * word built by the shell (`$cmd`, a backtick). `texts` collects the text of every script found, for the path scans (#75 review C3).
+ */
+export function withNested(segments: string[][], depth = 0, texts: string[] = []): string[][] | undefined {
+	const out: string[][] = [];
+	for (const words of segments) {
+		out.push(words);
+		const scripts = shellScripts(words);
+		if (!scripts || (scripts.length && depth >= MAX_OUTBOUND_DEPTH)) return undefined;
+		for (const script of scripts) {
+			texts.push(script);
+			const inner = shellSegments(script, false);
+			if (inner.some((w) => /[$`]/.test(w[commandIndex(w)] ?? ""))) return undefined;
+			const nested = withNested(inner, depth + 1, texts);
+			if (!nested) return undefined;
+			out.push(...nested);
 		}
 	}
 	return out;
@@ -2222,14 +2406,23 @@ function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
 
 /**
  * Whether bash expands `*` and `?` in `command` without dotfiles (its default): no `dotglob`, `GLOBIGNORE`, `shopt`, `-O`, `BASHOPTS`, `SHELLOPTS`, no
- * `source`, `eval` or `.` that may set one, and none set in the environment (`BASH_ENV` runs a file). Set `RealPaths.skipDotfiles` from it (#66).
+ * `source`, `eval` or `.` that may set one, nothing that sets a variable from data (`read`, `mapfile`, `let`, arithmetic, subscripts, `${x:..}`, `declare -i`), no other shell started in it (`zsh -c 'cat *(D)'`, `setopt`, `globdots`), and none set in the
+ * environment (`BASH_ENV` runs a file). Set `RealPaths.skipDotfiles` from it (#66). `shell`: Pi's settings (`piShells`); the rule holds only when
+ * `shellPath` is bash (or unset, Pi's default) and `shellCommandPrefix`, run before every command, passes the same rule; null (a settings
+ * file that cannot be read) never holds (#75 item 3).
  */
-export const bashSkipsDotfiles = (command: string) => {
+export const bashSkipsDotfiles = (command: string, shell: { shellPath?: string; shellCommandPrefix?: string } | null = {}): boolean => {
+	if (!shell || (shell.shellPath && commandName(shell.shellPath) !== "bash") || (shell.shellCommandPrefix && !bashSkipsDotfiles(shell.shellCommandPrefix))) return false;
 	// Quotes and backslashes go first: `GLOB''IGNORE` and `dot\glob` are the names bash reads (#66 review C2).
 	const bare = command.replace(/['"\\]/g, "");
 	// A builtin that sets a variable from a quoted or expanded word (`export "$n"=x`, `printf -v "$n" x`) may set an off-switch: unsure, so dotfiles stay in.
 	const setsUnseen = command.split(/[;&|\n(]/).some((seg) => /(^|\s)(declare|export|typeset|local|readonly|printf\s+-v|read|mapfile|readarray|let)(\s|$)/.test(seg.replace(/['"\\]/g, "")) && /[$'"`\\]/.test(seg));
-	return !setsUnseen && !/dotglob|globignore|shopt|bashopts|shellopts/i.test(bare) && !/(^|[\s;&|(])-O/.test(bare)
+	// Anything that can set a variable from data or by indirection may set an off-switch under a name the gate cannot read: `read v < f; (( v ))`
+	// evaluates the file's text as an assignment, as do `a[v]=0`, `[[ v -eq 0 ]]`, `${y:v}`, `$[v]`, `declare -i`, `let` and a nameref (#79 review C4).
+	// So the rule holds only when none of these forms is in the command, not when a list of known ones is absent.
+	const dataSets = /\(\(|\$\[|\[\[|\$\{|\w\[|(^|[\s;&|(])(read|mapfile|readarray|let)(\s|$)|(^|[\s;&|(])(declare|typeset|local)\s+-\w*[in]/.test(bare);
+	return !setsUnseen && !dataSets && !/dotglob|globignore|shopt|bashopts|shellopts|setopt|globdots/i.test(bare) && !/(^|[\s;&|(])-O/.test(bare) && !/(^|[\s;&|(])set\s+[-+]o/.test(bare)
+		&& !/(^|[\s;&|(])(zsh|ksh|fish|csh|tcsh|pwsh|powershell)(\s|$)/i.test(bare)
 		&& !/(^|[\s;&|(])(source|eval)(\s|$)|(^|[;&|(])\s*\.\s/.test(bare) && !process.env.GLOBIGNORE && !process.env.BASH_ENV && !process.env.BASHOPTS && !process.env.SHELLOPTS;
 };
 
@@ -3091,6 +3284,22 @@ function globLetsInSkipped(globs: { glob: string; ignoreCase: boolean }[]): stri
  * C5), or that reads the `.git` folders below its start (`gitDirWalkStarts`, review R4) when a git config file there holds one: of every
  * repository at any depth, submodule configs under `.git/modules/` too (`gitConfigsBelow`, #55). Over a budget, a hit (fails closed).
  */
+/**
+ * Whether a git command can label a blob it names as a path of its own (#79 review I5): `mktree`, `read-tree`, `fast-import`, `update-index
+ * --cacheinfo|--index-info`, `notes add -C|-c`, `hash-object -w`. A dangling `.env` blob so labelled counts as held at that path, and a read
+ * of it passes the object checks, so the gate refuses these for crew and asks a person.
+ */
+export function relabelsObjects(words: string[]): boolean {
+	const ci = commandIndex(words);
+	if (commandName(words[ci] ?? "") !== "git") return false;
+	const gi = subcommand(words, ci + 1, GIT_VALUE_OPTS);
+	const [sub, args] = [words[gi], words.slice(gi + 1)];
+	if (sub === "mktree" || sub === "read-tree" || sub === "fast-import") return true;
+	if (sub === "update-index") return args.some((a) => /^--(ca|index-i)/.test(a));
+	if (sub === "notes") return args.some((a) => /^-[A-Za-z]*[Cc]|^--re(u|e)/.test(a));
+	return sub === "hash-object" && args.some((a) => /^-[A-Za-z]*w|^--w/.test(a));
+}
+
 export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths()): string | undefined {
 	try {
 		const home = homedir();
