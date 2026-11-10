@@ -2841,6 +2841,25 @@ function withSubmodules(dir: string, fsr: RealPaths): string[] | undefined {
 }
 
 /**
+ * The first `WALK_SKIP` folder name that a positive rg glob lets in (#68): the walk never lists `node_modules` or `.git`, so a glob that can
+ * match one reads there unchecked. In order, the last glob that matches a name decides (rg's rule); a positive glob with `/` counts by its last
+ * segment (`src/**` matches any name), braces expanded. A `!` glob leaves a name out only as a bare name, `**\/name` or `name/**` (one
+ * with a path may leave out only some folders of that name). A glob with `\` or too many braces may match anything.
+ */
+function globLetsInSkipped(globs: string[]): string | undefined {
+	return [...WALK_SKIP].find((name) => {
+		let walked = false;
+		for (const g of globs) {
+			const neg = g.startsWith("!");
+			const alts = g.includes("\\") ? undefined : expandBraces((neg ? g.slice(1) : g).replace(/\/+$/, ""));
+			if (!alts) walked ||= !neg; // may match anything: a `!` one is not counted (fails closed)
+			else if (alts.some((a) => globMatcher(neg ? a.replace(/^\*\*\//, "").replace(/\/\*\*$/, "") : (a.split("/").pop() ?? ""), true).test(name))) walked = !neg;
+		}
+		return walked;
+	});
+}
+
+/**
  * A word of simple command `words` (after the command word, globs expanded, `~`/`$HOME` read as the home folder, through links) that names a
  * git config file whose URLs hold a token (`configHoldsUserinfo` on that file), or a recursive read that starts inside a `.git` (#53 review
  * C5), or that reads the `.git` folders below its start (`gitDirWalkStarts`, review R4) when a git config file there holds one: of every
@@ -2860,6 +2879,8 @@ export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths
 			}
 		}
 		const reader = words.slice(commandIndex(words));
+		const letIn = commandName(reader[0] ?? "") === "rg" ? globLetsInSkipped(searchArgs(reader, "rg").opts.filter(([n]) => ["-g", "--glob", "--iglob"].includes(n)).map(([, v]) => v)) : undefined;
+		if (letIn) return `${letIn} (a glob that lets rg into a folder the gate does not walk)`;
 		const walked = new Set(gitDirWalkStarts(reader));
 		const follow = !!recursiveStarts(reader)?.follow;
 		const budget = { left: WALK_ENTRIES };
@@ -3035,7 +3056,7 @@ function formReadsCredential(cwd: string, tool: string, input: Record<string, un
 		if (hit) return hit;
 	}
 	const glob = typeof input.glob === "string" ? ["--glob", input.glob] : [];
-	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", "-e", "x", "--", form] : ["read", form], fsr);
+	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", ...glob, "-e", "x", "--", form] : ["read", form], fsr);
 	if (config || !crew || tool !== "grep") return config;
 	return recursiveCredentialRead(cwd, ["rg", "--hidden", "--no-config", ...glob, "-e", String(input.pattern ?? ""), "--", form], fsr, undefined, false, true);
 }

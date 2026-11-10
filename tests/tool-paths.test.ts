@@ -249,3 +249,51 @@ describe("#70: a read tool through a link: the link's real target is checked for
 		assert.ok(await runs(grep({ pattern: "x", path: "src" }), d));
 	});
 });
+
+describe("#68: a positive rg glob that can match node_modules or .git", () => {
+	const d = project("p68");
+	git(d, "init", "-q");
+	put(d, ".gitignore", "node_modules/\n.env\n");
+	put(d, "src/a.ts", "FAKE\n");
+	put(d, "node_modules/pkg/.env");
+	git(d, "add", ".gitignore", "src/a.ts");
+	git(d, "commit", "-qm", "one");
+	// The same with a gitignored .env in the project: a positive glob would read it, so only plain readers run there.
+	const ignored = project("p68-ignored");
+	git(ignored, "init", "-q");
+	put(ignored, ".gitignore", ".env\n");
+	put(ignored, ".env");
+	put(ignored, "src/a.ts", "FAKE\n");
+	git(ignored, "add", ".gitignore", "src/a.ts");
+	git(ignored, "commit", "-qm", "one");
+
+	const refusedGlobs = ["-g '*'", "-g 'n*'", "-g '.*'", "-g '{node_modules,x}'", "--glob '*'", "--glob=*", "--iglob 'N*'", "-g'*'", "-g '!x' -g '*'", "-g '*' -g '!src'", "-g 'src/**'", "-g '**'", "-g 'node_modules'", "-g 'node_modules/'", "-g '*.ts' -g '*'", "--hidden -g '*'", "-g '!node_modules' -g '*'", "-g '*' -g '!src/node_modules' -g '!.git'", "-g '*' -g '!node_modules' -g '!src/.git'", "-g '{n*,.git}'", "-g 'app/*'", "-g 'a\\b' ", "-g '.g[i]t'"];
+	test("rg with such a glob is asked about (person) and refused (crew)", async () => {
+		for (const g of refusedGlobs) await both(bash(`rg ${g} FAKE`), d, g);
+		await both(bash("rg -g '*' FAKE src"), d, "with a start");
+	});
+	test("Pi's grep tool with such a glob", async () => {
+		for (const glob of ["*", "n*", ".*", "{node_modules,x}", "**", "src/**"]) await both(grep({ pattern: "FAKE", glob }), d, glob);
+		await both(grep({ pattern: "FAKE", glob: "*", path: "src" }), d, "with a path");
+	});
+	test("globs that cannot reach those folders run: *.ts, src/*.ts, negatives, the last match wins", async () => {
+		for (const g of ["-g '*.ts'", "-g 'src/*.ts'", "-g '**/*.ts'", "-g '!node_modules'", "-g '*' -g '!node_modules' -g '!.git'", "-g '*.ts' -g '!*.min.js'", "-g '*' -g '!**/node_modules' -g '!.git/'", "-g '*' -g '!node_modules/**' -g '!.git/**'", "-g '{*.ts,*.tsx}'"]) {
+			assert.ok(await runs(bash(`rg ${g} FAKE`), d), g);
+		}
+		for (const glob of ["*.ts", "src/*.ts", "**/*.ts"]) assert.ok(await runs(grep({ pattern: "FAKE", glob }), d), glob);
+	});
+	test("regression: these still run", async () => {
+		const ro = async (c: string) => assert.deepEqual([(await decide(bash(c), d, {}, "No")).verdict, (await decide(bash(c), d, crewEnv)).verdict], [undefined, undefined], c);
+		for (const c of ["git diff -- src", "grep -rn foo src", "rg --hidden FAKE", "rg FAKE", "rg -n FAKE src", "git status"]) await ro(c);
+		for (const tool of [read("src/a.ts"), grep({ pattern: "FAKE" }), grep({ pattern: "FAKE", path: "src" }), grep({ pattern: "FAKE", path: "src/a.ts" })]) assert.ok(await runs(tool, d), JSON.stringify(tool));
+		// A gitignored .env: rg --hidden and Pi's grep skip it, so they run; a positive glob reads it, so it is refused.
+		for (const c of ["rg --hidden FAKE", "rg FAKE", "git diff -- src", "grep -rn foo src"]) assert.deepEqual([(await decide(bash(c), ignored, {}, "No")).verdict, (await decide(bash(c), ignored, crewEnv)).verdict], [undefined, undefined], c);
+		assert.ok(await runs(grep({ pattern: "FAKE" }), ignored));
+		await both(bash("rg -g '*' FAKE"), ignored, "a glob over a gitignored .env");
+	});
+	test("regression: skills load from outside the project with Pi's read and grep", async () => {
+		const skill = join(base, "skills", "demo", "SKILL.md");
+		put(base, "skills/demo/SKILL.md", "---\nname: demo\n---\n");
+		for (const tool of [read(skill), grep({ pattern: "name", path: join(base, "skills") }), grep({ pattern: "name", path: skill })]) assert.ok(await runs(tool, d), JSON.stringify(tool));
+	});
+});
