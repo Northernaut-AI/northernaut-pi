@@ -1048,4 +1048,59 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		}
 		assert.equal(isReadOnly("cat .git/config", plain, true), true);
 	});
+	test("#55 item 1: a recursive read from a folder above repositories reads every .git below it: a token URL at any depth counts; plain URLs run", async () => {
+		const parent = join(base, "parent");
+		const a = repo("a", { "x.ts": "url\n" }, ["x.ts"], parent);
+		git(a, "config", "remote.origin.url", "https://example.invalid/a.git");
+		const b = repo("deep/b", { "y.ts": "url\n" }, ["y.ts"], parent);
+		git(b, "config", "remote.origin.url", "https://FAKE@example.invalid/b.git");
+		const tool = grepTool({ pattern: "url", path: ".." });
+		for (const [c, cwd] of [["grep -rn url .", parent], ["grep -rn url ..", a], ["grep -rn url */", parent], ["rg --hidden url", parent], ["find . -type f -exec cat {} +", parent]] as [string, string][]) {
+			assert.equal(isReadOnly(c, cwd, true), false, c);
+			assert.ok(await asPerson(c, cwd), c);
+			assert.ok(await crewRefused(c, cwd), c);
+		}
+		assert.ok(await asPerson("", a, tool));
+		assert.ok(await crewRefused("", a, tool));
+		// The .git folders are not read, or hold plain URLs only.
+		for (const [c, cwd] of [["grep -rn --exclude-dir=.git url .", parent], ["rg url", parent], ["grep -rn url .", a]] as [string, string][]) assert.ok(await ranNoCheck(c, crew, cwd), c);
+		for (const c of ["grep -rn --exclude-dir=.git url ..", "rg url .."]) assert.ok(await ranNoCheck(c, {}, a), c);
+		assert.deepEqual(await gateWith("", crew, { tool: grepTool({ pattern: "url", path: "." }) }, a), { verdict: undefined, asked: [] });
+		// Over the resolver's budget the search cannot finish: not read-only (fails closed).
+		assert.equal(isReadOnly("grep -rn url ..", a, true, process.platform, new RealPaths(2)), false);
+	});
+	test("#55 item 1: a nested clone inside the project counts, untracked or ignored", async () => {
+		for (const ignore of ["", "vendor/\n"]) {
+			const d = repo(`nested${ignore ? "-ignored" : ""}`, { ".gitignore": ignore, "src/a.ts": "url\n" }, [".gitignore", "src/a.ts"]);
+			const x = repo("vendor/x", { "z.ts": "url\n" }, ["z.ts"], d);
+			git(x, "config", "remote.origin.url", "https://u:FAKE@example.invalid/x.git");
+			assert.ok(await crewRefused("grep -rn url .", d), ignore);
+			assert.ok(await asPerson("grep -rn url .", d), ignore);
+			assert.ok(await ranNoCheck("grep -rn url src", crew, d), ignore);
+		}
+	});
+	test("#55 item 2: submodule configs under .git/modules (and an embedded submodule .git) count for a recursive read and a config read", async () => {
+		const src = repo("libsrc", { "l.ts": "x\n" }, ["l.ts"]);
+		const sup = repo("super", { "a.ts": "url\n" }, ["a.ts"]);
+		git(sup, "submodule", "add", "-q", src, "lib");
+		git(join(sup, "lib"), "config", "remote.origin.url", "https://FAKE@example.invalid/lib.git"); // writes .git/modules/lib/config
+		const emb = repo("embedded", { "a.ts": "url\n" }, ["a.ts"]);
+		const inner = repo("inner", { "i.ts": "x\n" }, ["i.ts"], emb);
+		git(inner, "config", "remote.origin.url", "https://FAKE@example.invalid/inner.git");
+		git(emb, "add", "inner"); // a gitlink whose .git folder stays in the work tree
+		git(emb, "commit", "-qm", "inner");
+		for (const d of [sup, emb]) {
+			for (const c of ["grep -rn url .", "rg --hidden url"]) {
+				assert.ok(await crewRefused(c, d), `${d}: ${c}`);
+				assert.ok(await asPerson(c, d), `${d}: ${c}`);
+			}
+			assert.ok(await crewRefused("", d, grepTool({ pattern: "url", path: "." })), d);
+			assert.ok(await ranNoCheck("grep -rn --exclude-dir=.git url .", crew, d), d);
+		}
+		for (const c of ["cat .git/modules/lib/config", "grep -n url .git/modules/lib/config"]) {
+			assert.ok(await asPerson(c, sup), c);
+			assert.ok(await crewRefused(c, sup), c);
+		}
+		assert.ok(await crewRefused("", sup, { toolName: "read", input: { path: ".git/modules/lib/config" } }));
+	});
 });

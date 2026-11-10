@@ -287,7 +287,7 @@ export const WALK_ENTRIES = 50_000;
 /**
  * The files git lists below folder `top`, paths from `top`: not ignored (tracked, and untracked not ignored), and with `ignored` also the
  * ignored ones, an ignored folder as `dir/` (walked by the caller). `node_modules` is left out. A submodule (a gitlink, mode 160000) is
- * listed the same way from its own work tree, to 4 levels, else given as `dir/` to walk. The repository is the first folder up from `top`
+ * listed the same way from its own work tree, to 4 levels, else given as `dir/` to walk, and its own `.git` is listed (#55). The repository is the first folder up from `top`
  * with a `.git`; git gets it as `--git-dir` and `--work-tree`, with `GIT_DIR` and `GIT_WORK_TREE` removed, so a worker's `core.worktree`
  * cannot point the listing elsewhere, and `rev-parse --show-toplevel` must give that folder back. Undefined outside a git repository, on a
  * mismatch, or when git fails or runs over 5 s. git runs with `core.fsmonitor=false` and no hooks: `.git/config` runs no program here.
@@ -302,7 +302,7 @@ function gitFiles(top: string, ignored: boolean, depth = 0, tracked = false): st
 		for (const entry of list(["--cached", "--stage"])) {
 			const [meta, path = ""] = entry.split("\t");
 			if (!meta.startsWith("160000 ")) out.push(path);
-			else out.push(...(depth < 4 ? gitFiles(join(top, path), ignored, depth + 1, tracked)?.map((x) => `${path}/${x}`) ?? [`${path}/`] : [`${path}/`]));
+			else out.push(`${path}/.git`, ...(depth < 4 ? gitFiles(join(top, path), ignored, depth + 1, tracked)?.map((x) => `${path}/${x}`) ?? [`${path}/`] : [`${path}/`]));
 		}
 		if (tracked) return out;
 		return [...out, ...list(["--others", "--exclude-standard"]), ...(ignored ? list(["--others", "--ignored", "--exclude-standard", "--directory"]) : [])];
@@ -513,9 +513,9 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 					if (lets) return lets;
 				}
 				// In a git repository, git lists the files: plain rg and ag read no ignored file. A reader that follows links is walked.
-				const listed = follow ? undefined : gitFiles(top, !ignores);
+				const listed = follow ? undefined : gitListing(fsr, top, !ignores);
 				// `rgIgnores`: the full listing; a git-ignored file (not in the not-ignored listing) is left out only when rg surely skips it too.
-				const open = rgIgnores && listed ? new Set(gitFiles(top, false) ?? []) : undefined;
+				const open = rgIgnores && listed ? new Set(gitListing(fsr, top, false) ?? []) : undefined;
 				const root = open?.size ? gitRoot(top) : undefined;
 				const skipped = (rel: string, abs: string) => !!open && !!root && !open.has(rel) && rgSkipsIgnored(root, abs, fsr);
 				const queue: string[] = [];
@@ -1037,7 +1037,8 @@ export class RealPaths {
 		return list && [...list.byName.values()];
 	}
 
-	private count(): void {
+	/** One more file-system or git call; over the budget it throws. */
+	count(): void {
 		if (++this.calls > this.budget) throw new Error(`too large to check: more than ${this.budget} file-system calls`);
 	}
 
@@ -2550,10 +2551,78 @@ function gitDirWalkStarts(words: string[]): string[] {
 }
 
 /**
+ * The git config files a recursive read from folder `top` reads (#55): of every `.git` folder or bare repository at any depth below `top`
+ * but in `node_modules`, its `config` and each `modules/**\/config` (submodules, nested too). In a git repository git lists what may hold
+ * one (`gitFiles`: a nested repository or an ignored folder as `dir/`, walked; a submodule's own `.git`; an untracked bare repository's
+ * `config`); outside one, or for a reader that follows links, a readdir walk. Listings count against `budget` (entries, as the #48 walk)
+ * and each git listing against the resolver's budget; over either it throws (fails closed).
+ */
+function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: { left: number }): string[] {
+	const configs = new Set<string>();
+	const list = (dir: string): Dirent[] => {
+		let ents: Dirent[];
+		try {
+			ents = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			ents = []; // not a folder, gone or unreadable: the reader reads nothing there either
+		}
+		if ((budget.left -= ents.length + 1) < 0) throw new Error("too large to check");
+		return ents;
+	};
+	// A git folder's own config, then its `modules/` (a module name may hold `/`, so a folder that is no git folder is walked).
+	const addGitDir = (g: string) => {
+		for (const queue = [g]; queue.length; ) {
+			const d = queue.shift()!;
+			const repo = isGitDir(d);
+			if (repo) configs.add(join(d, "config"));
+			const at = repo ? join(d, "modules") : d;
+			for (const e of list(at)) if (e.isDirectory()) queue.push(join(at, e.name));
+		}
+	};
+	const seen = new Set<string>();
+	for (const queue = [top]; queue.length; ) {
+		const dir = queue.shift()!;
+		if (seen.has(dir)) continue;
+		seen.add(dir);
+		if (isGitDir(dir)) {
+			addGitDir(dir); // a bare repository
+			continue;
+		}
+		const dotGit = join(dir, ".git");
+		if (follow ? isGitDir(dotGit) : lstatSafe(dotGit)?.isDirectory()) addGitDir(dotGit);
+		const useGit = !follow && (dir === top || existsSync(dotGit));
+		if (useGit) fsr.count();
+		const listed = useGit ? gitListing(fsr, dir, true) : undefined;
+		for (const rel of listed ?? []) {
+			const parts = rel.replace(/\/$/, "").split("/");
+			if (parts.includes("node_modules")) continue;
+			const abs = join(dir, ...parts);
+			if (rel.endsWith("/")) queue.push(abs); // a nested repository or an ignored folder
+			else if (parts.at(-1) === ".git" && lstatSafe(abs)?.isDirectory()) addGitDir(abs); // a submodule's own .git folder
+			else if (parts.at(-1) === "config" && isGitDir(dirname(abs))) configs.add(abs); // an untracked bare repository
+		}
+		if (listed) continue;
+		for (const e of list(dir)) {
+			if (e.name === "node_modules" || e.name === ".git") continue;
+			if (e.isDirectory()) queue.push(join(dir, e.name));
+			else if (follow && e.isSymbolicLink()) queue.push(fsr.real(join(dir, e.name)));
+		}
+	}
+	return [...configs];
+}
+
+/** `gitFiles` once per folder and kind for each tool call (`fsr.gitLists`), shared by the #48 search and the #55 config search. */
+function gitListing(fsr: RealPaths, top: string, ignored: boolean): string[] | undefined {
+	const key = `${top}\0${ignored}`;
+	if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, gitFiles(top, ignored));
+	return fsr.gitLists.get(key);
+}
+
+/**
  * A word of simple command `words` (after the command word, globs expanded, `~`/`$HOME` read as the home folder, through links) that names a
  * git config file whose URLs hold a token (`configHoldsUserinfo` on that file), or a recursive read that starts inside a `.git` (#53 review
- * C5), or that starts in a repository whose `.git/config` (or bare `config`) holds one and reads the `.git` folder (`gitDirWalkStarts`, review R4):
- * one config read per start. A repository further below the start is not looked for.
+ * C5), or that reads the `.git` folders below its start (`gitDirWalkStarts`, review R4) when a git config file there holds one: of every
+ * repository at any depth, submodule configs under `.git/modules/` too (`gitConfigsBelow`, #55). Over a budget, a hit (fails closed).
  */
 export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths()): string | undefined {
 	try {
@@ -2567,11 +2636,18 @@ export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths
 		}
 		const reader = words.slice(commandIndex(words));
 		const walked = new Set(gitDirWalkStarts(reader));
+		const follow = !!recursiveStarts(reader)?.follow;
+		const budget = { left: WALK_ENTRIES };
 		for (const v of new Set([...(recursiveStarts(reader)?.starts ?? []), ...walked])) {
-			const real = fsr.real(resolve(cwd, piPath(v.replace(HOME_WORD, () => home))));
-			if (/(^|\/)\.git(\/|$)/i.test(real.replace(/\\/g, "/"))) return `${v} (a recursive read inside .git)`;
-			const config = isGitDir(join(real, ".git")) ? join(real, ".git", "config") : isGitDir(real) ? join(real, "config") : undefined;
-			if (walked.has(v) && config && configHoldsUserinfo(real, config)) return `${v} (a recursive read of a .git folder whose URLs hold a token)`;
+			for (const p of walked.has(v) && GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
+				const real = fsr.real(resolve(cwd, piPath(p.replace(HOME_WORD, () => home))));
+				if (/(^|\/)\.git(\/|$)/i.test(real.replace(/\\/g, "/"))) return `${v} (a recursive read inside .git)`;
+				if (!walked.has(v)) continue;
+				for (const config of gitConfigsBelow(real, follow, fsr, budget)) {
+					fsr.count();
+					if (configHoldsUserinfo(real, config)) return `${v} (a recursive read of a .git folder whose URLs hold a token)`;
+				}
+			}
 		}
 	} catch {
 		return `${words.slice(1).join(" ")} (too large to check)`;
