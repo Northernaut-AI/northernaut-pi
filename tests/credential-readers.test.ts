@@ -2002,4 +2002,31 @@ describe("rarer gate gaps (#65, #66)", () => {
 		writeFileSync(join(u, "v", ".git"), "gitdir: ../.git\n");
 		assert.equal(gitConfigReads(u, shellWords("grep -rn foo v")), undefined);
 	}));
+	test("#66 item 6: a word below the home folder is resolved: a link to ~/.ssh in the home folder, or a part that may be an 8.3 name, names a credential file", { skip: !links && "symlinks need admin rights on Windows" }, () => withHome(async () => {
+		const h = join(base, "p66-home");
+		mkdirSync(join(h, ".ssh"), { recursive: true });
+		mkdirSync(join(h, "other"));
+		mkdirSync(join(h, "proj"));
+		for (const f of [".ssh/id_rsa", ".ssh/known_hosts", "other/notes.txt", "proj/package.json"]) writeFileSync(join(h, f), "FAKE\n");
+		symlinkSync(join(h, ".ssh"), join(h, "k"));
+		symlinkSync(join(h, "other"), join(h, "k2"));
+		symlinkSync(join(h, ".ssh"), join(h, "SSH~1")); // stands for Windows' 8.3 name of .ssh
+		const alias = join(base, "p66-home-alias"); // another spelling of the home folder, so the word is not below it as written
+		symlinkSync(h, alias);
+		const d = join(base, "p66-home-cwd");
+		mkdirSync(d);
+		await withHome(async () => {
+			for (const c of ["cat ~/k/id_rsa", "cat $HOME/k/id_rsa", `cat ${h}/k/id_rsa`, `cat ${alias}/SSH~1/id_rsa`, `cat ${h}/SSH~1/id_rsa`, "head -1 ~/k/id_rsa", `cd ${h} && cat k/id_rsa`]) {
+				assert.notDeepEqual(homeCredentialPaths(c, d), [], c);
+				assert.ok(await asPerson(c, d), c);
+			}
+			// Not a credential file: other words below the home folder, a link to another folder, known_hosts, a plain file in the project below it.
+			for (const c of ["cat ~/other/notes.txt", "cat ~/k2/notes.txt", "cat ~/k/known_hosts", `cat ${alias}/other/notes.txt`, `cat ${alias}/k2/notes.txt`, "ls ~/k", "cat ~/nothing", "echo ~/k/id_rsa"]) {
+				assert.deepEqual(homeCredentialPaths(c, d), [], c);
+			}
+			// A project below the home folder: its own words are not resolved again (`readerLinkHits` reads their links), words outside it are.
+			assert.deepEqual(homeCredentialPaths("cat package.json", join(h, "proj")), []);
+			assert.notDeepEqual(homeCredentialPaths("cat ../k/id_rsa", join(h, "proj")), []);
+		}, h);
+	}));
 });

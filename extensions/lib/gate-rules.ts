@@ -3106,9 +3106,10 @@ const HOME_WORD = /^(~[^/\\]*|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:(USERPROFILE
 /**
  * Whether path `p` names a credential file in the home folder (`HOME_CREDENTIALS`, #53), in any case: `HOME_WORD` read as the home folder
  * (unless `expand` is false, for a quoted word), relative to `cwd` (without it, only an absolute path), a glob that may match one (also an
- * absolute glob above the home folder, `/home/*\/.netrc`), and with `folder` a folder above one (a recursive read's start, a folder tool).
+ * absolute glob above the home folder, `/home/*\/.netrc`), and with `folder` a folder above one (a recursive read's start, a folder tool). A word below the
+ * home folder is resolved through its links (#66 item 6), except one inside the project (`inProjectIsPlain`: `cwd` is the project, whose links `readerLinkHits` reads).
  */
-export function isHomeCredentialPath(cwd: string | undefined, p: string, folder = false, expand = true): boolean {
+export function isHomeCredentialPath(cwd: string | undefined, p: string, folder = false, expand = true, inProjectIsPlain = false): boolean {
 	const home = homedir();
 	// `~name/` is another user's home, read as ours: with `..` after it, or ending in a credential file, it counts anyway (#53 review R8).
 	const other = expand ? /^~[^/\\]+[/\\](.*)$/.exec(p)?.[1].replace(/\\/g, "/").toLowerCase() : undefined;
@@ -3118,11 +3119,13 @@ export function isHomeCredentialPath(cwd: string | undefined, p: string, folder 
 	const abs = resolve(cwd ?? "/", v);
 	// Also as the OS names the part before the first glob, against the home folder so named (`canonicalPath`): a link, or on Windows an
 	// 8.3 name (`C:\Users\FURKAN~1`) where homedir() gives the long one (#64).
-	// Only for a word that may name one (a glob, a folder, a credential file's name or folder): resolving costs file-system calls.
+	// Only for a word that may name one (a glob, a folder, a credential file's name or folder, a word below the home folder but outside the
+	// project, whose links `readerLinkHits` does not see: `~/k` -> `~/.ssh`, or a part that may be an 8.3 name `SSH~1`, #66 item 6): resolving costs file-system calls.
 	const segs = abs.split(/[\\/]/);
 	const k = segs.findIndex((x) => GLOB_CHARS.test(x));
 	if (homeCredentialMatch(home, abs, folder)) return true;
-	if (!folder && k < 0 && !segs.some((x) => HOME_CREDENTIAL_PARTS.has(x.toLowerCase()))) return false;
+	const maybeLinked = segs.some((x) => /~\d/.test(x)) || (isUnder(abs, home) && !(inProjectIsPlain && cwd !== undefined && isUnder(abs, cwd)));
+	if (!folder && k < 0 && !maybeLinked && !segs.some((x) => HOME_CREDENTIAL_PARTS.has(x.toLowerCase()))) return false;
 	const real = k < 0 ? canonicalPath(abs) : `${canonicalPath(`${segs.slice(0, k).join("/")}/`)}/${segs.slice(k).join("/")}`;
 	return homeCredentialMatch(canonicalPath(home), real, folder);
 }
@@ -3170,7 +3173,7 @@ export function homeCredentialPaths(command: string, cwd?: string): string[] {
 				// `-m`/`-t` give a message or title only to git and gh: `cat -t ~/.netrc` prints the file (#53 review R1).
 				if (drop.has(w) || (/^(git|gh)$/.test(name) && TEXT_OPTIONS.has(words[i - 1] ?? ""))) return;
 				const expand = !toks[i].q || (toks[i].q === '"' && !w.startsWith("~"));
-				for (const v of new Set([...wordValues(w), toks[i].raw])) if (isHomeCredentialPath(dir, v, false, expand)) hits.add(`${v} (a credential file in the home folder)`);
+				for (const v of new Set([...wordValues(w), toks[i].raw])) if (isHomeCredentialPath(dir, v, false, expand, dir === cwd)) hits.add(`${v} (a credential file in the home folder)`);
 			});
 			// cmd and PowerShell keep backslashes in their script (`cmd /c "type %USERPROFILE%\.netrc"`): read it from the raw words too.
 			if (/^(cmd|pwsh|powershell)$/.test(name)) for (const sc of shellScripts(toks.map((t) => t.raw)) ?? []) for (const h of homeCredentialPaths(sc, dir)) hits.add(h);
