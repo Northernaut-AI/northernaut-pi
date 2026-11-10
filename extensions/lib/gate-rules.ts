@@ -6,7 +6,7 @@
 import { type Dirent, existsSync, globSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DANGEROUS: RegExp[] = [
@@ -72,11 +72,13 @@ const NOT_PLAIN = /[^\x20-\x7e\t]/;
  * `&`, `|&` and every redirection but `2>&1`, `2>/dev/null` and `>/dev/null` keep a command from being read-only, and so does any newline
  * or character outside printable ASCII and tab (NOT_PLAIN), quoted or not (#42, crew#221). PowerShell reads quotes and operators its own way, so it gets one plain
  * command only, as before. For every tool, a command that names a process's environment file never is (`readsEnvironmentFile`, #43).
- * `crew` (a crew role): a recursive read that reaches a credential file in the project never is (`recursiveCredentialRead`, #48).
+ * `crew` (a crew role): a recursive read that reaches a credential file in the project never is (`recursiveCredentialRead`, #48), nor
+ * a git diff, show or patch that may print a tracked one (#53). In any session, neither is a command that names a credential file in the
+ * home folder (`homeCredentialPaths`) or a `git remote` listing whose URLs may hold a token (`printsRemoteUrl`, #53).
  */
 // The resolver follows `platform`: on win32 a name the folder does not list (an 8.3 `ENV~1`) goes to realpathSync.native, which expands it.
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform), crew = false): boolean {
-	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command)) return false;
+	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command) || homeCredentialPaths(command, cwd).length) return false;
 	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !readsLinkedEnviron(cwd, command, fsr, crew);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
@@ -100,8 +102,11 @@ const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|grep|rg|wc)$/;
 function readsLinkedEnviron(cwd: string | undefined, part: string, fsr: RealPaths, crew: boolean): boolean {
 	const words = shellWords(part);
 	if (recursiveEnvironReader(cwd, words, fsr) !== undefined || (crew && cwd && recursiveCredentialRead(cwd, words, fsr) !== undefined)) return true;
+	// A remote URL may hold a token (#53); without `cwd` the config cannot be read (fails closed).
+	if (words[0] === "git" && words[1] === "remote" && words.length > 2 && (!cwd || printsRemoteUrl(cwd, part))) return true;
 	if (!cwd || !readsFileOperands(words)) return false;
-	return (READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined) || readerLinkHits(cwd, words, fsr).length > 0;
+	return (READS_FILES.test(words[0] ?? "") && environFileLink(cwd, words.slice(1), fsr) !== undefined) || readerLinkHits(cwd, words, fsr).length > 0
+		|| gitConfigReads(cwd, words, fsr) !== undefined; // `cat .git/config` with a token URL (#53 review C5)
 }
 
 /** `git show` and `git diff --no-index` print the files they name, as a reader does (crew#221 review). */
@@ -286,32 +291,94 @@ export const WALK_ENTRIES = 50_000;
  * cannot point the listing elsewhere, and `rev-parse --show-toplevel` must give that folder back. Undefined outside a git repository, on a
  * mismatch, or when git fails or runs over 5 s. git runs with `core.fsmonitor=false` and no hooks: `.git/config` runs no program here.
  */
-function gitFiles(top: string, ignored: boolean, depth = 0): string[] | undefined {
-	let root = top;
-	while (!existsSync(join(root, ".git"))) {
-		if (dirname(root) === root) return undefined;
-		root = dirname(root);
-	}
-	const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
-	delete env.GIT_DIR;
-	delete env.GIT_WORK_TREE;
-	const git = (args: string[]) => execFileSync("git", [`--git-dir=${join(root, ".git")}`, `--work-tree=${root}`, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
-		cwd: top, timeout: 5000, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], env,
-	}).toString("utf8");
-	const list = (args: string[]) => git(["ls-files", "-z", ...args, "--", ".", ":(exclude,glob)**/node_modules/**"]).split("\0").filter(Boolean);
+function gitFiles(top: string, ignored: boolean, depth = 0, tracked = false): string[] | undefined {
+	const root = gitRoot(top);
+	if (!root) return undefined;
+	const list = (args: string[]) => gitIn(root, top, ["ls-files", "-z", ...args, "--", ".", ":(exclude,glob)**/node_modules/**"]).split("\0").filter(Boolean);
 	try {
-		if (resolve(git(["rev-parse", "--show-toplevel"]).trim()) !== realpathSync(root)) return undefined;
+		if (resolve(gitIn(root, top, ["rev-parse", "--show-toplevel"]).trim()) !== realpathSync(root)) return undefined;
 		const out: string[] = [];
 		for (const entry of list(["--cached", "--stage"])) {
 			const [meta, path = ""] = entry.split("\t");
 			if (!meta.startsWith("160000 ")) out.push(path);
-			else out.push(...(depth < 4 ? gitFiles(join(top, path), ignored, depth + 1)?.map((x) => `${path}/${x}`) ?? [`${path}/`] : [`${path}/`]));
+			else out.push(...(depth < 4 ? gitFiles(join(top, path), ignored, depth + 1, tracked)?.map((x) => `${path}/${x}`) ?? [`${path}/`] : [`${path}/`]));
 		}
+		if (tracked) return out;
 		return [...out, ...list(["--others", "--exclude-standard"]), ...(ignored ? list(["--others", "--ignored", "--exclude-standard", "--directory"]) : [])];
 	} catch {
 		return undefined;
 	}
 }
+
+const lstatSafe = (p: string) => {
+	try {
+		return lstatSync(p);
+	} catch {
+		return undefined;
+	}
+};
+/** The first folder up from `dir` with a `.git` that git would take: a folder with `HEAD`, or a `.git` file (a worktree, a submodule). */
+function gitRoot(dir: string): string | undefined {
+	for (let root = dir; ; root = dirname(root)) {
+		if (existsSync(join(root, ".git", "HEAD")) || lstatSafe(join(root, ".git"))?.isFile()) return root; // git skips a `.git` that is no repository
+		if (dirname(root) === root) return undefined;
+	}
+}
+
+/** git on repository `root`, `.git` and work tree given explicitly (GIT_DIR and GIT_WORK_TREE removed), with no fsmonitor, no hooks and a 5 s timeout. */
+function gitIn(root: string, cwd: string, args: string[]): string {
+	const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
+	delete env.GIT_DIR;
+	delete env.GIT_WORK_TREE;
+	return execFileSync("git", [`--git-dir=${join(root, ".git")}`, `--work-tree=${root}`, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
+		cwd, timeout: 5000, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"], env,
+	}).toString("utf8");
+}
+/**
+ * Whether rg (Pi's grep tool, `--hidden`) surely skips git-ignored file `abs` in repository `root` (#53 re-review 2, I1). rg's rules are
+ * not git's: it also reads `.ignore` and `.rgignore`, and neither the repository's `core.excludesFile` nor an `[include]` in the global
+ * config. So it counts as skipped only when no folder from `root` down to the file holds a `.ignore` or `.rgignore` or a `.gitignore` with
+ * a `!` line or (below `root`) a `.git` (a submodule or nested repository: its own config decides), `.git` is a folder, no config scope
+ * git reads but the global one sets `core.excludesFile`, the global one as rg reads it (`rgExcludesFile`), and none has an
+ * `[include]`/`[includeIf]` (the system config too). A file that cannot be read, or a git that fails, counts as read (fails closed).
+ */
+function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
+	for (let dir = dirname(abs); ; dir = dirname(dir)) {
+		const names = fsr.names(dir);
+		if (!names || names.includes(".ignore") || names.includes(".rgignore") || (dir !== root && names.includes(".git"))) return false;
+		try {
+			if (names.includes(".gitignore") && /^\s*!/m.test(readFileSync(join(dir, ".gitignore"), "utf8"))) return false;
+		} catch {
+			return false;
+		}
+		if (dir === root || dirname(dir) === dir) break;
+	}
+	if (!lstatSafe(join(root, ".git"))?.isDirectory() || process.env.GIT_CONFIG_GLOBAL) return false; // rg reads ~/.gitconfig, not that file
+	// One call over every scope git reads (system, global, local, worktree, command; GIT_CONFIG_NOSYSTEM and GIT_CONFIG_SYSTEM as git
+	// takes them): rg reads only the global `core.excludesFile`, and no include.
+	try {
+		const set = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^(core\\.excludesfile|include(if)?\\..*)$"]).split("\n").filter(Boolean);
+		return set.length === 1 && /^global\tcore\.excludesfile /.test(set[0]) && rgExcludesFile() === set[0].slice(set[0].indexOf(" ") + 1);
+	} catch (e) {
+		return (e as { status?: number }).status === 1 && rgExcludesFile() === ""; // 1: none set, and rg must find none either
+	}
+}
+/**
+ * The global `core.excludesFile` as rg reads it (#53 re-review 4, I2): the `ignore` crate takes the first `excludesfile` line, in any
+ * section, of ~/.gitconfig, else of the XDG config, with a line regex. "" for no such line; undefined (rg may read another file than git)
+ * for two lines, an empty value or one with a space, `"`, `;` or `#`, or a config that cannot be read.
+ */
+function rgExcludesFile(): string | undefined {
+	const files = [join(homedir(), ".gitconfig"), join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "git", "config")];
+	try {
+		const lines = files.flatMap((f) => (existsSync(f) ? (readFileSync(f, "utf8").match(/^\s*excludesfile\s*=.*$/gim) ?? []) : []));
+		const v = lines[0]?.replace(/^\s*excludesfile\s*=/i, "").trim() ?? "";
+		return lines.length > 1 || (lines.length === 1 && !/^[^\s";#]+$/.test(v)) ? undefined : v;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Ignore files whose `!` lines (`!.env`, `!*.env*`) make plain rg or ag read a dotfile it would skip: a whitelist beats the hidden-file rule. */
 const IGNORE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
 const CREDENTIAL_SAMPLES = [".env", ".env.local", ".envrc", ".npmrc"];
@@ -371,18 +438,33 @@ const grepRecurses = (rest: string[]) => hasLong("grep", rest, "--recursive") ||
  * file git does not ignore, and through `ignoreNegation`; `ack`; `git grep
  * --no-index`/`--untracked`/`--no-exclude-standard`. Plain `rg foo .`, `grep -rn foo src` with no credential file in `src` and `git grep
  * foo` (tracked files) read none. A link below a start is followed only by a reader that follows links; one that does not is counted
- * by its name (fails closed). An option the reader does not know adds `.` and every operand to the starts.
+ * by its name (fails closed). An option the reader does not know adds `.` and every operand to the starts. `moved`: a `cd` came before
+ * these words in the command, so a git pathspec cannot be read (`gitHistoryCredential`). `keepsIgnores`: an `rg --hidden` that obeys
+ * .gitignore (Pi's grep tool, #53 re-review N2) takes the full listing and leaves out an ignored file only when `rgSkipsIgnored`; outside
+ * git it is walked.
  */
-export function recursiveCredentialRead(cwd: string, words: string[], fsr = new RealPaths(), budget = { left: WALK_ENTRIES }): string | undefined {
+export function recursiveCredentialRead(cwd: string, words: string[], fsr = new RealPaths(), budget = { left: WALK_ENTRIES }, moved = false, keepsIgnores = false): string | undefined {
 	const ci = commandIndex(words);
 	const name = commandName(words[ci] ?? "");
 	const gi = name === "git" ? subcommand(words, ci + 1, GIT_VALUE_OPTS) : ci;
+	if (name === "git" && !GIT_HISTORY.has(words[gi])) {
+		// A git alias (`-c alias.l='log -p' l`) runs its value: read it as the command it is (#53 review I3).
+		const scripts = shellScripts(words.slice(ci));
+		if (!scripts) return "unchecked";
+		for (const sc of scripts) for (const w of shellSegments(sc)) {
+			const hit = w.join(" ") !== words.join(" ") ? recursiveCredentialRead(cwd, w, fsr, budget, moved) : undefined;
+			if (hit) return hit;
+		}
+	}
+	if (name === "git" && GIT_HISTORY.has(words[gi]) && words[gi] !== "grep") return gitHistoryCredential(cwd, words, ci, gi, fsr, moved);
 	if (!Object.hasOwn(SEARCH_OPTS, name) || (name === "git" && words[gi] !== "grep")) return undefined;
 	const raw = words.slice(gi + 1);
 	const args = searchArgs(words.slice(gi), name);
 	const has = (...names: string[]) => args.opts.some(([n]) => names.includes(n));
 	let reads = (_rel: string, _base: string) => true;
 	let plain = false; // plain rg or ag: no walk, only an ignore-file negation from the start up to the git root counts (`ignoreNegation`)
+	let ignores = false; // the reader skips what git ignores: plain rg and ag
+	let rgIgnores = false; // `keepsIgnores`: an rg that reads dotfiles and obeys .gitignore (Pi's grep tool); see `rgSkipsIgnored`
 	let skipDir = (base: string) => WALK_SKIP.has(base);
 	if (name === "grep") {
 		if (!has("-r", "-R", "--recursive", "--dereference-recursive") && !args.opts.some(([n, v]) => (n === "-d" || n === "--directories") && v === "recurse")
@@ -399,11 +481,14 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 		const all = has("-.", "-u") || raw.some((w) => w.startsWith("--no-ignore")) || ["--hidden", "--unrestricted", "--no-ignore"].some((f) => hasLong("rg", raw, f)); // `-u` is `--no-ignore`, `-uu` adds `--hidden`
 		const globs = args.opts.filter(([n, v]) => ["-g", "--glob", "--iglob"].includes(n) && !v.startsWith("!")).map(([, v]) => globMatcher(v, true));
 		plain = !all && !globs.length;
+		ignores = plain;
+		rgIgnores = !plain && keepsIgnores && !has("-u") && !raw.some((w) => w.startsWith("--no-ignore")) && !hasLong("rg", raw, "--unrestricted");
 		if (!all && globs.length) reads = (rel, base) => globs.some((g) => g.test(base) || g.test(rel));
 	} else if (name === "ag") {
 		plain = !has("-u") && !hasLong("ag", raw, "--hidden") && !hasLong("ag", raw, "--unrestricted");
+		ignores = plain;
 	} else if (name === "git") {
-		if (!["--no-index", "--untracked", "--no-exclude-standard"].some((f) => hasLong("git", raw, f))) return undefined;
+		if (!["--no-index", "--untracked", "--no-exclude-standard"].some((f) => hasLong("git", raw, f))) return gitHistoryCredential(cwd, words, ci, gi, fsr, moved); // tracked files (#53)
 		if (gi !== ci + 1) return "unchecked"; // `git -C dir grep`: the folder it searches is not the start the words give
 	}
 	const follow = name === "grep" ? has("-R") || hasLong("grep", raw, "--dereference-recursive") : has(name === "rg" ? "-L" : name === "ag" ? "-f" : "--follow") || hasLong(name, raw, "--follow");
@@ -418,19 +503,26 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 					if ([p, top].some((x) => isCredentialName(x.replace(/\\/g, "/")) && !isEnvTemplate(cwd, p, top === resolve(cwd, p)))) return p;
 					continue;
 				}
-				if (plain) {
+				if (ignores) {
 					const lets = ignoreNegation(cwd, top, fsr);
 					if (lets) return lets;
 				}
 				// In a git repository, git lists the files: plain rg and ag read no ignored file. A reader that follows links is walked.
-				const listed = follow ? undefined : gitFiles(top, !plain);
+				const listed = follow ? undefined : gitFiles(top, !ignores);
+				// `rgIgnores`: the full listing; a git-ignored file (not in the not-ignored listing) is left out only when rg surely skips it too.
+				const open = rgIgnores && listed ? new Set(gitFiles(top, false) ?? []) : undefined;
+				const root = open?.size ? gitRoot(top) : undefined;
+				const skipped = (rel: string, abs: string) => !!open && !!root && !open.has(rel) && rgSkipsIgnored(root, abs, fsr);
 				const queue: string[] = [];
+				const ignoredDirs: string[] = [];
 				for (const rel of listed ?? []) {
 					const parts = rel.replace(/\/$/, "").split("/");
 					if (parts.some((x) => WALK_SKIP.has(x)) || parts.slice(0, -1).some(skipDir)) continue;
 					if (rel.endsWith("/")) {
-						if (!skipDir(parts.at(-1) ?? "")) queue.push(join(top, rel));
-					} else if (hit(join(top, ...parts.slice(0, -1)), parts.at(-1) ?? "", rel)) return relative(cwd, join(top, rel)).replace(/\\/g, "/");
+						if (skipDir(parts.at(-1) ?? "")) continue;
+						queue.push(join(top, rel));
+						if (open && !open.has(rel)) ignoredDirs.push(join(top, rel));
+					} else if (hit(join(top, ...parts.slice(0, -1)), parts.at(-1) ?? "", rel) && !skipped(rel, join(top, rel))) return relative(cwd, join(top, rel)).replace(/\\/g, "/");
 				}
 				if (!listed) {
 					if (plain) continue; // outside git: rg and ag skip dotfiles; only the negation rule above counts
@@ -462,7 +554,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 							if (!skipDir(e.name)) queue.push(real);
 						} else if (e.isDirectory()) {
 							if (!skipDir(e.name)) queue.push(path);
-						} else if (hit(dir, e.name, rel)) return found;
+						} else if (hit(dir, e.name, rel) && !(ignoredDirs.some((d) => path.startsWith(d)) && skipped(rel, path))) return found;
 					}
 				}
 			}
@@ -471,6 +563,134 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 		return "unchecked"; // too many matches, over the resolver's budget, or a bad grep glob
 	}
 	return undefined;
+}
+
+/** git subcommands that print file contents from the index or history, and `grep`, which reads tracked files (#53). */
+const GIT_HISTORY = new Set(["diff", "diff-tree", "diff-index", "diff-files", "show", "log", "whatchanged", "format-patch", "stash", "cat-file", "grep"]);
+/** Options that print no file content (#53 review C1): names, counts, graph, format, revision limits. Any other option counts as content. */
+const GIT_NO_CONTENT = /^(--oneline|--stat(=.*)?|--numstat|--shortstat|--dirstat(=.*)?|--name-only|--name-status|--raw|--summary|--compact-summary|-s|--no-patch|--quiet|--exit-code|--graph|--decorate(=.*)?|--no-decorate|--abbrev(-commit|=\d+)?|--no-abbrev(-commit)?|--all|--branches(=.*)?|--tags(=.*)?|--remotes(=.*)?|--reverse|--first-parent|--no-merges|--merges|--topo-order|--date-order|--author-date-order|--date=.*|--relative-date|--colou?r(=.*)?|--no-colou?r|--(pretty|format)(=.*)?|-n\d+|-\d+|--max-count=\d+|--skip=\d+|--(since|after|until|before|author|committer|grep)=.*|--cached|--staged|--no-renames|--no-ext-diff|--no-textconv|--parents|--children|--left-right|--boundary|--mailmap|--use-mailmap|--follow|-z|-r|-t|--root)$/;
+/** Of those, the ones whose value is the next word. */
+const GIT_NO_CONTENT_VALUE = new Set(["-n", "--max-count", "--skip", "--since", "--after", "--until", "--before", "--author", "--committer", "--grep"]);
+/** A no-content output format for `git diff` and `git show`, which print a patch by default. */
+const GIT_QUIET_FORMAT = /^(--stat(=.*)?|--numstat|--shortstat|--dirstat(=.*)?|--name-only|--name-status|--raw|--summary|--compact-summary|-s|--no-patch|--quiet)$/;
+/** Options that take no value, so a word after them is no option value (#53 review I5): patch, format and whitespace flags, `-<n>`, any `x=y`, `-S`/`-G`/`-L` with the value attached. */
+const GIT_FLAG = /^(-[puszrRtwbc]+|-[SGL].+|-\d+|-n\d+|-U\d*|--(patch(-with-(stat|raw))?|cc|dd|binary|full-diff|word-diff|color-words|remerge-diff|no-patch|stat|numstat|shortstat|dirstat|name-only|name-status|raw|summary|compact-summary|quiet|exit-code|oneline|graph|decorate|no-decorate|abbrev-commit|no-abbrev-commit|all|reverse|first-parent|no-merges|merges|topo-order|date-order|relative-date|cached|staged|no-renames|no-ext-diff|no-textconv|parents|children|left-right|boundary|follow|root|check|text|ignore-all-space|ignore-space-change|minimal|histogram|patience|no-color|color)|--?[\w-]+=.*)$/;
+
+/**
+ * Whether git `sub` with `args` may print file content (#53 review C1, I4), pathspecs aside. `log`, `whatchanged`, `diff-tree`,
+ * `diff-index`, `diff-files` and `stash list` print none unless an option is not on the no-content list (`GIT_NO_CONTENT`); `diff` and
+ * `show` and `stash show` print a patch unless every option is on it and one sets a no-content format (`GIT_QUIET_FORMAT`); `format-patch`
+ * with `--stdout`, `cat-file` with anything but `-t`/`-s`/`-e`, and `grep` without `-l`/`-L`/`-c`/`-q` (or with `-O`) always do.
+ */
+function gitPrintsContent(sub: string, args: string[]): boolean {
+	const opts: string[] = [];
+	for (let i = 0; i < args.length && args[i] !== "--"; i++) {
+		if (!args[i].startsWith("-") || args[i] === "-") continue;
+		opts.push(args[i]);
+		if (GIT_NO_CONTENT_VALUE.has(args[i])) i++;
+	}
+	const quiet = opts.every((o) => GIT_NO_CONTENT.test(o) || GIT_NO_CONTENT_VALUE.has(o));
+	if (sub === "format-patch") return args.includes("--stdout");
+	if (sub === "cat-file") return !args.some((a) => /^-[tse]$/.test(a));
+	if (sub === "grep") {
+		// File names, counts or the exit code only (#53 review): `-l`, `-L`, `-c`, `-q` (also in a cluster); `-O` or another unknown option counts.
+		const ga = searchArgs(["grep", ...args], "git");
+		return ga.unknown || !ga.opts.some(([n]) => ["-l", "-L", "-c", "-q", "--files-with-matches", "--files-without-match", "--count", "--quiet"].includes(n));
+	}
+	if (sub === "stash" && args[0] !== "show") return args[0] === "list" && !quiet;
+	// `stash show` with a diff option on the command line ignores `stash.showPatch` (#53 review), so it is read as `diff`.
+	if (sub === "diff" || sub === "show" || sub === "stash") return !quiet || !opts.some((o) => GIT_QUIET_FORMAT.test(o));
+	return !quiet;
+}
+
+/** `git -C` values resolved from `cwd`, or undefined when the words point git at a repository or config the gate does not read. */
+function gitWorkDir(cwd: string, words: string[], k: number, si: number): string | undefined {
+	if (words.slice(0, k).some((w) => /^GIT_\w*=/.test(w))) return undefined;
+	let dir = cwd;
+	for (let i = k + 1; i < si; i++) {
+		const w = words[i];
+		if (/^(--git-dir|--work-tree|--config-env)|^GIT_\w*=/.test(w)) return undefined;
+		const c = w === "-C" ? words[++i] ?? "" : w.startsWith("-C") ? w.slice(2) : undefined;
+		if (c !== undefined && /^[~$]/.test(c)) return undefined;
+		if (c !== undefined) dir = resolve(dir, c);
+		else if (GIT_VALUE_OPTS.has(w)) i++;
+	}
+	return dir;
+}
+
+/**
+ * For crew roles (#53): the first credential file (`isCredentialName`, not a template) that git tracks in the repository (`gitFiles`,
+ * submodules included, listed once per call on `fsr`) and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
+ * `diff-files`, `format-patch --stdout`, `stash`, `cat-file` or plain `grep` may print (`gitPrintsContent`). A pathspec that names none of
+ * them leaves it out: the words after `--`; else, when every option takes no value (`GIT_FLAG`), the first word that exists on disk and
+ * every word after it (git refuses a word that is both a path and a revision). One with `:` magic, a glob or `\` leaves nothing out, and
+ * none does after a `cd` (`moved`). A `<rev>:<path>` word (plain revision) of `show` or `cat-file` prints only that blob; any other word
+ * with `:` (`:/text`, `:0:path`, `@{...}`) is read as a revision whose content counts, whatever the pathspec. A plain `git diff [--cached]` whose credential files did not change
+ * prints none of them: one more git call checks that, within the resolver's budget. `unchecked` when git cannot list the files or is
+ * pointed at another repository (`gitWorkDir`).
+ */
+function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: number, fsr: RealPaths, moved = false): string | undefined {
+	const [sub, args] = [words[gi], words.slice(gi + 1)];
+	const dd = args.indexOf("--");
+	const before = dd < 0 ? args : args.slice(0, dd);
+	// Only `<rev>:<path>` is one blob; `:/text`, `:0:path`, `rev@{date 10:00}` (no `:` outside braces) are not, or name the path elsewhere (#53 review R3).
+	// Split at the first `:` outside `{...}`, as git does (`stash@{0}:src/a.ts`); nested braces fail closed (#53 re-review N4).
+	const blobPath = (o: string) => {
+		const m = /^(?:[^:{}]|\{[^{}]*\})+:(?!\/)/.exec(o);
+		return m ? o.slice(m[0].length) : undefined;
+	};
+	const colon = sub === "show" || sub === "cat-file" ? before.filter((o) => !o.startsWith("-") && o.includes(":")) : [];
+	const blob = colon.map(blobPath).find((p) => p !== undefined && (isCredentialName(p) || GLOB_CHARS.test(p)));
+	if (blob !== undefined) return blob; // `git show HEAD:.env` prints that blob in any format
+	const unclear = colon.some((o) => blobPath(o) === undefined); // a pathspec does not limit such an object (`git show :0:.env -- src`)
+	if ((sub === "diff" && args.includes("--no-index")) || !gitPrintsContent(sub, args)) return undefined;
+	const dir = gitWorkDir(cwd, words, ci, gi);
+	if (dir === undefined) return "unchecked";
+	const root = gitRoot(dir);
+	if (!root) return undefined; // no repository: git prints nothing
+	const key = `${root}\0tracked`;
+	if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, gitFiles(root, false, 0, true));
+	const files = fsr.gitLists.get(key);
+	if (!files) return "unchecked";
+	let ops = before.filter((a) => !a.startsWith("-") || a === "-");
+	let flagsOnly = before.every((a) => !a.startsWith("-") || a === "-" || GIT_FLAG.test(a));
+	if (sub === "grep") {
+		const sa = searchArgs(["grep", ...before], "git"); // its options read with their values; the pattern is no path
+		[ops, flagsOnly] = [sa.given ? sa.operands : sa.operands.slice(1), !sa.unknown];
+	}
+	if (sub === "cat-file" && /^(blob|tree|commit|tag)$/.test(ops[0] ?? "")) ops = ops.slice(1); // `git cat-file blob HEAD:src/a.ts`
+	if (sub === "show" || sub === "cat-file") {
+		const blobs = ops.filter((o) => blobPath(o) !== undefined);
+		if (!unclear && blobs.length && blobs.length === ops.length) return undefined; // only blobs that are no credential file
+		ops = ops.filter((o) => blobPath(o) === undefined);
+	}
+	// After a `cd` the words are read from another folder (#53 review R10), and an unclear object ignores them: no pathspec leaves anything out.
+	if (moved || unclear) flagsOnly = false;
+	let specs: string[] | undefined = dd >= 0 && !moved && !unclear ? args.slice(dd + 1) : undefined;
+	let revs = ops;
+	const first = !specs && flagsOnly ? ops.findIndex((o) => existsSync(resolve(dir, o))) : -1;
+	if (first >= 0) [specs, revs] = [ops.slice(first), ops.slice(0, first)];
+	const norm = specs?.map((p) => (/^:|[*?[\\]/.test(p) ? "" : relative(root, resolve(dir, p)).replace(/\\/g, "/").toLowerCase()));
+	let hits = files.filter((f) => {
+		const lower = f.toLowerCase();
+		const listed = f.endsWith("/") || (isCredentialName(f) && !isEnvTemplate(root, f, true));
+		return listed && (!norm || norm.some((s) => s === "" || lower === s || lower.startsWith(`${s}/`) || (f.endsWith("/") && s.startsWith(lower))));
+	});
+	// A plain `git diff` or `git diff --cached` prints only what changed: one more git call, if the budget allows it.
+	// A file in a submodule (a folder with its own `.git` below the root) is kept: the superproject's diff-files does not see it.
+	const inSubmodule = (f: string) => f.split("/").slice(0, -1).some((_, n, a) => existsSync(join(root, ...a.slice(0, n + 1), ".git")));
+	if (hits.length && !hits.some((f) => f.endsWith("/") || inSubmodule(f)) && sub === "diff" && !revs.length && fsr.calls < fsr.budget) {
+		fsr.calls++;
+		try {
+			const cached = args.includes("--cached") || args.includes("--staged");
+			const changed = new Set(gitIn(root, root, [...(cached ? ["diff-index", "--cached"] : ["diff-files"]), "--name-only", "-z", ...(cached ? ["HEAD"] : []), "--", ...hits.map((f) => `:(literal)${f}`)]).split("\0"));
+			hits = hits.filter((f) => changed.has(f));
+		} catch {
+			// git failed: keep every hit (fails closed)
+		}
+	}
+	const f = hits[0];
+	return f === undefined ? undefined : f.endsWith("/") ? "unchecked" : relative(cwd, join(root, f)).replace(/\\/g, "/");
 }
 
 /**
@@ -775,6 +995,8 @@ export class RealPaths {
 	/** Links that could not be resolved (dangling, a loop): `real()` stops at them. */
 	readonly unresolved = new Set<string>();
 	private lists = new Map<string, { byName: Map<string, Dirent>; folded: Set<string> } | undefined>();
+	/** git's file listings, once per repository and kind for each tool call (#53 review M4). */
+	readonly gitLists = new Map<string, string[] | undefined>();
 	private steps = new Map<string, string | undefined>();
 	readonly budget: number;
 	/** The OS whose name rules apply (a test can ask for darwin or win32 rules on Linux). */
@@ -952,6 +1174,8 @@ export function shellWords(command: string): string[] {
 const TEXT_OPTIONS = new Set(["-m", "--message", "--title", "--body", "-t", "--subject", "--description"]);
 /** For the Tier 2 scan `-t` is text only after git and gh (`notPathsOf`): it is the target folder of cp, mv, install and ln. */
 const TIER2_TEXT_OPTIONS = new Set([...TEXT_OPTIONS].filter((o) => o !== "-t"));
+/** For the outside-path scan only long options are text: `cat -t ../x` and `sort -m /etc/x` read the file (#53 re-review N3). */
+const LONG_TEXT_OPTIONS = new Set([...TEXT_OPTIONS].filter((o) => o.startsWith("--")));
 
 /**
  * Tier 2 paths a shell command mentions. Catches `sed -i package.json`, `> .env`, `mv x migrations/`,
@@ -997,7 +1221,7 @@ function innerWords(word: string, depth = 0): string[] {
 
 /** Search-pattern options of `git log` and its kin (`GIT_SEARCHES`), and test runners' filters: their values are text, not paths (#49). */
 const GIT_PATTERN_OPTS = new Set(["--grep", "-S", "-G", "--author", "--committer"]);
-const GIT_TEXT_T = new Set(["-t"]); // git's and gh's `-t` value is text for the Tier 2 scan (`TIER2_TEXT_OPTIONS`)
+const GIT_TEXT_T = new Set(["-t", "-m"]); // git's and gh's `-t` and `-m` values are text; the path scans read them for every other program (#53 re-review N3)
 const GIT_SEARCHES = new Set(["log", "shortlog", "rev-list", "whatchanged", "show", "diff"]);
 const TEST_FILTER_OPTS = new Set(["--grep", "--fgrep", "-t", "--testNamePattern", "--test-name-pattern"]);
 const TEST_RUNNERS = new Set(["jest", "vitest", "mocha", "playwright"]);
@@ -1009,15 +1233,20 @@ const PACKAGE_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun", "npx", "bunx"]);
  * pattern; `git log --grep`, `-S`, `-G`, `--author`, `--committer` values) and a test runner's filter values (`--grep`, `-t`,
  * `--testNamePattern`...). Nothing else is dropped: an unknown command keeps every word, and so do the writers (`cp`, `mv`, `rm`, `tee`...)
  * and redirection targets. A word with `$` or a backtick runs or expands something, so it stays (`grep "$(rm x)" src`); so does a word that
- * is also read anywhere else in the command, or that the shell reads in another way (fails closed).
+ * is also read anywhere else in the command, also as an operand of the same command (`grep -e x -e '' x`), or that the shell reads in
+ * another way (fails closed).
  */
 function notPathWords(command: string): Set<string> {
 	const dropped = new Set<string>();
 	const kept = new Set<string>();
 	let seg: { word: string; raw: string }[] = [];
 	const flush = () => {
-		const drop = new Set(notPathsOf(seg.map((t) => t.word)));
-		for (const t of seg) for (const w of [t.word, t.raw]) (drop.has(t.word) ? dropped : kept).add(w);
+		// By position (#53 review R2): `grep -e ~/.netrc -e '' ~/.netrc` reads the file it also gives as a pattern.
+		const words = seg.map((t) => t.word);
+		const patterns = notPathsOf(words);
+		const counts = (list: string[]) => list.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map<string, number>()); // one pass: long commands
+		const [inPatterns, inWords] = [counts(patterns), counts(words)];
+		for (const t of seg) for (const w of [t.word, t.raw]) ((inPatterns.get(t.word) ?? 0) >= (inWords.get(t.word) ?? 0) ? dropped : kept).add(w);
 		seg = [];
 	};
 	const toks = lexShell(command);
@@ -1054,7 +1283,7 @@ const SEARCH_OPTS: Record<string, { flags: string; values: string; long: string[
 		bools: ["--ignore-case", "--smart-case", "--invert-match", "--word-regexp", "--literal", "--count", "--files-with-matches", "--files-without-matches", "--nocolor", "--noheading", "--nogroup", "--column", "--nopager", "--nofilter"] },
 	git: { flags: "aciIvwlLnhHzqEGFPWpo0123456789", values: "efABCm", programs: ["-O", "--open-files-in-pager"],
 		long: ["--regexp", "--file", "--max-depth", "--after-context", "--before-context", "--context", "--max-count", "--threads"],
-		bools: ["--ignore-case", "--invert-match", "--word-regexp", "--files-with-matches", "--count", "--line-number", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--cached", "--untracked", "--no-index", "--recurse-submodules", "--null", "--only-matching"] },
+		bools: ["--ignore-case", "--invert-match", "--word-regexp", "--files-with-matches", "--files-without-match", "--count", "--quiet", "--line-number", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--cached", "--untracked", "--no-index", "--recurse-submodules", "--null", "--only-matching"] },
 };
 
 /**
@@ -1169,7 +1398,8 @@ function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): strin
 			else if (v === "~") hits.push(outside(v) ?? "");
 		}
 	}
-	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true, fsr)])];
+	// A search pattern names no path (#49), also here: `grep -rn '~/.npmrc' docs` reads docs only (#53 review I6).
+	return [...new Set([...hits.filter(Boolean), ...pathsInCommand(cwd, command, outside, true, true, fsr, notPathWords(command), LONG_TEXT_OPTIONS)])];
 }
 
 /**
@@ -1839,6 +2069,8 @@ export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome
 /** readsEnvironment: shells, and interpreters that run a here-string or here-document (`tclsh <<< ...`, `python3 <<EOF`). */
 const ENV_SHELLS = /^(sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd)$/;
 const ENV_INTERPRETERS = /^(tclsh|wish|python\d*(\.\d+)?|node|perl|ruby|php|lua|rscript|deno|bun|awk|gawk)$/;
+/** Whether a simple command changes the folder (`cd`, `pushd`...): the words after it are read from another folder. */
+export const changesFolder = (words: string[]) => CD_COMMANDS.has(commandName(words[commandIndex(words)] ?? ""));
 /** Programs that run a later word as a command: every word after one counts as a program, whatever its options (`sudo -u x env`). */
 const ENV_WRAPPERS = new Set(["sudo", "exec", "command", "nohup", "xargs", "time", "nice", "timeout", "stdbuf", "busybox", "builtin", "doas", "chrt", "ionice", "taskset", "setsid", "flock", "watch", "strace", "ltrace", "eval", "coproc", "runuser", "su"]);
 /** Longer commands are refused without being read (the reader's work grows with the command). */
@@ -1848,7 +2080,8 @@ const ENV_KEYWORDS = new Set(["{", "then", "do", "else", "elif", "if", "while", 
 /** Operators after which a command starts; `|` and `|&` also feed it on stdin. */
 const ENV_STARTS = new Set(["|", "|&", ";", "&&", "||", "&", "(", "\n", "`", "$("]);
 
-type ShellToken = { op: string } | { word: string; raw: string };
+/** `q`: the quote a word starts with (`'` also for `$'...'`), so `~` in it stays literal (#53). */
+type ShellToken = { op: string } | { word: string; raw: string; q?: string };
 
 /**
  * A command's words as the shell reads them, quotes and backslashes dropped (`e'nv'`, `pr\intenv`); `raw` keeps the backslashes, for a
@@ -1859,9 +2092,10 @@ function lexShell(command: string): ShellToken[] {
 	let word = "";
 	let raw = "";
 	let open = false;
+	let q = "";
 	const end = () => {
-		if (open) out.push({ word, raw });
-		word = raw = "";
+		if (open) out.push(q ? { word, raw, q } : { word, raw });
+		word = raw = q = "";
 		open = false;
 	};
 	for (let i = 0; i < command.length; i++) {
@@ -1869,16 +2103,18 @@ function lexShell(command: string): ShellToken[] {
 		const two = command.slice(i, i + 2);
 		const three = command.slice(i, i + 3);
 		if (c === "$" && command[i + 1] === "'") {
-			const q = ansiQuoted(command, i + 2);
-			word += q.text;
-			raw += q.text;
+			const a = ansiQuoted(command, i + 2);
+			word += a.text;
+			raw += a.text;
+			if (!open) q = "'";
 			open = true;
-			i = q.end;
+			i = a.end;
 		} else if (c === "'") {
 			const j = command.indexOf("'", i + 1);
 			const part = command.slice(i + 1, j < 0 ? undefined : j);
 			word += part;
 			raw += part;
+			if (!open) q = "'";
 			open = true;
 			i = j < 0 ? command.length : j;
 		} else if (c === '"') {
@@ -1888,6 +2124,7 @@ function lexShell(command: string): ShellToken[] {
 				word += command[j];
 				raw += command[j];
 			}
+			if (!open) q = '"';
 			open = true;
 			i = j;
 		} else if (c === "\\") {
@@ -2091,6 +2328,7 @@ const CREDENTIAL_CLIS = new Set(["git", "gh", "glab", "npm", "pnpm", "yarn", "bu
 /** Whether the program at `words[k]`, named `name` (`commandName`), prints a stored credential with the words after it (#52). */
 function credentialPrinterAt(name: string, words: string[], k: number): boolean {
 	if (/^(git|docker)-credential-/.test(name)) return true;
+	if (name === "xargs" || name === "parallel" || name === "rush") return stdinRunsPrinter(words, k, name);
 	if (!CREDENTIAL_CLIS.has(name)) return false;
 	const rest = words.slice(k + 1);
 	const has = (re: RegExp) => rest.some((w) => re.test(w));
@@ -2099,8 +2337,8 @@ function credentialPrinterAt(name: string, words: string[], k: number): boolean 
 		const [sub = "", args] = [words[si], words.slice(si + 1)];
 		if (sub === "credential") return args.some((a) => a === "fill" || a === "get");
 		// A list or regexp read prints every key, the extraheader too; any read or write of a credential key counts (fails closed).
-		if (sub === "config") return args.some((a) => GIT_CREDENTIAL_KEY.test(a) || /^(--list|-l|--get-regexp|--get-urlmatch|list)$/.test(a));
-		return sub.startsWith("credential-");
+		if (sub === "config") return args.some((a) => GIT_CREDENTIAL_KEY.test(a) || gitConfigLists(a));
+		return sub.startsWith("credential-") || gitVarLists(sub, args);
 	}
 	if (name === "gh" || name === "glab") {
 		const gi = subcommand(words, k + 1, GH_VALUE_OPTS);
@@ -2125,6 +2363,309 @@ function credentialPrinterAt(name: string, words: string[], k: number): boolean 
 	return rest.includes("dump-keychain") || (find >= 0 && rest.slice(find + 1).some((w) => /^-[^-acCDGjlrs]*[gw]/.test(w)));
 }
 
+/** A long option `full` by any start of 3 or more characters, as git's parse-options reads it (`--ver` is `--verbose`). */
+const longStart = (a: string, full: string) => a.split("=")[0].length > 2 && full.startsWith(a.split("=")[0]);
+/** A `git config` word that lists keys by a regexp, URL or in full (any start of `--get-regexp`, `--get-urlmatch`, `--list`, git 2.46's `--regexp` and `--url`), so prints keys the gate does not read. */
+const gitConfigLists = (a: string) => /^(-l|list)$/.test(a) || (a.split("=")[0] !== "--get" && ["--get-regexp", "--get-urlmatch", "--list", "--regexp", "--url"].some((f) => longStart(a, f)));
+/** `git var -l` lists every config value. */
+const gitVarLists = (sub: string | undefined, args: string[]) => sub === "var" && args.some((a) => a === "-l" || longStart(a, "--list"));
+
+/** Programs that run no later word as a command (nor code from a value), so a printer word after them is data (`xargs grep -l git`): readers, search tools, writers, formatters and linters. */
+const NO_LATER_PROGRAM = /^(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|echo|printf|which|where|wc|grep|egrep|fgrep|rg|ag|ack|cp|mv|rm|rmdir|mkdir|touch|tee|ln|chmod|chown|cut|tr|uniq|gzip|gunzip|diff|less|more|file|stat|basename|dirname|realpath|readlink|du|nl|pr|prettier|eslint|tsc|biome)$/;
+/** GNU xargs options: flags, options whose value may be the next word, and those whose value is attached only (getopt's `::`). */
+const XARGS = { flags: "0prtx", values: "aEdILnPs", attached: "eil", longFlags: ["--null", "--interactive", "--no-run-if-empty", "--verbose", "--exit", "--show-limits", "--open-tty"], longValues: ["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"], longAttached: ["--eof", "--replace", "--max-lines"] };
+
+/**
+ * Whether the xargs, GNU parallel or rush at `words[k]` runs a credential printer with words from stdin (#53): `echo token | xargs gh
+ * auth` runs `gh auth token`. stdin's words (and parallel's `:::` words) are appended, so a printer-list program (`CREDENTIAL_CLIS`) at a
+ * program position (past wrappers, their options and values; not a pattern word: `xargs grep -l git`) counts unless its words fix a
+ * subcommand that prints none (`stdinCompletes`). A program word that holds the `-I`/`-i`/`--replace` string (parallel: `{`), or a printer
+ * given it, counts; a shell counts when its script names a printer program, or when it has no script (it runs a file or stdin). With no
+ * program word, parallel and rush run their input as commands, and xargs after a wrapper takes the program from stdin: both count. An xargs
+ * option it does not know counts (its command cannot be found); parallel's options are not read.
+ */
+function stdinRunsPrinter(words: string[], k: number, tool: string): boolean {
+	let i = k + 1;
+	let repl: string | undefined;
+	let end = words.length;
+	if (tool !== "xargs") {
+		repl = "{";
+		const e = words.findIndex((w, j) => j > k && /^::::?\+?$/.test(w));
+		if (e >= 0) end = e;
+	} else for (; i < words.length && words[i].startsWith("-") && words[i] !== "-"; i++) {
+		const w = words[i];
+		if (w === "--") {
+			i++;
+			break;
+		}
+		if (w.startsWith("--")) {
+			const [n, v] = [w.split("=")[0], w.includes("=") ? w.slice(w.indexOf("=") + 1) : undefined];
+			if (n === "--replace") repl = v ?? "{}";
+			if (XARGS.longValues.includes(n) && v === undefined) i++;
+			else if (!XARGS.longFlags.includes(n) && !XARGS.longValues.includes(n) && !XARGS.longAttached.includes(n)) return true;
+			continue;
+		}
+		for (let c = 1; c < w.length; c++) {
+			if (XARGS.flags.includes(w[c])) continue;
+			if (!XARGS.values.includes(w[c]) && !XARGS.attached.includes(w[c])) return true;
+			const v = w.slice(c + 1) || (XARGS.values.includes(w[c]) ? words[++i] : "");
+			if (w[c] === "I" || w[c] === "i") repl = v || "{}";
+			break;
+		}
+	}
+	const fixed = words.slice(0, end);
+	const replAfter = (j: number) => repl !== undefined && fixed.slice(j + 1).some((w) => w.includes(repl));
+	// Only where a program can start (#53 review R6): past wrappers, options, assignments and one value after a wrapper or an option
+	// (`timeout 5`, `sudo -u bob`). A word that may be such a value is checked as a program too; the first word that must be the program ends it.
+	let value = false;
+	let program = false; // a word was seen that must be a program (not a wrapper, an option, an assignment or a value)
+	for (let j = i; j < end; j++) {
+		const w = fixed[j];
+		const name = commandName(w);
+		const maybeValue = value;
+		if (repl !== undefined && w.includes(repl)) return true;
+		if (C_RUNNERS.has(name)) {
+			const scripts = shellScripts(fixed.slice(j));
+			if (!scripts || (!maybeValue && !scripts.length) || replAfter(j)) return true;
+			if (scripts.some((sc) => lexShell(sc).some((t) => "word" in t && CREDENTIAL_CLIS.has(commandName(t.word))))) return true;
+		} else if (CREDENTIAL_CLIS.has(name) && (replAfter(j) || stdinCompletes(name, fixed, j))) return true;
+		const wrapper = ENV_WRAPPERS.has(name) || WRAPPERS.has(name);
+		if (!wrapper && !w.startsWith("-") && !/^[A-Za-z_]\w*=/.test(w) && !maybeValue) {
+			// A program known to run no later word ends the scan; an unknown one (`unbuffer`, `chronic`) may be a wrapper (#53 re-review N1).
+			if (NO_LATER_PROGRAM.test(name) || CREDENTIAL_CLIS.has(name) || C_RUNNERS.has(name)) return false;
+			program = true;
+		}
+		value = wrapper || /^(-[A-Za-z]|--[\w-]+)$/.test(w); // a value attached (`-j4`, `--x=y`) leaves the next word to the program
+	}
+	// No program word: xargs alone runs echo; after a wrapper stdin gives the program; parallel and rush run each input line (#53 review R5).
+	return !program && (tool !== "xargs" || i < end);
+}
+
+/**
+ * Whether words appended to the printer-list program at `words[c]` can make it print a credential: git unless its subcommand is fixed to
+ * one other than `credential`, `config`, `var` or `credential-*`; gh and glab unless fixed to a group other than `auth` (no verb, `token`
+ * or `status`) or `config` (no verb or `get`); every other program (its rules match a word anywhere after it).
+ */
+function stdinCompletes(name: string, words: string[], c: number): boolean {
+	if (name === "git") {
+		const sub = words[subcommand(words, c + 1, GIT_VALUE_OPTS)];
+		return sub === undefined || sub === "credential" || sub === "config" || sub === "var" || sub.startsWith("credential-");
+	}
+	if (name === "gh" || name === "glab") {
+		const gi = subcommand(words, c + 1, GH_VALUE_OPTS);
+		const [group, verb] = [words[gi], words[subcommand(words, gi + 1, GH_VALUE_OPTS)]];
+		return group === undefined || (group === "auth" && [undefined, "token", "status"].includes(verb)) || (group === "config" && [undefined, "get"].includes(verb));
+	}
+	return true;
+}
+
+/**
+ * Where the git at `words[k]` prints a remote's URL (#53), as the folder it reads its config from (`gitWorkDir`, `-C` resolved), or null
+ * when the words point it at a repository or config the gate does not read: `git remote -v`/`--verbose` (any start), `show`, `get-url`;
+ * `git config` on a `remote.*` key or a list read (`gitConfigLists`); `git ls-remote --get-url` (any start); `git var -l`.
+ */
+function remoteUrlListingAt(cwd: string, name: string, words: string[], k: number): string | null | undefined {
+	if (name !== "git") return undefined;
+	const si = subcommand(words, k + 1, GIT_VALUE_OPTS);
+	const [sub, args] = [words[si], words.slice(si + 1)];
+	const lists = (sub === "remote" && args.some((a) => /^(-v+|show|get-url)$/.test(a) || longStart(a, "--verbose"))) || (sub === "config" && args.some((a) => /^remote\./i.test(a) || gitConfigLists(a)))
+		|| (sub === "ls-remote" && args.some((a) => longStart(a, "--get-url"))) || gitVarLists(sub, args);
+	return lists ? (gitWorkDir(cwd, words, k, si) ?? null) : undefined; // `-C` from `cwd`, not the gate's own folder (#53 review R7)
+}
+
+/**
+ * Whether a command prints a remote URL that may hold a token (#53), found as `printsCredentials` finds a printer: a remote listing
+ * (`remoteUrlListingAt`) when the git config it reads holds a URL with userinfo (`configHoldsUserinfo`), or the listing names a repository
+ * the gate does not read. A plain URL does not count.
+ */
+export function printsRemoteUrl(cwd: string, command: string): boolean {
+	const dirs = new Set<string>();
+	let elsewhere = false;
+	const failed = printerIn(command, (n, w, k) => {
+		const d = remoteUrlListingAt(cwd, n, w, k);
+		if (d === null) elsewhere = true;
+		else if (d !== undefined) dirs.add(d);
+		return false;
+	});
+	return failed || elsewhere || [...dirs].some((d) => configHoldsUserinfo(d));
+}
+
+/** Userinfo that may be a secret: `scheme://user:pass@` for any scheme, `scheme://token@` for http(s) and ftp(s); a bare SSH user name (`ssh://git@`) is none. */
+const SECRET_USERINFO = /^[a-z][\w+.-]*:\/\/[^/@\s:]*:[^/@\s]*@|^([\w.-]+\+)?(https?|ftps?):\/\/[^/@\s]+@/i;
+
+/**
+ * Whether the git config read from `cwd` (or only `file`) has a `remote.*.url`/`pushurl` value, or a `url.<base>.insteadOf`/`pushInsteadOf`
+ * base (the URL git rewrites to), with userinfo (`SECRET_USERINFO`). Read here with `git config -z --get-regexp`, never printed. A config
+ * git cannot read (any exit but 1, a timeout, a folder that is gone) counts.
+ */
+function configHoldsUserinfo(cwd: string, file?: string): boolean {
+	try {
+		const config = execFileSync("git", ["config", ...(file ? ["--file", file] : []), "-z", "--get-regexp", "^(remote\\..*\\.(push)?url|url\\..*\\.(push)?insteadof)$"], { cwd, timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).toString("utf8");
+		return config.split("\0").some((e) => {
+			const [key, value] = [e.split("\n")[0], e.slice(e.indexOf("\n") + 1)];
+			return SECRET_USERINFO.test(key.startsWith("url.") ? key.slice(4) : value);
+		});
+	} catch (e) {
+		return (e as { status?: number }).status !== 1; // 1: no such key
+	}
+}
+
+/**
+ * A git config file (#53 review C5): `config` or `config.worktree` anywhere below a `.git`, a bare repository's `config` (next to `HEAD`
+ * and `objects`, review R9), `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`.
+ */
+function isGitConfigFile(abs: string): boolean {
+	const p = abs.replace(/\\/g, "/").toLowerCase();
+	const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+	return /(^|\/)\.git\/(.*\/)?config(\.worktree)?$/.test(p) || (basename(p) === "config" && isGitDir(dirname(abs)))
+		|| [join(homedir(), ".gitconfig"), join(xdg, "git", "config")].some((c) => c.replace(/\\/g, "/").toLowerCase() === p);
+}
+/** A folder git reads as a repository's git folder: `HEAD`, `config` and `objects` in it (a `.git` folder, a bare repository). */
+const isGitDir = (dir: string) => ["HEAD", "config", "objects"].every((f) => existsSync(join(dir, f)));
+
+/**
+ * The start folders of a recursive reader (`words` from its name, `recursiveStarts`) that reads the `.git` folders below them (#53 review
+ * R4): `grep -r` unless an `--exclude-dir` skips `.git`, `rg` with `--hidden`, `-.`, `-uu` or more, `--unrestricted` or a positive glob
+ * (`-g '*'` lets it in), `ag -u`/`--hidden`/`--unrestricted`, `find -exec`; an option the reader does not know counts. ack and `git grep
+ * --no-index` skip it. Search tools' starts are read with their option values (`searchArgs`), as `recursiveCredentialRead` reads them.
+ */
+function gitDirWalkStarts(words: string[]): string[] {
+	const name = commandName(words[0] ?? "");
+	const found = recursiveStarts(words);
+	if (!found || !["find", "grep", "rg", "ag"].includes(name)) return [];
+	if (name === "find") return found.starts;
+	const sa = searchArgs(words, name);
+	const raw = words.slice(1);
+	const n = (o: string) => sa.opts.filter(([x]) => x === o).length;
+	const walks = sa.unknown || (name === "grep" ? !sa.opts.some(([x, v]) => x === "--exclude-dir" && fnmatch(v, ".git"))
+		: name === "ag" ? n("-u") > 0 || ["--hidden", "--unrestricted"].some((f) => hasLong("ag", raw, f))
+		: n("-.") > 0 || n("-u") > 1 || ["--hidden", "--unrestricted"].some((f) => hasLong("rg", raw, f)) || sa.opts.some(([x, v]) => ["-g", "--glob", "--iglob"].includes(x) && !v.startsWith("!")));
+	const starts = sa.unknown ? [...sa.operands, "."] : sa.given ? sa.operands : sa.operands.slice(1);
+	return walks ? (starts.length ? starts : ["."]) : [];
+}
+
+/**
+ * A word of simple command `words` (after the command word, globs expanded, `~`/`$HOME` read as the home folder, through links) that names a
+ * git config file whose URLs hold a token (`configHoldsUserinfo` on that file), or a recursive read that starts inside a `.git` (#53 review
+ * C5), or that starts in a repository whose `.git/config` (or bare `config`) holds one and reads the `.git` folder (`gitDirWalkStarts`, review R4):
+ * one config read per start. A repository further below the start is not looked for.
+ */
+export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths()): string | undefined {
+	try {
+		const home = homedir();
+		for (const v of words.slice(1).flatMap(wordValues).filter((x) => /config|[*?[]/i.test(x))) {
+			for (const p of GLOB_CHARS.test(v) ? globPaths(cwd, v, fsr) : [v]) {
+				const abs = resolve(cwd, piPath(p.replace(HOME_WORD, () => home)));
+				const file = [abs, fsr.real(abs)].find(isGitConfigFile);
+				if (file && configHoldsUserinfo(cwd, file)) return `${v} (a git config file whose URLs hold a token)`;
+			}
+		}
+		const reader = words.slice(commandIndex(words));
+		const walked = new Set(gitDirWalkStarts(reader));
+		for (const v of new Set([...(recursiveStarts(reader)?.starts ?? []), ...walked])) {
+			const real = fsr.real(resolve(cwd, piPath(v.replace(HOME_WORD, () => home))));
+			if (/(^|\/)\.git(\/|$)/i.test(real.replace(/\\/g, "/"))) return `${v} (a recursive read inside .git)`;
+			const config = isGitDir(join(real, ".git")) ? join(real, ".git", "config") : isGitDir(real) ? join(real, "config") : undefined;
+			if (walked.has(v) && config && configHoldsUserinfo(real, config)) return `${v} (a recursive read of a .git folder whose URLs hold a token)`;
+		}
+	} catch {
+		return `${words.slice(1).join(" ")} (too large to check)`;
+	}
+	return undefined;
+}
+
+/** Credential files in the home folder (#53), as paths from it, in every session; `**` entries hold token caches. */
+const HOME_CREDENTIALS = [".git-credentials", ".config/gh/hosts.yml", ".docker/config.json", ".aws/credentials", ".npmrc", ".netrc", ".pgpass", ".config/gcloud/**", ".azure/**"];
+/** One file each `**` entry may hold, for globs and folders above them. */
+const HOME_CREDENTIAL_SAMPLES = HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db"));
+/** The home folder as a word may start with it: `~` or `~user` (read as the home folder, fails closed), `$HOME`, `${HOME}`, `%USERPROFILE%`, `$env:USERPROFILE`, `$env:HOME`. */
+const HOME_WORD = /^(~[^/\\]*|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:(USERPROFILE|HOME))(?=[\\/]|$)/i;
+
+/**
+ * Whether path `p` names a credential file in the home folder (`HOME_CREDENTIALS`, #53), in any case: `HOME_WORD` read as the home folder
+ * (unless `expand` is false, for a quoted word), relative to `cwd` (without it, only an absolute path), a glob that may match one (also an
+ * absolute glob above the home folder, `/home/*\/.netrc`), and with `folder` a folder above one (a recursive read's start, a folder tool).
+ */
+export function isHomeCredentialPath(cwd: string | undefined, p: string, folder = false, expand = true): boolean {
+	const home = homedir().replace(/\\/g, "/");
+	// `~name/` is another user's home, read as ours: with `..` after it, or ending in a credential file, it counts anyway (#53 review R8).
+	const other = expand ? /^~[^/\\]+[/\\](.*)$/.exec(p)?.[1].replace(/\\/g, "/").toLowerCase() : undefined;
+	if (other !== undefined && (other.split("/").includes("..") || HOME_CREDENTIALS.some((c) => `/${other}`.endsWith(`/${c}`) || (c.endsWith("/**") && `/${other}`.includes(`/${c.slice(0, -2)}`))))) return true;
+	const v = piPath(expand ? p.replace(HOME_WORD, () => home) : p.startsWith("~") ? `./${p}` : p).replace(/\\/g, "/");
+	if (cwd === undefined && !isAbsolute(v)) return false;
+	const abs = resolve(cwd ?? "/", v).replace(/\\/g, "/");
+	if (GLOB_CHARS.test(abs)) {
+		// Segment by segment, as bash matches: a glob segment matches a dot name only when it starts with a dot (`/*/*` misses `.netrc`).
+		const pat = abs.split("/").map((x) => ({ x, g: segmentMatcher(x) }));
+		const matches = (path: string[]) => path.length === pat.length && path.every((x, n) => pat[n].g.test(x) && (!x.startsWith(".") || pat[n].x.startsWith(".")));
+		const files = HOME_CREDENTIAL_SAMPLES.map((s) => `${home}/${s}`.split("/"));
+		return files.some((f) => matches(f) || (folder && f.some((_, n) => n > 0 && matches(f.slice(0, n)))));
+	}
+	const rel = relative(home, abs).replace(/\\/g, "/").toLowerCase();
+	if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return false;
+	return HOME_CREDENTIALS.some((c) => globMatcher(c).test(rel)) || (folder && (rel === "" || HOME_CREDENTIAL_SAMPLES.some((s) => s.toLowerCase().startsWith(`${rel}/`))));
+}
+
+/**
+ * The words of `command` that name a credential file in the home folder (`isHomeCredentialPath`, #53): in each simple command as
+ * `printsCredentials` reads them (also in nested shell code and substitutions), relative to `cwd` and to a `cd` before them, with each
+ * word's `x=` and `-x` values and its raw spelling (backslashes kept: `type %USERPROFILE%\.aws\credentials`), and a recursive read's start
+ * above one. Quoted text is one word, and `~` in quotes stays literal; `echo`/`printf` words, search patterns and git's and gh's message
+ * values (`notPathWords`, `TEXT_OPTIONS`) are text, so `git commit -m 'parse ~/.netrc'` and `grep -rn '~/.npmrc' docs` name none. A link to one is
+ * a reader's link outside the project (`readerLinkHits`). Deeper than 4 levels or too long: one hit (fails closed).
+ */
+export function homeCredentialPaths(command: string, cwd?: string): string[] {
+	const hits = new Set<string>();
+	const top = new Set(scannedForms(command));
+	const seen = new WeakSet<string[]>();
+	let dir = cwd;
+	const failed = printerIn(command, (_n, words, k, toks) => {
+		if (k !== 0 || seen.has(words)) return false;
+		seen.add(words);
+		const ci = commandIndex(words);
+		const name = commandName(words[ci] ?? "");
+		if (name !== "echo" && name !== "printf") {
+			const drop = notPathWords(words.map((w) => `'${w.replace(/'/g, "'\\''")}'`).join(" "));
+			words.forEach((w, i) => {
+				// `-m`/`-t` give a message or title only to git and gh: `cat -t ~/.netrc` prints the file (#53 review R1).
+				if (drop.has(w) || (/^(git|gh)$/.test(name) && TEXT_OPTIONS.has(words[i - 1] ?? ""))) return;
+				const expand = !toks[i].q || (toks[i].q === '"' && !w.startsWith("~"));
+				for (const v of new Set([...wordValues(w), toks[i].raw])) if (isHomeCredentialPath(dir, v, false, expand)) hits.add(`${v} (a credential file in the home folder)`);
+			});
+			// cmd and PowerShell keep backslashes in their script (`cmd /c "type %USERPROFILE%\.netrc"`): read it from the raw words too.
+			if (/^(cmd|pwsh|powershell)$/.test(name)) for (const sc of shellScripts(toks.map((t) => t.raw)) ?? []) for (const h of homeCredentialPaths(sc, dir)) hits.add(h);
+			for (const v of recursiveStarts(words.slice(ci))?.starts ?? []) if (isHomeCredentialPath(dir, v, true)) hits.add(`${v} (a folder that holds a credential file in the home folder)`);
+		}
+		if (CD_COMMANDS.has(name)) dir = resolve(dir ?? "/", piPath((cdTarget(words, ci) ?? "~").replace(HOME_WORD, () => homedir())));
+		return false;
+	}, 0, (form) => {
+		if (top.has(form)) dir = cwd;
+		return false;
+	});
+	if (failed) hits.add("(too deep or too long to check)");
+	return [...hits];
+}
+
+/**
+ * For Pi's `read`, `grep`, `find` and `ls` tools (#53 review C4): a `path` (Pi's `~` and `@` rules, through links) that is a credential
+ * file in the home folder (`isHomeCredentialPath`; for `grep` and `find` also a folder above one), or a git config file whose URLs hold a
+ * token (`gitConfigReads`: for `read` the file; for `grep` and `find`, which run `rg --hidden` and `fd --hidden`, also a start in such a
+ * repository, review R4). For a `crew` role, also a `grep` that reaches a credential file in the project (`recursiveCredentialRead` as
+ * `rg --hidden`, which obeys .gitignore: an ignored `.env` is not read, #48 and re-review N2). The gate asks: a person decides, a crew role is refused.
+ */
+export function toolReadsCredential(cwd: string, tool: string, input: Record<string, unknown>, fsr = new RealPaths(), crew = false): string | undefined {
+	if (!["read", "grep", "find", "ls"].includes(tool)) return undefined;
+	const raw = String(input.path ?? input.file_path ?? ".");
+	const folder = tool === "grep" || tool === "find";
+	const real = fsr.real(resolve(cwd, piPath(raw)));
+	if (isHomeCredentialPath(cwd, raw, folder) || isHomeCredentialPath(undefined, real, folder)) return `${raw} (a credential file in the home folder)`;
+	if (tool === "ls") return undefined;
+	const config = gitConfigReads(cwd, folder ? ["rg", "--hidden", "-e", "x", raw] : ["read", raw], fsr);
+	if (config || !crew || tool !== "grep") return config;
+	const glob = typeof input.glob === "string" ? ["--glob", input.glob] : [];
+	return recursiveCredentialRead(cwd, ["rg", "--hidden", ...glob, "-e", String(input.pattern ?? ""), piPath(raw)], fsr, undefined, false, true);
+}
+
 /**
  * Whether a command prints a stored credential (#52): `gh auth token`, `gh auth status -t`/`--show-token`, `git credential fill|get`, a
  * `git credential-*`, `git-credential-*` or `docker-credential-*` helper, `git config` on a `credential.*` or `http.*extraheader` key or
@@ -2137,24 +2678,29 @@ function credentialPrinterAt(name: string, words: string[], k: number): boolean 
  * Deeper than 4 levels, over MAX_READ_CHARS, or a command it throws on, counts (fails closed). `gh auth status` alone does not.
  */
 export function printsCredentials(command: string, depth = 0): boolean {
+	return printerIn(command, credentialPrinterAt, depth, (form) => /\b(get-storedcredential|convertfrom-securestring)\b|\.getnetworkcredential\s*\(/i.test(form.replace(/['"`\\]/g, "")));
+}
+
+/** `printsCredentials`'s walker: whether `at` holds for a program word in `command`, or `text` for one of its spellings (fails closed). */
+function printerIn(command: string, at: (name: string, words: string[], k: number, toks: { word: string; raw: string; q?: string }[]) => boolean, depth = 0, text = (_form: string) => false): boolean {
 	try {
 		if (depth > MAX_OUTBOUND_DEPTH || command.length > MAX_READ_CHARS) return true;
 		return scannedForms(command).some((form) => {
-			if (/\b(get-storedcredential|convertfrom-securestring)\b|\.getnetworkcredential\s*\(/i.test(form.replace(/['"`\\]/g, ""))) return true;
-			if (substitutions(form).some((s) => printsCredentials(s, depth + 1))) return true;
+			if (text(form)) return true;
+			if (substitutions(form).some((s) => printerIn(s, at, depth + 1, text))) return true;
 			let words: string[] = [];
-			let raws: string[] = []; // with backslashes, for a Windows path (`C:\\bin\\gh.exe`)
+			let toks: { word: string; raw: string; q?: string }[] = []; // `raw` keeps backslashes, for a Windows path (`C:\\bin\\gh.exe`)
 			for (const t of [...lexShell(form), { op: ";" }]) {
 				if ("word" in t) {
 					words.push(t.word);
-					raws.push(t.raw);
+					toks.push(t);
 					continue;
 				}
-				if (words.some((w, k) => credentialPrinterAt(commandName(w), words, k) || credentialPrinterAt(commandName(raws[k]), words, k))) return true;
+				if (words.some((w, k) => at(commandName(w), words, k, toks) || at(commandName(toks[k].raw), words, k, toks))) return true;
 				const scripts = shellScripts(words);
-				if (!scripts || scripts.some((sc) => sc !== form && printsCredentials(sc, depth + 1))) return true;
+				if (!scripts || scripts.some((sc) => sc !== form && printerIn(sc, at, depth + 1, text))) return true;
 				words = [];
-				raws = [];
+				toks = [];
 			}
 			return false;
 		});
