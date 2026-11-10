@@ -338,13 +338,14 @@ function gitIn(root: string, cwd: string, args: string[]): string {
  * Whether rg (Pi's grep tool, `--hidden`) surely skips git-ignored file `abs` in repository `root` (#53 re-review 2, I1). rg's rules are
  * not git's: it also reads `.ignore` and `.rgignore`, and neither the repository's `core.excludesFile` nor an `[include]` in the global
  * config. So it counts as skipped only when no folder from `root` down to the file holds a `.ignore` or `.rgignore` or a `.gitignore` with
- * a `!` line, `.git` is a folder, and no config scope git reads but the global one sets `core.excludesFile` and none has an
+ * a `!` line or (below `root`) a `.git` (a submodule or nested repository: its own config decides), `.git` is a folder, no config scope
+ * git reads but the global one sets `core.excludesFile`, the global one as rg reads it (`rgExcludesFile`), and none has an
  * `[include]`/`[includeIf]` (the system config too). A file that cannot be read, or a git that fails, counts as read (fails closed).
  */
 function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 	for (let dir = dirname(abs); ; dir = dirname(dir)) {
 		const names = fsr.names(dir);
-		if (!names || names.includes(".ignore") || names.includes(".rgignore")) return false;
+		if (!names || names.includes(".ignore") || names.includes(".rgignore") || (dir !== root && names.includes(".git"))) return false;
 		try {
 			if (names.includes(".gitignore") && /^\s*!/m.test(readFileSync(join(dir, ".gitignore"), "utf8"))) return false;
 		} catch {
@@ -356,10 +357,25 @@ function rgSkipsIgnored(root: string, abs: string, fsr: RealPaths): boolean {
 	// One call over every scope git reads (system, global, local, worktree, command; GIT_CONFIG_NOSYSTEM and GIT_CONFIG_SYSTEM as git
 	// takes them): rg reads only the global `core.excludesFile`, and no include.
 	try {
-		const set = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^(core\\.excludesfile|include(if)?\\..*)$"]);
-		return set.split("\n").filter(Boolean).every((l) => /^global\tcore\.excludesfile /.test(l));
+		const set = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^(core\\.excludesfile|include(if)?\\..*)$"]).split("\n").filter(Boolean);
+		return set.length === 1 && /^global\tcore\.excludesfile /.test(set[0]) && rgExcludesFile() === set[0].slice(set[0].indexOf(" ") + 1);
 	} catch (e) {
-		return (e as { status?: number }).status === 1; // 1: none set
+		return (e as { status?: number }).status === 1 && rgExcludesFile() === ""; // 1: none set, and rg must find none either
+	}
+}
+/**
+ * The global `core.excludesFile` as rg reads it (#53 re-review 4, I2): the `ignore` crate takes the first `excludesfile` line, in any
+ * section, of ~/.gitconfig, else of the XDG config, with a line regex. "" for no such line; undefined (rg may read another file than git)
+ * for two lines, an empty value or one with a space, `"`, `;` or `#`, or a config that cannot be read.
+ */
+function rgExcludesFile(): string | undefined {
+	const files = [join(homedir(), ".gitconfig"), join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "git", "config")];
+	try {
+		const lines = files.flatMap((f) => (existsSync(f) ? (readFileSync(f, "utf8").match(/^\s*excludesfile\s*=.*$/gim) ?? []) : []));
+		const v = lines[0]?.replace(/^\s*excludesfile\s*=/i, "").trim() ?? "";
+		return lines.length > 1 || (lines.length === 1 && !/^[^\s";#]+$/.test(v)) ? undefined : v;
+	} catch {
+		return undefined;
 	}
 }
 
@@ -2355,7 +2371,7 @@ const gitConfigLists = (a: string) => /^(-l|list)$/.test(a) || (a.split("=")[0] 
 const gitVarLists = (sub: string | undefined, args: string[]) => sub === "var" && args.some((a) => a === "-l" || longStart(a, "--list"));
 
 /** Programs that run no later word as a command (nor code from a value), so a printer word after them is data (`xargs grep -l git`): readers, search tools, writers, formatters and linters. */
-const NO_LATER_PROGRAM = /^(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|echo|printf|which|where|wc|grep|egrep|fgrep|rg|ag|ack|cp|mv|rm|rmdir|mkdir|touch|tee|ln|chmod|chown|cut|tr|uniq|gzip|gunzip|diff|less|more|file|stat|basename|dirname|realpath|readlink|du|nl|pr|prettier|eslint|tsc|biome|jq)$/;
+const NO_LATER_PROGRAM = /^(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|echo|printf|which|where|wc|grep|egrep|fgrep|rg|ag|ack|cp|mv|rm|rmdir|mkdir|touch|tee|ln|chmod|chown|cut|tr|uniq|gzip|gunzip|diff|less|more|file|stat|basename|dirname|realpath|readlink|du|nl|pr|prettier|eslint|tsc|biome)$/;
 /** GNU xargs options: flags, options whose value may be the next word, and those whose value is attached only (getopt's `::`). */
 const XARGS = { flags: "0prtx", values: "aEdILnPs", attached: "eil", longFlags: ["--null", "--interactive", "--no-run-if-empty", "--verbose", "--exit", "--show-limits", "--open-tty"], longValues: ["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"], longAttached: ["--eof", "--replace", "--max-lines"] };
 

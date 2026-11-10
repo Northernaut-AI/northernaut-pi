@@ -913,12 +913,55 @@ describe("#53 re-review 2: N1 to N4", () => {
 		}
 		assert.ok(await runs(), "an empty system config");
 	}));
+	test("I2: a global core.excludesFile skips an ignored .env only when rg's line parser reads the same value as git", () => withHome(async () => {
+		writeFileSync(join(home, "gi"), ".env\n");
+		mkdirSync(join(home, "g i"), { recursive: true });
+		writeFileSync(join(home, "g i", "x"), ".env\n");
+		const d = repo("i2", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, ["src/a.ts"]); // only the global excludes file ignores .env
+		const runs = async () => JSON.stringify(await gateWith("", { CREW_ROLE: "worker" }, { tool: grepTool({ pattern: "FAKE", path: "." }) }, d)) === JSON.stringify({ verdict: undefined, asked: [] });
+		const FORMS: [string, string][] = [
+			["a path with a space, as `git config --global` writes it", `[core]\n\texcludesFile = ${home}/g i/x\n`],
+			["a quoted value", `[core]\n\texcludesFile = "${home}/g i/x"\n`],
+			["two lines (git takes the last, rg the first)", `[core]\n\texcludesFile = /nonexistent\n\texcludesFile = ${home}/gi\n`],
+			["an excludesfile line in another section first", `[foo]\n\texcludesfile = /nonexistent\n[core]\n\texcludesFile = ${home}/gi\n`],
+			["a trailing comment", `[core]\n\texcludesFile = ${home}/gi ; note\n`],
+		];
+		try {
+			for (const [name, text] of FORMS) {
+				writeFileSync(join(home, ".gitconfig"), text);
+				assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), name);
+			}
+			// git sets none and reads its default ~/.config/git/ignore; rg takes the other section's line instead.
+			mkdirSync(join(home, ".config", "git"), { recursive: true });
+			writeFileSync(join(home, ".config", "git", "ignore"), ".env\n");
+			writeFileSync(join(home, ".gitconfig"), "[foo]\n\texcludesfile = /nonexistent\n");
+			assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), "no core.excludesFile, another section's line");
+			rmSync(join(home, ".config", "git", "ignore"));
+			for (const text of [`[core]\n\texcludesFile = ${home}/gi\n`, `[Core]\n\tExcludesFile=${home}/gi\n`]) {
+				writeFileSync(join(home, ".gitconfig"), text);
+				assert.ok(await runs(), text);
+			}
+		} finally {
+			writeFileSync(join(home, ".gitconfig"), "");
+		}
+	}));
+	test("I3: a submodule below the search start keeps the full listing (its own config may ignore the file)", () => withHome(async () => {
+		const up = repo("i3-up", { "a": "x\n" }, ["a"]);
+		const d = repo("i3-super", { "b": "x\n" }, ["b"]);
+		git(d, "-c", "protocol.file.allow=always", "submodule", "add", "-q", up, "sub");
+		git(d, "commit", "-qm", "sub");
+		writeFileSync(join(d, "sub", ".env"), "FAKE=1\n");
+		writeFileSync(join(d, "ex"), ".env\n");
+		git(join(d, "sub"), "config", "core.excludesFile", join(d, "ex"));
+		for (const path of [".", "sub"]) assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path })), path);
+	}));
 	test("xargs: formatters and linters end the scan; a replacement string as the program still counts", async () => {
 		const c = "git ls-files | xargs -I{} npx prettier --check {}";
 		assert.equal(printsCredentials(c), false);
 		assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }), { verdict: undefined, asked: [c] });
-		for (const x of ["xargs -I{} npx eslint {}", "xargs tsc --noEmit", "xargs biome check", "xargs jq . gh"]) assert.equal(printsCredentials(x), false, x);
-		assert.equal(printsCredentials("xargs -I{} npx {} auth token"), true);
+		for (const x of ["xargs -I{} npx eslint {}", "xargs tsc --noEmit", "xargs biome check"]) assert.equal(printsCredentials(x), false, x);
+		// jq runs code from its argument (M3): it does not end the scan.
+		for (const x of ["xargs -I{} npx {} auth token", "printf env | xargs -I{} jq -n {}"]) assert.equal(printsCredentials(x), true, x);
 	});
 	test("N3: the outside-path scan reads `-t`/`-m` values of every program but git and gh", async () => {
 		for (const c of ["cat -t /etc/hostname", "cat -t ../x", "sort -m /etc/hostname", "pr -m /etc/hostname", "wc -m /etc/hostname", "ls -t /etc"]) {
