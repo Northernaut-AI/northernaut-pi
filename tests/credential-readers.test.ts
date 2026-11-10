@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand, withNested } from "../extensions/lib/gate-rules.ts";
 
 /** A path as a bash command spells it: `/` for `\` (bash eats a `\`, so the gate refuses one), a name with a space as one quoted word. */
 const sh = (p: string) => {
@@ -2129,4 +2129,55 @@ describe("rarer gate gaps (#65, #66)", () => {
 			assert.deepEqual(await gateWith("", crew, { tool }, d), { verdict: undefined, asked: [] }, JSON.stringify(tool));
 		}
 	}));
+});
+
+describe("readers wrapped in timeout, env, bash -c and the like (#72)", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-wrap-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "pipe" }).toString();
+	const d = join(base, "p72");
+	mkdirSync(join(d, "src"), { recursive: true });
+	git(d, "init", "-q");
+	writeFileSync(join(d, ".env"), "FAKE=1\n");
+	writeFileSync(join(d, "src/a.ts"), "FAKE\n");
+	git(d, "add", "-f", ".env", "src/a.ts");
+	git(d, "commit", "-qm", "init");
+	const crew = { CREW_ROLE: "worker" };
+	/** A reader's words wrapped in each runner of the issue. */
+	const WRAPS = (inner: string) => [`timeout 5 ${inner}`, `timeout -k 2 5 ${inner}`, `nice -n 5 ${inner}`, `nohup ${inner}`, `env ${inner}`, `env -u X ${inner}`, `env X=1 ${inner}`, `env -S '${inner}'`, `stdbuf -oL ${inner}`,
+		`stdbuf -o L ${inner}`, `ionice -c 3 ${inner}`, `bash -c "${inner}"`, `sh -c '${inner}'`, `zsh -c '${inner}'`, `eval ${inner}`, `echo x | xargs ${inner}`, `timeout 9 bash -c "env X=1 ${inner}"`, `watch -n 1 ${inner}`];
+
+	test("#48 check: rg --hidden with a credential file below the start is refused for crew in every wrapper", async () => {
+		assert.ok(await crewRefused("rg --hidden FAKE", d), "unwrapped");
+		for (const c of WRAPS("rg --hidden FAKE")) assert.ok(await crewRefused(c, d), c);
+	});
+	test("#68 glob rule: rg -g '*' is refused in every wrapper, for a person too", async () => {
+		for (const c of ["rg -g '*' FAKE", ...WRAPS("rg -g '*' FAKE")]) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.ok(await asPerson(c, d), c);
+		}
+	});
+	test("history reader: git log -p and git show with a tracked .env are refused for crew in every wrapper", async () => {
+		for (const inner of ["git log -p", "git show HEAD"]) {
+			assert.ok(await crewRefused(inner, d), inner);
+			for (const c of WRAPS(inner)) assert.ok(await crewRefused(c, d), c);
+		}
+	});
+	test("the credential walk sees a cd inside the script", async () => {
+		assert.ok(await crewRefused("bash -c 'cd src && git log -p'", d));
+		assert.ok(await crewRefused("cd src && bash -c 'git log -p'", d));
+	});
+	test("a script that cannot be read is unchecked: a variable as the command, nesting past the limit, PowerShell's encoded command", async () => {
+		assert.equal(withNested(shellSegments("bash -c '$CMD --hidden FAKE'")), undefined);
+		assert.equal(withNested(shellSegments("eval \"$x\"")), undefined);
+		assert.equal(withNested(shellSegments("sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c ls\\\\\\\"\\\"'\"")), undefined);
+		assert.equal(withNested(shellSegments("pwsh -EncodedCommand abc")), undefined);
+		for (const c of ["bash -c '$CMD --hidden FAKE'", "eval \"$x\"", "pwsh -EncodedCommand abc"]) assert.ok(await crewRefused(c, d), c);
+	});
+	test("the common reads still run: rg with a pattern and git status, wrapped or not, go to Jev as before", async () => {
+		for (const c of ["timeout 5 rg FAKE src", "bash -c 'git status'", "nice -n 5 rg FAKE src", "timeout 5 git log --oneline", "timeout 5 git status --short", "sh -c 'ls -a'", "bash -c 'rg FAKE src'", "echo x | xargs rg FAKE src"]) {
+			assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		}
+		for (const c of ["rg FAKE src", "git log --oneline", "git status", "ls -a", "cat src/*"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
 });

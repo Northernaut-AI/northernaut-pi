@@ -40,7 +40,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FS_BUDGET, RealPaths, bashSkipsDotfiles, credentialReadIn, crewStateHit, environFileLink, gitConfigReads, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, bashSkipsDotfiles, withNested, credentialReadIn, crewStateHit, environFileLink, gitConfigReads, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -112,7 +112,9 @@ export default function (pi: ExtensionAPI) {
 			const segments = shellSegments(command);
 			// For the recursive readers a redirection's target is never a search start (`grep -r KEY > out` searches `.`); an input file
 			// stays a read (#55 follow-up). The link checks keep every target: `echo x > dangle` writes through a dangling link (review I4).
-			const searches = shellSegments(command, false);
+			// A script a command runs (`bash -c`, `eval`, `env -S`) is read as the commands it holds; one that cannot be read is unchecked (#72).
+			const nested = withNested(shellSegments(command, false));
+			const searches = nested ?? [];
 			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
 			const recursive = searches.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
 			// Before the grants: what is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a
@@ -122,7 +124,7 @@ export default function (pi: ExtensionAPI) {
 			const credentialRead = !!role && searches.some((_, n) => credentialReadIn(ctx.cwd, searches, n, fsr) !== undefined);
 			// In every session: a remote URL listing, or a read of a git config file, when a URL there holds a token (#53).
 			const remote = printsRemoteUrl(ctx.cwd, command) || searches.some((w) => gitConfigReads(ctx.cwd, w, fsr) !== undefined);
-			if (link === "environ" || readerLink !== undefined || recursive || credentialRead || printsEnvironment(command) || remote) return ask(ctx, "Unchecked command", command);
+			if (link === "environ" || readerLink !== undefined || !nested || recursive || credentialRead || printsEnvironment(command) || remote) return ask(ctx, "Unchecked command", command);
 			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
 			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
 			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.

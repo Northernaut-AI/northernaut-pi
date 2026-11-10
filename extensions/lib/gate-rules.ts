@@ -1833,11 +1833,12 @@ const GH_WRITE_VERBS = new Set([
 	"transfer", "pin", "unpin", "develop", "archive", "unarchive", "rename", "sync", "fork", "set", "add", "remove",
 	"cancel", "rerun", "enable", "disable", "ready", "revert", "update-branch",
 ]);
-const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice"]);
+const WRAPPERS = new Set(["command", "env", "exec", "nohup", "time", "sudo", "xargs", "nice", "timeout", "stdbuf", "ionice"]);
 /** A wrapper's options whose value is the next word. env's `-S` is not one: its value is the command line (isOutbound splits it). */
 const WRAPPER_VALUE_OPTS: Record<string, string[]> = {
 	env: ["-u", "--unset", "-C", "--chdir"], sudo: ["-u", "-g", "-C", "-D", "-p", "-R", "-r", "-T", "-t", "-U"], nice: ["-n"], exec: ["-a"], time: ["-o", "-f", "--output", "--format"],
 	xargs: ["-I", "-n", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"],
+	timeout: ["-k", "-s", "--kill-after", "--signal"], stdbuf: ["-i", "-o", "-e", "--input", "--output", "--error"], ionice: ["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"],
 };
 /** Shell keywords and builtins that come before the real command word (`{ cd; }`, `if :; then cd; fi`, `builtin cd`). */
 const KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "case", "esac", "in", "builtin", "coproc", "time", "exec", "nohup", "env", "command", "function", "select", "[[", "]]"]);
@@ -1858,9 +1859,11 @@ function commandName(word: string): string {
 function commandIndex(words: string[]): number {
 	let i = 0;
 	let wrapper = "";
-	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")))) {
-		if (WRAPPERS.has(commandName(words[i]))) wrapper = commandName(words[i]);
+	let duration = false; // `timeout 5 cmd`: the first word that is no option is the duration, not the command (#72)
+	while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(commandName(words[i])) || KEYWORDS.has(words[i]) || (i > 0 && words[i].startsWith("-")) || (duration && !words[i].startsWith("-")))) {
+		if (WRAPPERS.has(commandName(words[i]))) [wrapper, duration] = [commandName(words[i]), commandName(words[i]) === "timeout"];
 		else if (WRAPPER_VALUE_OPTS[wrapper]?.includes(words[i])) i++; // `env -u CREW_ROLE crew bench`: CREW_ROLE is no command
+		else if (duration && !words[i].startsWith("-")) duration = false;
 		i++;
 	}
 	return i;
@@ -1986,8 +1989,13 @@ function shellScripts(words: string[]): string[] | undefined {
 			const eq = rest.find((w) => w.startsWith("--command="));
 			if (eq) out.push(eq.slice("--command=".length));
 			if (k >= 0) out.push(rest.slice(k + 1).find((w) => !w.startsWith("-")) ?? "");
-		} else if (name === "eval" || name === "watch") out.push(rest.filter((w) => !w.startsWith("-")).join(" "));
-		else if (name === "parallel" || name === "rush") out.push(rest.filter((w) => !w.startsWith("-")).join(" ")); // each job runs in a shell
+		} else if (name === "eval") out.push(rest.join(" ")); // every word is the command's: `eval rg --hidden x` keeps `--hidden` (#72)
+		else if (name === "watch" || name === "parallel" || name === "rush") {
+			// Leading options (and a value of watch's `-n`) are the program's own; the command after them keeps its options (#72). Each job runs in a shell.
+			let k = 0;
+			while (k < rest.length && rest[k].startsWith("-")) k += name === "watch" && /^(-n|--interval)$/.test(rest[k]) ? 2 : 1;
+			out.push(rest.slice(k).join(" "));
+		}
 		else if (name === "ssh") out.push(rest.join(" "));
 		else if (name === "pwsh" || name === "powershell") {
 			if (at(/^-e(c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?$/i) >= 0) return undefined;
@@ -2033,6 +2041,29 @@ function shellScripts(words: string[]): string[] | undefined {
 			const opt = rest[k] ?? "";
 			const value = opt.replace(/^(-[A-Za-z]*S|--split-string=?)/, "");
 			if (k >= 0) out.push([value || (rest[k + 1] ?? ""), ...rest.slice(k + (value ? 1 : 2))].join(" "));
+		}
+	}
+	return out;
+}
+
+/**
+ * `segments` with the segments of each script a command runs (`shellScripts`: `bash -c`, `eval`, `env -S`, a git alias...) put right after it,
+ * nested scripts too, so every recursive-reader, history and glob check also reads the inner command (#72). Undefined when that cannot be
+ * done (fails closed): a script that cannot be read (PowerShell's `-EncodedCommand`), nesting past `MAX_OUTBOUND_DEPTH`, or an inner command
+ * word built by the shell (`$cmd`, a backtick).
+ */
+export function withNested(segments: string[][], depth = 0): string[][] | undefined {
+	const out: string[][] = [];
+	for (const words of segments) {
+		out.push(words);
+		const scripts = shellScripts(words);
+		if (!scripts || (scripts.length && depth >= MAX_OUTBOUND_DEPTH)) return undefined;
+		for (const script of scripts) {
+			const inner = shellSegments(script, false);
+			if (inner.some((w) => /[$`]/.test(w[commandIndex(w)] ?? ""))) return undefined;
+			const nested = withNested(inner, depth + 1);
+			if (!nested) return undefined;
+			out.push(...nested);
 		}
 	}
 	return out;
