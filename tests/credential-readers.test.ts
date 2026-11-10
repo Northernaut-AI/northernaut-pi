@@ -641,14 +641,14 @@ describe("git diff, log -p and show on a tracked credential file, for crew roles
 		"git cat-file -p HEAD:.env", "git cat-file --batch-all-objects --batch", "git diff-tree -p HEAD", "git diff-index -p HEAD~1", "git grep FAKE", "git grep -n FAKE -- .", "git -c alias.l='log -p' l -1", "git -C ../tracked diff HEAD~1",
 		// Review R3: objects that are no `<rev>:<path>` blob print content, whatever the pathspec; and the forms that open files.
 		"git show :/c2", "git show :/c1", "git show HEAD~1:src/a.ts :/c2", "git show 'main@{2020-01-01 10:00}'", "git show :0:.env", "git show 'HEAD^{/a:b}'", "git show :0:.env -- src", "git cat-file -p :0:.env",
-		"git cat-file blob :.env", "git grep -l -Ocat FAKE", "git stash show --stat -p",
+		"git cat-file blob :.env", "git grep -l -Ocat FAKE", "git stash show --stat -p", "git show stash@{0}:.env", "git show 'HEAD@{1 hour ago}:.env'",
 	];
 	const STAY = [
 		"git diff HEAD~1 -- src", "git diff HEAD -- src/a.ts", "git log -p -- src", "git show HEAD -- src", "git log --oneline", "git log --stat", "git log --oneline --graph --decorate -n 5", "git log --format=%H%n%B -3", "git whatchanged",
 		"git format-patch -1", "git status", "git diff HEAD~1 --stat", "git diff HEAD~1 --name-only", "git show --stat", "git diff HEAD~1 src/a.ts", "git show HEAD:src/a.ts", "git cat-file -t HEAD", "git grep FAKE src", "git diff", "git diff --cached", "git -C . diff",
 		// Review rulings: a blob by `<rev>:<path>`, attached `-S`/`-G` before a pathspec, git grep's name and count forms, `stash show --stat`.
 		"git cat-file blob HEAD:src/a.ts", "git cat-file -p HEAD~1:src/a.ts", "git log -p -Sx src", "git log -p -Gx src", "git grep -l FAKE", "git grep -c FAKE", "git grep -il FAKE", "git grep --count FAKE", "git grep -q FAKE",
-		"git grep --files-without-match FAKE", "git stash show --stat", "git stash show --name-only",
+		"git grep --files-without-match FAKE", "git stash show --stat", "git stash show --name-only", "git show HEAD@{0}:src/a.ts", "git show stash@{0}:src/a.ts",
 	];
 	for (const c of READERS) test(`reaches .env: ${c}`, () => assert.equal(reach(c, c.includes("../tracked") ? clean : repo), c.includes("../tracked") ? "../tracked/.env" : ".env"));
 	for (const c of STAY) test(`reaches none: ${c}`, () => assert.equal(reach(c), undefined));
@@ -808,5 +808,46 @@ describe("#53 re-review: the exact repros (R1 to R10), and the narrowed stops", 
 	test("narrowed stops: attached `-Sx`, git grep `-l`/`-c`, `stash show --stat` no longer stop a crew role", async () => {
 		for (const c of ["git log -p -Sx src", "git log -p -Gx src"]) assert.ok(await ranNoCheck(c, { CREW_ROLE: "worker" }, env), c);
 		for (const c of ["git grep -l FAKE", "git grep -c FAKE", "git stash show --stat"]) assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker" }, { rating: 0 }, env), { verdict: undefined, asked: [c] }, c);
+	});
+});
+
+describe("#53 re-review 2: N1 to N4", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-cred-r3-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "ignore" });
+	const repo = (name: string, files: Record<string, string>, track: string[]) => {
+		const d = join(base, name);
+		mkdirSync(join(d, "src"), { recursive: true });
+		git(d, "init", "-q");
+		for (const [f, text] of Object.entries(files)) writeFileSync(join(d, f), text);
+		git(d, "add", "-f", ...track);
+		git(d, "commit", "-qm", "init");
+		return d;
+	};
+	const grepTool = (input: Record<string, unknown>) => ({ toolName: "grep", input });
+
+	test("N1: under xargs an unknown word keeps the scan going; a program known to run no later word ends it", () => {
+		for (const c of ["echo token | xargs unbuffer gh auth", "xargs chronic gh auth", "echo gh | xargs -I{} unbuffer {} auth token"]) assert.equal(printsCredentials(c), true, c);
+		for (const c of ["xargs grep -l git", "xargs gh pr list", "xargs mytool arg", "xargs cat gh", "ls | xargs wc -l"]) assert.equal(printsCredentials(c), false, c);
+	});
+	test("N2: Pi's grep tool obeys .gitignore: an ignored untracked .env runs for crew; a tracked, not ignored or let-in one is refused", async () => {
+		const ignored = repo("ignored", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
+		const crew = { CREW_ROLE: "worker" };
+		for (const input of [{ pattern: "FAKE", path: "." }, { pattern: "FAKE" }]) assert.deepEqual(await gateWith("", crew, { tool: grepTool(input) }, ignored), { verdict: undefined, asked: [] }, JSON.stringify(input));
+		const open = repo("open", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, ["src/a.ts"]);
+		assert.ok(await crewRefused("", open, grepTool({ pattern: "FAKE", path: "." })));
+		writeFileSync(join(ignored, ".ignore"), "!.env\n");
+		try {
+			assert.ok(await crewRefused("", ignored, grepTool({ pattern: "FAKE", path: "." })));
+		} finally {
+			rmSync(join(ignored, ".ignore"));
+		}
+	});
+	test("N3: the outside-path scan reads `-t`/`-m` values of every program but git and gh", async () => {
+		for (const c of ["cat -t /etc/hostname", "cat -t ../x", "sort -m /etc/hostname", "pr -m /etc/hostname", "wc -m /etc/hostname", "ls -t /etc"]) {
+			assert.notDeepEqual(outsidePathsInCommand(proj, c), [], c);
+			assert.ok(await crewRefused(c), c);
+		}
+		for (const c of ["git commit -m ../x", "gh pr create -t ../x", "git commit -m 'x'", "gh pr create -t 'x'", "git commit --message ../x"]) assert.deepEqual(outsidePathsInCommand(proj, c), [], c);
 	});
 });
