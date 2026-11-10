@@ -7,8 +7,17 @@ import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
 import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
+/** A path as a bash command spells it: `/` for `\` (bash eats a `\`, so the gate refuses one), a name with a space as one quoted word. */
+const sh = (p: string) => {
+	const s = p.replace(/\\/g, "/");
+	return /\s/.test(s) ? `"${s}"` : s;
+};
+/** A path as a git config value spells it: `/` for `\`, which git reads as an escape. */
+const gitPath = (p: string) => p.replace(/\\/g, "/");
+
 /** Fixture strings only: no test here runs a token or credential command, or reads a real credential file. */
 const proj = mkdtempSync(join(tmpdir(), "gate-cred-"));
+const noProc = process.platform === "win32" && "no /proc on Windows";
 after(() => rmSync(proj, { recursive: true, force: true }));
 
 /** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
@@ -160,7 +169,7 @@ describe("a recursive read that reaches a credential file in the project (#48)",
 	}
 	for (const c of NONE) test(`reaches none: ${c}`, () => assert.equal(reach(c), undefined));
 	test("crew: a read-only recursive read that reaches one is not read-only, also in a compound; a person keeps today's rule", () => {
-		for (const c of ["grep -r KEY .", "grep -rn KEY sub | head -3", `cd ${d} && rg --hidden KEY`, "rg -uu KEY", "grep -r --exclude=x KEY sub"]) {
+		for (const c of ["grep -r KEY .", "grep -rn KEY sub | head -3", `cd ${sh(d)} && rg --hidden KEY`, "rg -uu KEY", "grep -r --exclude=x KEY sub"]) {
 			assert.equal(isReadOnly(c, d, true, process.platform, undefined, true), false, c);
 			assert.equal(isReadOnly(c, d, true), true, `person: ${c}`);
 		}
@@ -315,12 +324,12 @@ describe("long-option starts count as getopt reads them (#43, #48)", () => {
 		test(`not recursive or hidden: ${c}`, () => assert.equal(reach(c), undefined));
 	}
 	for (const c of ["grep --recur KEY /proc", "grep --re KEY /", "grep --dir=recurse KEY /proc", "grep --deref KEY /proc", "git grep --no-ind KEY /proc"]) {
-		test(`/proc check: ${c}`, () => assert.equal(recursiveEnvironReader(a, shellWords(c)), "environ"));
+		test(`/proc check: ${c}`, { skip: c.includes("/proc") && noProc }, () => assert.equal(recursiveEnvironReader(a, shellWords(c)), "environ"));
 	}
 	for (const c of ["rg --fol foo src", "grep --deref foo src", "ag --foll foo src"]) {
 		test(`follows links: ${c}`, () => assert.equal(recursiveEnvironReader(a, shellWords(c)), "follows"));
 	}
-	test("a person session: an abbreviated recursive read of /proc is asked about, never Jev", async () => {
+	test("a person session: an abbreviated recursive read of /proc is asked about, never Jev", { skip: noProc }, async () => {
 		const { verdict, asked } = await gateWith("grep --recur KEY /proc", {}, { rating: 0 }, a);
 		assert.deepEqual([verdict?.block, asked], [true, []]);
 	});
@@ -486,7 +495,7 @@ describe("remote URLs that hold a token (#53, ruling 1)", () => {
 	}
 	test("plain URLs, scp-style and `ssh://git@` (a user name, no secret): no listing counts, and `git remote -v` stays read-only", () => {
 		for (const c of LISTINGS) assert.equal(printsRemoteUrl(plain, c), false, c);
-		for (const c of ["git remote -v", "git remote show origin", "git remote get-url origin", "cd " + plain + " && git remote -v"]) assert.equal(isReadOnly(c, plain, true), true, c);
+		for (const c of ["git remote -v", "git remote show origin", "git remote get-url origin", `cd ${sh(plain)} && git remote -v`]) assert.equal(isReadOnly(c, plain, true), true, c);
 	});
 	test("`-C` is read from its folder; `--git-dir`, `--work-tree` and `GIT_*=` count; without `cwd` a listing is not read-only", () => {
 		assert.equal(printsRemoteUrl(plain, "git -C . remote -v"), false);
@@ -529,18 +538,19 @@ describe("remote URLs that hold a token (#53, ruling 1)", () => {
 		const config = "[url \"https://FAKE@github.com/\"]\n\tinsteadOf = https://github.com/\n";
 		writeFileSync(join(home, ".gitconfig"), config);
 		writeFileSync(join(xdg, "git", "config"), config);
-		const saved = [process.env.HOME, process.env.XDG_CONFIG_HOME];
-		process.env.HOME = home;
+		const saved = [process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.USERPROFILE];
+		process.env.HOME = process.env.USERPROFILE = home;
 		process.env.XDG_CONFIG_HOME = xdg;
 		try {
-			for (const c of ["cat ~/.gitconfig", `cat ${join(home, ".gitconfig")}`, `cat ${join(xdg, "git", "config")}`]) assert.equal(isReadOnly(c, plain, true), false, c);
+			for (const c of ["cat ~/.gitconfig", `cat ${sh(join(home, ".gitconfig"))}`, `cat ${sh(join(xdg, "git", "config"))}`]) assert.equal(isReadOnly(c, plain, true), false, c);
 			assert.ok(await asPerson("", plain, { toolName: "read", input: { path: "~/.gitconfig" } }));
 			writeFileSync(join(home, ".gitconfig"), "[user]\n\tname = t\n");
 			assert.equal(isReadOnly("cat ~/.gitconfig", plain, true), true);
 		} finally {
-			[process.env.HOME, process.env.XDG_CONFIG_HOME] = saved;
+			[process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.USERPROFILE] = saved;
 			if (saved[0] === undefined) delete process.env.HOME;
 			if (saved[1] === undefined) delete process.env.XDG_CONFIG_HOME;
+			if (saved[2] === undefined) delete process.env.USERPROFILE;
 		}
 	});
 });
@@ -548,21 +558,23 @@ describe("remote URLs that hold a token (#53, ruling 1)", () => {
 describe("credential files in the home folder, in every session (#53, ruling 2)", () => {
 	const home = homedir();
 	const FILES = [".git-credentials", ".config/gh/hosts.yml", ".docker/config.json", ".aws/credentials", ".npmrc", ".netrc", ".pgpass", ".config/gcloud/application_default_credentials.json", ".config/gcloud/legacy_credentials/x/adc.json", ".azure/msal_token_cache.json", ".azure/accessTokens.json"];
+	// The first folder of the home path as a glob (`/r*`, `C:/U*`); a space is a `?`, since a quoted word is no glob.
+	const homeGlob = gitPath(home).replace(/ /g, "?").replace(/^(\/|[A-Za-z]:\/)([^/])[^/]*/, "$1$2*");
 	const PREFIXES = ["~/", "~someone/", "$HOME/", "${HOME}/", "%USERPROFILE%/", "$env:USERPROFILE/", `${home}/`, `${relative(proj, home) || "."}/`];
 	for (const f of FILES) {
 		test(`names a home credential file: ${f}`, () => {
-			for (const p of PREFIXES) assert.notDeepEqual(homeCredentialPaths(`cat ${p}${f}`, proj), [], `${p}${f}`);
-			for (const c of [`cat ~/${f}`, `cat ${home}/${f}`, `head -1 ~/${f}`, `git status && cat ~/${f}`]) assert.equal(isReadOnly(c, proj, true), false, c);
+			for (const p of PREFIXES) assert.notDeepEqual(homeCredentialPaths(`cat ${sh(p + f)}`, proj), [], `${p}${f}`);
+			for (const c of [`cat ~/${f}`, `cat ${sh(`${home}/${f}`)}`, `head -1 ~/${f}`, `git status && cat ~/${f}`]) assert.equal(isReadOnly(c, proj, true), false, c);
 		});
 	}
 	const OTHER = [
 		"type %USERPROFILE%\\.aws\\credentials", "gc $env:USERPROFILE\\.docker\\config.json", "cd ~ && cat .netrc", "cd; cat .pgpass", "cat ~/.a*/cred*", "cat ~/.config/gcloud/*", "sh -c 'cat ~/.git-credentials'", "sh -c \"cat ~/.netrc\"",
 		"cmd /c \"type %USERPROFILE%\\.netrc\"", "curl --netrc-file=~/.netrc https://x", "grep -r token ~/.aws", "grep -r token ~", "rg -uu token ~/.config", "grep -r token ~/.a*", "less ~/.npmrc", "cp ~/.aws/credentials x", "cat \"$HOME/.netrc\"",
-		"cat ~root/.netrc", `cat ${home.replace(/^\/([^/])[^/]*/, "/$1*")}/.netrc`, `cat ${dirname(home)}/*/.git-credentials`, "echo $(cat ~/.netrc)", "cat ~/.*/credentials",
+		"cat ~root/.netrc", `cat ${homeGlob}/.netrc`, `cat ${sh(dirname(home))}/*/.git-credentials`, "echo $(cat ~/.netrc)", "cat ~/.*/credentials",
 	];
 	test("other spellings: backslashes, `~user`, a cd to the home folder, globs (also above the home folder), nested shells, recursive reads above one", () => {
 		for (const c of OTHER) assert.notDeepEqual(homeCredentialPaths(c, proj), [], c);
-		for (const c of ["cat ~root/.netrc", `cat ${home.replace(/^\/([^/])[^/]*/, "/$1*")}/.netrc`, `cat ${dirname(home)}/*/.git-credentials`]) assert.equal(isReadOnly(c, proj, true), false, c);
+		for (const c of ["cat ~root/.netrc", `cat ${homeGlob}/.netrc`, `cat ${sh(dirname(home))}/*/.git-credentials`]) assert.equal(isReadOnly(c, proj, true), false, c);
 	});
 	const TEXT = ["git commit -m 'parse ~/.netrc'", "git commit -m \"see ~/.aws/credentials\"", "grep -rn '~/.npmrc' docs", "grep -rn ~/.npmrc docs", "echo see ~/.aws/credentials", "printf '%s\\n' ~/.netrc", "git log --grep '~/.netrc'", "cat '~/.netrc'"];
 	test("quoted text, echo/printf words, search patterns and messages are text: they name no home credential file (review I6)", () => {
@@ -709,6 +721,7 @@ describe("#53 re-review: the exact repros (R1 to R10), and the narrowed stops", 
 	const plain = repo("plain", "https://example.invalid/r.git");
 	const env = repo("env", "https://example.invalid/r.git", ["src/a.ts", ".env"]);
 	const home = homedir();
+	const homeBelowRoot = gitPath(home).replace(/^[A-Za-z]:/, "").replace(/ /g, "?"); // `/Users/Furkan?Kaya`: a quoted word would keep the `~root` literal
 
 	test("R1: `-t`/`-m` values are text only for git and gh: `cat -t ~/.netrc` names the file, in person and crew sessions", async () => {
 		for (const c of ["cat -t ~/.netrc", "cat -t ~/.aws/credentials", "pr -m ~/.netrc", "less -m ~/.netrc"]) assert.notDeepEqual(homeCredentialPaths(c, proj), [], c);
@@ -773,7 +786,7 @@ describe("#53 re-review: the exact repros (R1 to R10), and the narrowed stops", 
 		assert.equal(printsRemoteUrl(plain, `git -C ${relative(plain, token)} remote -v`), true);
 	});
 	test("R8: `~user/..` and another user's credential file count", () => {
-		for (const c of [`cat ~root/../${home.replace(/^\//, "")}/.netrc`, `cat ~root/..${home}/.netrc`, "cat ~someone/sub/.aws/credentials", "cat ~x/a/.config/gcloud/adc.json"]) assert.notDeepEqual(homeCredentialPaths(c, proj), [], c);
+		for (const c of [`cat ~root/../${homeBelowRoot.slice(1)}/.netrc`, `cat ~root/..${homeBelowRoot}/.netrc`, "cat ~someone/sub/.aws/credentials", "cat ~x/a/.config/gcloud/adc.json"]) assert.notDeepEqual(homeCredentialPaths(c, proj), [], c);
 		assert.deepEqual(homeCredentialPaths("cat ~someone/notes.txt", proj), []);
 	});
 	test("R9: a bare repository's config is a git config file", async () => {
@@ -840,10 +853,10 @@ describe("#53 re-review 2: N1 to N4", () => {
 	// The system config is a fixture file too (GIT_CONFIG_SYSTEM), so the machine's /etc/gitconfig does not decide the tests.
 	const system = join(home, "system-gitconfig");
 	writeFileSync(system, "");
-	const KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] as const;
+	const KEYS = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] as const;
 	const withHome = async (fn: () => Promise<void>) => {
 		const saved = KEYS.map((k) => process.env[k]);
-		[process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, join(home, ".config"), system];
+		[process.env.HOME, process.env.USERPROFILE, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, home, join(home, ".config"), system];
 		delete process.env.GIT_CONFIG_GLOBAL;
 		delete process.env.GIT_CONFIG_NOSYSTEM;
 		try {
@@ -884,10 +897,10 @@ describe("#53 re-review 2: N1 to N4", () => {
 		const plainIgnored = repo("i1-plain", { ".gitignore": ".env\n", ".env": env, "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
 		const runs = async () => JSON.stringify(await gateWith("", { CREW_ROLE: "worker" }, { tool: grepTool({ pattern: "FAKE", path: "." }) }, plainIgnored)) === JSON.stringify({ verdict: undefined, asked: [] });
 		assert.ok(await runs(), "a plain gitignored .env runs");
-		writeFileSync(join(home, ".gitconfig"), `[core]\n\texcludesFile = ${join(home, "gi")}\n`); // rg reads a global excludesFile itself
+		writeFileSync(join(home, ".gitconfig"), `[core]\n\texcludesFile = ${gitPath(join(home, "gi"))}\n`); // rg reads a global excludesFile itself
 		assert.ok(await runs(), "a global excludesFile runs");
-		writeFileSync(join(home, ".gitconfig.inc"), `[core]\n\texcludesFile = ${join(home, "gi")}\n`);
-		writeFileSync(join(home, ".gitconfig"), `[include]\n\tpath = ${join(home, ".gitconfig.inc")}\n`);
+		writeFileSync(join(home, ".gitconfig.inc"), `[core]\n\texcludesFile = ${gitPath(join(home, "gi"))}\n`);
+		writeFileSync(join(home, ".gitconfig"), `[include]\n\tpath = ${gitPath(join(home, ".gitconfig.inc"))}\n`);
 		try {
 			const d = repo("i1-include", { ".env": env, "src/a.ts": "x\n" }, ["src/a.ts"]);
 			writeFileSync(join(home, "gi"), ".env\n");
@@ -902,9 +915,9 @@ describe("#53 re-review 2: N1 to N4", () => {
 		const plainIgnored = repo("i1-system-plain", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
 		const runs = async () => JSON.stringify(await gateWith("", { CREW_ROLE: "worker" }, { tool: grepTool({ pattern: "FAKE", path: "." }) }, plainIgnored)) === JSON.stringify({ verdict: undefined, asked: [] });
 		try {
-			writeFileSync(system, `[core]\n\texcludesFile = ${join(home, "gi")}\n`);
+			writeFileSync(system, `[core]\n\texcludesFile = ${gitPath(join(home, "gi"))}\n`);
 			assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), "system core.excludesFile");
-			writeFileSync(system, `[includeIf "gitdir:/"]\n\tpath = ${join(home, "none")}\n`);
+			writeFileSync(system, `[includeIf "gitdir:/"]\n\tpath = ${gitPath(join(home, "none"))}\n`);
 			assert.ok(await crewRefused("", plainIgnored, grepTool({ pattern: "FAKE", path: "." })), "system includeIf");
 			process.env.GIT_CONFIG_NOSYSTEM = "1";
 			assert.ok(await runs(), "GIT_CONFIG_NOSYSTEM: the system config is not read");
@@ -921,11 +934,11 @@ describe("#53 re-review 2: N1 to N4", () => {
 		const d = repo("i2", { ".env": "FAKE=1\n", "src/a.ts": "x\n" }, ["src/a.ts"]); // only the global excludes file ignores .env
 		const runs = async () => JSON.stringify(await gateWith("", { CREW_ROLE: "worker" }, { tool: grepTool({ pattern: "FAKE", path: "." }) }, d)) === JSON.stringify({ verdict: undefined, asked: [] });
 		const FORMS: [string, string][] = [
-			["a path with a space, as `git config --global` writes it", `[core]\n\texcludesFile = ${home}/g i/x\n`],
-			["a quoted value", `[core]\n\texcludesFile = "${home}/g i/x"\n`],
-			["two lines (git takes the last, rg the first)", `[core]\n\texcludesFile = /nonexistent\n\texcludesFile = ${home}/gi\n`],
-			["an excludesfile line in another section first", `[foo]\n\texcludesfile = /nonexistent\n[core]\n\texcludesFile = ${home}/gi\n`],
-			["a trailing comment", `[core]\n\texcludesFile = ${home}/gi ; note\n`],
+			["a path with a space, as `git config --global` writes it", `[core]\n\texcludesFile = ${gitPath(home)}/g i/x\n`],
+			["a quoted value", `[core]\n\texcludesFile = "${gitPath(home)}/g i/x"\n`],
+			["two lines (git takes the last, rg the first)", `[core]\n\texcludesFile = /nonexistent\n\texcludesFile = ${gitPath(home)}/gi\n`],
+			["an excludesfile line in another section first", `[foo]\n\texcludesfile = /nonexistent\n[core]\n\texcludesFile = ${gitPath(home)}/gi\n`],
+			["a trailing comment", `[core]\n\texcludesFile = ${gitPath(home)}/gi ; note\n`],
 		];
 		try {
 			for (const [name, text] of FORMS) {
@@ -938,7 +951,7 @@ describe("#53 re-review 2: N1 to N4", () => {
 			writeFileSync(join(home, ".gitconfig"), "[foo]\n\texcludesfile = /nonexistent\n");
 			assert.ok(await crewRefused("", d, grepTool({ pattern: "FAKE", path: "." })), "no core.excludesFile, another section's line");
 			rmSync(join(home, ".config", "git", "ignore"));
-			for (const text of [`[core]\n\texcludesFile = ${home}/gi\n`, `[Core]\n\tExcludesFile=${home}/gi\n`]) {
+			for (const text of [`[core]\n\texcludesFile = ${gitPath(home)}/gi\n`, `[Core]\n\tExcludesFile=${gitPath(home)}/gi\n`]) {
 				writeFileSync(join(home, ".gitconfig"), text);
 				assert.ok(await runs(), text);
 			}
@@ -995,10 +1008,10 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 	const home = join(base, "home");
 	mkdirSync(home);
 	writeFileSync(join(home, "system-gitconfig"), "");
-	const KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
+	const KEYS = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"] as const;
 	const withHome = async (fn: () => Promise<void>) => {
 		const saved = KEYS.map((k) => process.env[k]);
-		[process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, join(home, ".config"), join(home, "system-gitconfig")];
+		[process.env.HOME, process.env.USERPROFILE, process.env.XDG_CONFIG_HOME, process.env.GIT_CONFIG_SYSTEM] = [home, home, join(home, ".config"), join(home, "system-gitconfig")];
 		for (const k of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "RIPGREP_CONFIG_PATH"]) delete process.env[k];
 		try {
 			await fn();
@@ -1011,7 +1024,7 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 
 	test("#56: a gitignored untracked .env: crew `rg --hidden FAKE` runs with no Jev, as Pi's grep tool does; no-ignore forms, globs and other readers are refused", () => withHome(async () => {
 		const d = repo("ignored", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "x\n" }, [".gitignore", "src/a.ts"]);
-		for (const c of ["rg --hidden FAKE", "rg -. FAKE", "rg --hidden -n FAKE .", `cd ${d} && rg --hidden FAKE`, "rg --hidden FAKE | sort", "rg --hidden -g '!*.md' FAKE"]) assert.ok(await ranNoCheck(c, crew, d), c);
+		for (const c of ["rg --hidden FAKE", "rg -. FAKE", "rg --hidden -n FAKE .", `cd ${sh(d)} && rg --hidden FAKE`, "rg --hidden FAKE | sort", "rg --hidden -g '!*.md' FAKE"]) assert.ok(await ranNoCheck(c, crew, d), c);
 		for (const c of ["rg -uu FAKE", "rg -uuu FAKE", "rg --hidden -u FAKE", "rg --hidden --no-ignore FAKE", "rg --hidden --no-ignore-vcs FAKE", "rg --unrestricted FAKE", "rg --hidden -g .env FAKE", "rg --hidden --iglob '*.ENV' FAKE", "rg -g '{.env,x}' FAKE", "rg --hidden -g '*.{env,ts}' FAKE", "rg -g '.e\\nv' FAKE",
 			"ag --hidden FAKE", "ag -u FAKE", "grep -r FAKE .", "ack FAKE", "git grep --no-index FAKE"]) assert.ok(await crewRefused(c, d), c);
 		// A positive glob overrides .gitignore in Pi's grep tool too (a #53 gap): refused.
@@ -1912,7 +1925,7 @@ describe("rarer gate gaps (#65, #66)", () => {
 		assert.ok(await crewRefused(`cd "${tracked}" && git log -p`, tracked));
 	}));
 	test("#66 item 2: bash's `*`, `?` and `[...]` match no dotfile, so `cat /dir/*` with a .env in /dir is no credential read; `.*`, a literal name, dotglob and PowerShell still are", () => withHome(async () => {
-		const dir = join(base, "p66-dots");
+		const dir = gitPath(join(base, "p66-dots")); // bash spelling: a `\` is its escape
 		mkdirSync(dir);
 		for (const f of [".env", "notes.txt", "a.txt"]) writeFileSync(join(dir, f), "FAKE\n");
 		const cwd = repo("p66-dots-proj", { "a.ts": "x\n" }, ["a.ts"]);

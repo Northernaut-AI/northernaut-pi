@@ -22,3 +22,13 @@ jobs:
         env:
           CREW_E2E_REQUIRED: "1"
           NPI_E2E_PI: ${{ runner.temp }}/pi/node_modules/.bin/pi
+  # The runner's temp folder is an 8.3 path (C:\Users\RUNNER~1\...), so this job runs the gate's path-spelling cases for real (#62).
+  # No `npm ci` (no lockfile, no dependencies: ADR 0005), no Pi and no typecheck: the e2e tests skip without NPI_E2E_PI, and the Linux job holds both.
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - run: npm test

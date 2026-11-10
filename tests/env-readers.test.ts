@@ -8,6 +8,7 @@ import { MAX_READ_CHARS, readsFileOperands, environFileLink, isOutbound, isReadO
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
+const noProc = process.platform === "win32" && "no /proc on Windows";
 after(() => rmSync(proj, { recursive: true, force: true }));
 
 const ENV_READERS = ["env", "env FOO=1 node x.js", "/usr/bin/env", "printenv TYPESAFE_API_KEY", "printenv", "npm test && env", "set", "npm test; set", "declare -x", "declare -p", "typeset -x", "export -p", "export", "compgen -e", "cat /proc/self/environ", "cat /proc/1/environ",
@@ -215,7 +216,7 @@ describe("a recursive read from /, /proc or below is an environment reader and n
 	const READERS = ["grep -r KEY /proc/self", "grep -R KEY /proc", "grep -rn KEY /", "grep --recursive KEY /proc/1", "grep -d recurse KEY /proc", "grep -drecurse KEY /proc", "grep --directories=recurse KEY /",
 		"grep -rn -e KEY /proc", "grep -rf pats /proc", "grep -r -A 3 KEY /", "rg KEY /proc", "rg KEY /", "rg KEY //", "rg KEY /.", "rg KEY /*", "rg KEY /pr?c", "rg KEY ../../../../../../../../..", "rg KEY /proc/self/root",
 		"rg KEY /proc/self/cwd", "rg -e KEY /proc", "sudo rg KEY /proc", "ag KEY /proc", "ack KEY /", "git grep --no-index KEY /proc", "find /proc -name x -exec cat {} ;", "find / -execdir grep KEY {} +", "find -P /proc -ok cat {} ;"];
-	test("each recursive reader and start path counts; a read-only one is not read-only", () => {
+	test("each recursive reader and start path counts; a read-only one is not read-only", { skip: noProc }, () => {
 		for (const c of READERS) {
 			assert.equal(reads(c), "environ", c);
 			assert.equal(isReadOnly(c, proj, true), false, c);
@@ -239,7 +240,7 @@ describe("a recursive read from /, /proc or below is an environment reader and n
 		const { verdict, asked } = await gateWith("grep -R foo .", {}, { rating: 0 });
 		assert.deepEqual([verdict, asked], [undefined, ["grep -R foo ."]]);
 	});
-	test("the gate: asked, never Jev; a crew step is refused", async () => {
+	test("the gate: asked, never Jev; a crew step is refused", { skip: noProc }, async () => {
 		for (const c of ["grep -r KEY /proc/self", "rg KEY /", "ag KEY /proc", "find /proc -name x -exec cat {} ;", "git grep --no-index KEY /proc"]) {
 			for (const env of [{}, { CREW_ROLE: "worker" }] as Record<string, string>[]) {
 				const { verdict, asked } = await gateWith(c, env);
