@@ -511,6 +511,27 @@ function couldBeCredential(name: string): boolean {
 const letsInCredential = (text: string | undefined) => negations(text).some((n) => !n.dirOnly && couldBeCredential(n.name));
 
 /**
+ * Whether git may hide, in repository `root`, a folder that rg does not (#83 gap 2): a `core.excludesFile` that rg does not read (a repository's,
+ * or a global one `rgExcludesFile` reads differently), or a `.git/info/exclude` with a line. A git that fails counts (fails closed).
+ */
+function excludesBeyondRg(root: string): boolean {
+	try {
+		const info = join(root, ".git", "info", "exclude");
+		if (existsSync(info) && /^\s*[^#\s]/m.test(readRegularFile(info))) return true;
+		let lines: string[];
+		try {
+			lines = gitIn(root, root, ["config", "--show-scope", "--get-regexp", "^core\\.excludesfile$"]).split("\n").filter(Boolean);
+		} catch (e) {
+			if ((e as { status?: number }).status !== 1) return true;
+			lines = [];
+		}
+		return !(lines.length === 0 || (lines.length === 1 && /^global\tcore\.excludesfile /.test(lines[0]) && rgExcludesFile() === lines[0].slice(lines[0].indexOf(" ") + 1)));
+	} catch {
+		return true;
+	}
+}
+
+/**
  * For plain rg and ag (#75 item 1): the first ignore file below start folder `top` (not in `node_modules` or `.git`) with a `!` line that can let a
  * credential file in (`letsInCredential`; `sub/.ignore` with `!.env` makes rg read a gitignored `sub/.env`). In a git repository the files come from
  * git's listing, ignored ones too, and a folder git lists but does not ignore (a nested repository) is walked; else the folders are walked.
@@ -524,6 +545,8 @@ function ignoreNegationBelow(cwd: string, top: string, fsr: RealPaths, budget: {
 	const open = new Set(listed ? gitListing(fsr, top, false) ?? [] : []);
 	const hidden: string[] = [];
 	const entered = new Set<string>();
+	const root = listed ? gitRoot(top) : undefined;
+	const hiddenByGitOnly = !!root && excludesBeyondRg(root); // git hides folders that rg enters (#83 gap 2): all of them are walked
 	const walk = (dirs: string[]): boolean => {
 		for (const dir of dirs) {
 			let ents: Dirent[];
@@ -562,7 +585,7 @@ function ignoreNegationBelow(cwd: string, top: string, fsr: RealPaths, budget: {
 			if (letsInCredential(text)) return `${reportedName(cwd, files[done], fsr)} (lets in a credential file)`;
 			globs.push(...negations(text).map((n) => n.name));
 		}
-		const next = hidden.filter((d) => !entered.has(d) && globs.some((g) => (expandBraces(g) ?? ["*"]).some((a) => globMatcher(a, true).test(basename(d)))));
+		const next = hidden.filter((d) => !entered.has(d) && (hiddenByGitOnly || globs.some((g) => (expandBraces(g) ?? ["*"]).some((a) => globMatcher(a, true).test(basename(d))))));
 		if (!next.length) return undefined;
 		next.forEach((d) => entered.add(d));
 		if (!walk(next)) return "unchecked";

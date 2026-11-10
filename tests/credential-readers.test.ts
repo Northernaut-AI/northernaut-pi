@@ -2605,3 +2605,30 @@ describe("#83 gap 1: a wildcard negation is matched against the credential rules
 		}
 	});
 });
+
+describe("#83 gap 2: a folder that only git's own excludes hide is walked for ignore files", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-83b-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const files = (ex: Record<string, string>) => ({ ".gitignore": ".env\n", "sub/.ignore": "!.env\n", "sub/.env": "FAKE=1\n", "a.ts": "x\n", ...ex });
+	test("the reviewer's probe: `core.excludesFile` of the repository hides sub/, rg enters it", async () => {
+		const r = fixRepo(base, `r${n++}`, files({ ex: "sub/\n" }), [".gitignore", "ex", "a.ts"]);
+		r.git("config", "core.excludesFile", join(r.d, "ex"));
+		assert.ok(await crewRefused("rg FAKE", r.d));
+	});
+	test("`.git/info/exclude` with a line counts the same", async () => {
+		const r = fixRepo(base, `r${n++}`, files({}), [".gitignore", "a.ts"]);
+		mkdirSync(join(r.d, ".git", "info"), { recursive: true });
+		writeFileSync(join(r.d, ".git", "info", "exclude"), "sub/\n");
+		assert.ok(await crewRefused("rg FAKE", r.d));
+	});
+	test("without either, the same layout runs: sub/ is hidden by .gitignore and no `!` line names it", async () => {
+		const r = fixRepo(base, `r${n++}`, files({ ".gitignore": ".env\nsub/\n" }), [".gitignore", "a.ts"]);
+		assert.ok(await ranNoCheck("rg FAKE", crew, r.d));
+		const e = fixRepo(base, `r${n++}`, files({}), [".gitignore", "a.ts"]);
+		mkdirSync(join(e.d, ".git", "info"), { recursive: true });
+		writeFileSync(join(e.d, ".git", "info", "exclude"), "# only a comment\n");
+		assert.ok(await ranNoCheck("rg FAKE src", crew, e.d));
+	});
+});
