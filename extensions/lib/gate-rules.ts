@@ -937,6 +937,20 @@ function namedObjects(root: string, words: string[], fsr: RealPaths, listsTrees 
 	}
 }
 
+/** Whether repository `root` has a `refs/replace/*` ref (loose or packed). A failure to tell counts as yes (fails closed). */
+function replaceRefs(root: string): boolean {
+	try {
+		const git = join(root, ".git");
+		if (!lstatSafe(git)?.isDirectory()) return gitIn(root, root, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"]).trim() !== "";
+		const loose = join(git, "refs", "replace");
+		if (existsSync(loose) && readdirSync(loose).length) return true;
+		const packed = join(git, "packed-refs");
+		return existsSync(packed) && readRegularFile(packed).includes(" refs/replace/");
+	} catch {
+		return true;
+	}
+}
+
 /**
  * For crew roles (#53): the first credential file (`isCredentialName`, not a template) that git tracks in the repository (`gitFiles`,
  * submodules included, listed once per call on `fsr`), or that any commit added on any ref or reflog (#55) or in a named revision none
@@ -973,6 +987,9 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	if (sub === "archive" && args.some((a) => a.startsWith("--rem"))) return "unchecked"; // another repository's tree, which is not read here
 	const root = gitRoot(dir);
 	if (!root) return undefined; // no repository: git prints nothing
+	// A replace ref (`git replace <tracked blob> <dangling .env blob>`) makes every reader print another object in place of one: nothing here can be trusted (#83 gap 3).
+	// Read from the files, with no git call, when `.git` is a folder; a `.git` file (a linked work tree) asks git, and a failure counts.
+	if (replaceRefs(root)) return "unchecked";
 	// `git archive --add-file <path>` (any unambiguous start of the option) packs a work-tree file: a credential file, or a link to one, is refused (#75 item 2).
 	if (sub === "archive") {
 		const added = args.flatMap((a, i) => (/^--a(d(d(-(f(i(le?)?)?)?)?)?)?(=|$)/.test(a) && "--add-file".startsWith(a.split("=")[0]) ? [a.includes("=") ? a.slice(a.indexOf("=") + 1) : args[i + 1] ?? ""] : []));
@@ -3324,7 +3341,7 @@ function globLetsInSkipped(globs: { glob: string; ignoreCase: boolean }[]): stri
  * repository at any depth, submodule configs under `.git/modules/` too (`gitConfigsBelow`, #55). Over a budget, a hit (fails closed).
  */
 /**
- * Whether a git command can label a blob it names as a path of its own (#79 review I5): `mktree`, `read-tree`, `fast-import`, `update-index
+ * Whether a git command can label a blob it names as a path of its own (#79 review I5): `mktree`, `read-tree`, `fast-import`, `replace`, `update-index
  * --cacheinfo|--index-info`, `notes add -C|-c`, `hash-object -w`. A dangling `.env` blob so labelled counts as held at that path, and a read
  * of it passes the object checks, so the gate refuses these for crew and asks a person.
  */
@@ -3334,6 +3351,7 @@ export function relabelsObjects(words: string[]): boolean {
 	const gi = subcommand(words, ci + 1, GIT_VALUE_OPTS);
 	const [sub, args] = [words[gi], words.slice(gi + 1)];
 	if (sub === "mktree" || sub === "read-tree" || sub === "fast-import") return true;
+	if (sub === "replace") return !args.some((a) => /^(-l|--list|-d|--delete)$/.test(a)); // `--edit`, `--graft`, `--convert-graft-file` too (#83 gap 3)
 	if (sub === "update-index") return args.some((a) => /^--(ca|index-i)/.test(a));
 	if (sub === "notes") return args.some((a) => /^-[A-Za-z]*[Cc]|^--re(u|e)/.test(a));
 	return sub === "hash-object" && args.some((a) => /^-[A-Za-z]*w|^--w/.test(a));

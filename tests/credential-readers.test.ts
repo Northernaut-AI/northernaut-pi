@@ -2632,3 +2632,32 @@ describe("#83 gap 2: a folder that only git's own excludes hide is walked for ig
 		assert.ok(await ranNoCheck("rg FAKE src", crew, e.d));
 	});
 });
+
+describe("#83 gap 3: `git replace` relabels objects, and a replace ref makes history readers unchecked", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-83c-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	let n = 0;
+	const dangling = () => {
+		const r = fixRepo(base, `r${n++}`, { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n", "a.ts": "x\n" }, ["src/a.ts", ".gitignore", "a.ts"]);
+		r.git("add", "-f", ".env");
+		const x = r.git("ls-files", "-s", ".env").split(" ")[1];
+		r.git("rm", "-q", "--cached", ".env");
+		return { ...r, x, y: r.git("rev-parse", "HEAD:a.ts").trim() };
+	};
+	test("the reviewer's probe: `git replace [-f] <tracked blob> <dangling .env blob>` is refused for crew and asked for a person", async () => {
+		const { d, x, y } = dangling();
+		for (const c of [`git replace -f ${y} ${x}`, `git replace ${y} ${x}`, "git replace --edit HEAD:a.ts", "git replace --graft HEAD", "git replace --convert-graft-file", `git -C . replace ${y} ${x}`, `timeout 5 git replace ${y} ${x}`]) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block, true, c);
+		}
+		for (const c of ["git replace -l", "git replace --list", `git replace -d ${y}`]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict?.block === true, false, c);
+	});
+	test("with a replace ref in the repository, the history readers are refused for crew", async () => {
+		const { d, git, x, y } = dangling();
+		for (const c of ["git show HEAD:a.ts", `git show ${y}`, "git log -p", "git show HEAD", "git diff HEAD~0 --"]) assert.ok(await ranNoCheck(c, crew, d), `before: ${c}`);
+		git("replace", "-f", y, x);
+		assert.equal(git("show", "HEAD:a.ts").trim(), "FAKE=1"); // what real git prints
+		for (const c of ["git show HEAD:a.ts", `git show ${y}`, "git log -p", "git show HEAD", "git diff HEAD~0 --", "git cat-file -p HEAD:a.ts"]) assert.ok(await crewRefused(c, d), c);
+	});
+});
