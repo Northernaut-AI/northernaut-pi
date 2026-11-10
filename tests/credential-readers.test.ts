@@ -1380,7 +1380,11 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		symlinkSync("/proc/self/environ", join(d, "envx"));
 		symlinkSync("/proc/self", join(d, "selfdir"));
 		const read = (path: string) => ({ toolName: "read", input: { path } });
-		for (const tool of [read("/proc/self/environ"), read("/proc/1/environ"), read("/proc/thread-self/environ"), read("/proc/1/task/1/environ"), read("envx"), read("selfdir/environ"), grepTool({ pattern: "KEY", path: "/proc/self/environ" }), grepTool({ pattern: "KEY", path: "/proc" })]) {
+		// A path that starts with `-` is no option (review 3 R3-1): Pi resolves `-x/..` by text, the folder need not exist.
+		const up = "/..".repeat(d.split("/").length + 1);
+		const dashed = ["-x", "--x", "-", "-e"].map((p) => `${p}${up}/proc/self/environ`);
+		for (const tool of [read("/proc/self/environ"), read("/proc/1/environ"), read("/proc/thread-self/environ"), read("/proc/1/task/1/environ"), read("envx"), read("selfdir/environ"), grepTool({ pattern: "KEY", path: "/proc/self/environ" }), grepTool({ pattern: "KEY", path: "/proc" }),
+			...dashed.map(read), grepTool({ pattern: "KEY", path: dashed[0] })]) {
 			assert.ok(await asPerson("", d, tool), JSON.stringify(tool));
 			assert.ok(await crewRefused("", d, tool), JSON.stringify(tool));
 		}
@@ -1398,9 +1402,27 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 			assert.ok(await asPerson("", d, read(f)), f);
 			assert.ok(await crewRefused("", d, read(f)), f);
 		}
+		// A glob below ~/.ssh counts unless it can match only known_hosts* or *.pub (review 3 R3-2).
+		for (const c of ["cat ~/.ssh/id_*", "cat ~/.ssh/id*", "head ~/.ssh/id_rsa*", "cat ~/.ss*/id_rsa", "cat ~/.ssh/my?key"]) {
+			assert.notDeepEqual(homeCredentialPaths(c, d), [], c);
+			assert.ok(await asPerson(c, d), c);
+		}
+		for (const c of ["cat ~/.ssh/*.pub", "cat ~/.ssh/known_hosts*"]) assert.deepEqual(homeCredentialPaths(c, d), [], c);
 		for (const f of ["~/.ssh/known_hosts", "~/.ssh/id_ed25519.pub"]) {
 			assert.deepEqual(homeCredentialPaths(`cat ${f}`, d), [], f);
 			assert.deepEqual(await gateWith("", {}, { tool: read(f) }, d), { verdict: undefined, asked: [] }, f);
 		}
 	}));
+	test("round 3 R3-3: with diff.renames=false a pathspec on the name a credential file was renamed to still counts", () => withHome(async () => {
+		const d = repo("r3-renames-off", { ".npmrc": "FAKE=1\n", "a.ts": "x\n" }, [".npmrc", "a.ts"]);
+		git(d, "config", "diff.renames", "false");
+		git(d, "mv", ".npmrc", "npmrc.bak");
+		git(d, "commit", "-qm", "mv");
+		assert.equal(recursiveCredentialRead(d, shellWords("git log -p -- npmrc.bak"), new RealPaths(500)), "npmrc.bak");
+		assert.ok(await crewRefused("git log -p -- npmrc.bak", d));
+	}));
+	test("round 3 R3-1: a shell recursive read reads the words after `--` as starts", () => {
+		assert.equal(recursiveEnvironReader("/", shellWords("rg KEY -- -x/../proc/self")), "environ");
+		assert.equal(recursiveEnvironReader("/", shellWords("grep -r KEY -- -d/../proc")), "environ");
+	});
 });

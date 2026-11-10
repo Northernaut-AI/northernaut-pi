@@ -195,7 +195,10 @@ function recursiveStarts(words: string[]): { starts: string[]; follow: boolean }
 	const name = commandName(words[0] ?? "");
 	const git = name === "git" && words[1] === "grep" && hasLong("git", words.slice(2), "--no-index");
 	const rest = words.slice(git ? 2 : 1);
-	const opts = rest.filter((w) => w.startsWith("-"));
+	// Every word after `--` is an operand (`rg x -- -d/../../proc`, review 3 R3-1).
+	const dd = name === "find" ? -1 : rest.indexOf("--");
+	const pre = dd < 0 ? rest : rest.slice(0, dd);
+	const opts = pre.filter((w) => w.startsWith("-"));
 	const short = (re: RegExp) => opts.some((o) => /^-[^-]/.test(o) && re.test(o.slice(1)));
 	if (name === "find") {
 		if (!rest.some((w) => /^-(exec|execdir|ok|okdir)$/.test(w))) return undefined;
@@ -207,7 +210,7 @@ function recursiveStarts(words: string[]): { starts: string[]; follow: boolean }
 	}
 	const grep = name === "grep" && (short(/[rR]/) || opts.some((o) => /^-d ?recurse$/.test(o)) || /(^|\s)-d\s+recurse(\s|$)/.test(words.join(" ")) || grepRecurses(rest));
 	if (!grep && !git && !["rg", "ag", "ack"].includes(name)) return undefined;
-	const args = rest.filter((w) => !w.startsWith("-") && w !== "recurse");
+	const args = [...pre.filter((w) => !w.startsWith("-") && w !== "recurse"), ...(dd < 0 ? [] : rest.slice(dd + 1))];
 	const given = opts.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
 	const starts = args.slice(given ? 0 : 1);
 	const follow = (name === "grep" && (short(/R/) || hasLong("grep", opts, "--dereference-recursive"))) || (name === "rg" && (short(/L/) || hasLong("rg", opts, "--follow")))
@@ -2751,7 +2754,7 @@ const HOME_CREDENTIALS = [".git-credentials", ".config/gh/hosts.yml", ".docker/c
 /** Files in those folders that hold no secret: ssh's known hosts and public keys. */
 const HOME_NOT_CREDENTIAL = /^\.ssh\/(.*\/)?(known_hosts(\.old)?|[^/]*\.pub)$/;
 /** One file each `**` entry may hold, for globs and folders above them. */
-const HOME_CREDENTIAL_SAMPLES = HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db"));
+const HOME_CREDENTIAL_SAMPLES = [...HOME_CREDENTIALS.map((g) => g.replace("**", "credentials.db")), ".ssh/id_rsa"];
 /** The home folder as a word may start with it: `~` or `~user` (read as the home folder, fails closed), `$HOME`, `${HOME}`, `%USERPROFILE%`, `$env:USERPROFILE`, `$env:HOME`. */
 const HOME_WORD = /^(~[^/\\]*|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:(USERPROFILE|HOME))(?=[\\/]|$)/i;
 
@@ -2773,7 +2776,9 @@ export function isHomeCredentialPath(cwd: string | undefined, p: string, folder 
 		const pat = abs.split("/").map((x) => ({ x, g: segmentMatcher(x) }));
 		const matches = (path: string[]) => path.length === pat.length && path.every((x, n) => pat[n].g.test(x) && (!x.startsWith(".") || pat[n].x.startsWith(".")));
 		const files = HOME_CREDENTIAL_SAMPLES.map((s) => `${home}/${s}`.split("/"));
-		return files.some((f) => matches(f) || (folder && f.some((_, n) => n > 0 && matches(f.slice(0, n)))));
+		// A glob below ~/.ssh counts unless it can match only `known_hosts*` or `*.pub` names (`cat ~/.ssh/id_*`, review 3 R3-2).
+		const ssh = abs.toLowerCase().startsWith(`${home}/.ssh/`.toLowerCase()) && !/^known_hosts|\.pub$/i.test(abs.split("/").pop() ?? "");
+		return ssh || files.some((f) => matches(f) || (folder && f.some((_, n) => n > 0 && matches(f.slice(0, n)))));
 	}
 	const rel = relative(home, abs).replace(/\\/g, "/").toLowerCase();
 	if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return false;
@@ -2837,7 +2842,9 @@ export function toolReadsCredential(cwd: string, tool: string, input: Record<str
 	// Pi's `find` runs `fd`, which prints names, not content (review M2): only the home rule above applies to it.
 	if (tool === "find") return undefined;
 	// A process's environment (`/proc/self/environ`, also through a link) or a read at or below `/proc` or `/`: Pi's tools read it as `cat` would (#43, review 2).
-	if (["environ", "unchecked"].includes(recursiveEnvironReader(cwd, ["rg", "-e", "x", piPath(raw)], fsr) ?? "")) return `${raw} (a process environment file)`;
+	// The path is tested directly too, and given after `--`: a path that starts with `-` is no option (review 3 R3-1).
+	const atProc = (p: string) => /^([a-z]:)?\/$|^\/proc(\/|$)/i.test(p.replace(/\\/g, "/"));
+	if (atProc(resolve(cwd, piPath(raw))) || atProc(real) || ["environ", "unchecked"].includes(recursiveEnvironReader(cwd, ["rg", "-e", "x", "--", piPath(raw)], fsr) ?? "")) return `${raw} (a process environment file)`;
 	// A credential file (`.env`, `.env.production`; not a template) as `cat` reads it, through a link (`readerLinkHits`, #55 follow-up), also
 	// outside the project, given or real (review I3), and a link in the project that leads out of it.
 	if (tool === "read" || !fsr.entries(real)) {
@@ -2845,10 +2852,10 @@ export function toolReadsCredential(cwd: string, tool: string, input: Record<str
 		if (hit) return hit;
 		if (candidatePaths(cwd, raw, fsr).some((c) => c.outside && isCredentialName(c.rel))) return `${raw} (a credential file outside the project)`;
 	}
-	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", "-e", "x", raw] : ["read", raw], fsr);
+	const config = gitConfigReads(cwd, tool === "grep" ? ["rg", "--hidden", "-e", "x", "--", raw] : ["read", raw], fsr);
 	if (config || !crew || tool !== "grep") return config;
 	const glob = typeof input.glob === "string" ? ["--glob", input.glob] : [];
-	return recursiveCredentialRead(cwd, ["rg", "--hidden", "--no-config", ...glob, "-e", String(input.pattern ?? ""), piPath(raw)], fsr, undefined, false, true);
+	return recursiveCredentialRead(cwd, ["rg", "--hidden", "--no-config", ...glob, "-e", String(input.pattern ?? ""), "--", piPath(raw)], fsr, undefined, false, true);
 }
 
 /**
