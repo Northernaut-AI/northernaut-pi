@@ -2467,13 +2467,13 @@ function stdinCompletes(name: string, words: string[], c: number): boolean {
 /**
  * Where the git at `words[k]` prints a remote's URL (#53), as the folder it reads its config from (`gitWorkDir`, `-C` resolved), or null
  * when the words point it at a repository or config the gate does not read: `git remote -v`/`--verbose` (any start), `show`, `get-url`;
- * `git config` on a `remote.*` key or a list read (`gitConfigLists`); `git ls-remote --get-url` (any start); `git var -l`.
+ * `git config` on a `remote.*` or `submodule.*` key or a list read (`gitConfigLists`); `git ls-remote --get-url` (any start); `git var -l`.
  */
 function remoteUrlListingAt(cwd: string, name: string, words: string[], k: number): string | null | undefined {
 	if (name !== "git") return undefined;
 	const si = subcommand(words, k + 1, GIT_VALUE_OPTS);
 	const [sub, args] = [words[si], words.slice(si + 1)];
-	const lists = (sub === "remote" && args.some((a) => /^(-v+|show|get-url)$/.test(a) || longStart(a, "--verbose"))) || (sub === "config" && args.some((a) => /^remote\./i.test(a) || gitConfigLists(a)))
+	const lists = (sub === "remote" && args.some((a) => /^(-v+|show|get-url)$/.test(a) || longStart(a, "--verbose"))) || (sub === "config" && args.some((a) => /^(remote|submodule)\./i.test(a) || gitConfigLists(a)))
 		|| (sub === "ls-remote" && args.some((a) => longStart(a, "--get-url"))) || gitVarLists(sub, args);
 	return lists ? (gitWorkDir(cwd, words, k, si) ?? null) : undefined; // `-C` from `cwd`, not the gate's own folder (#53 review R7)
 }
@@ -2499,13 +2499,13 @@ export function printsRemoteUrl(cwd: string, command: string): boolean {
 const SECRET_USERINFO = /^[a-z][\w+.-]*:\/\/[^/@\s:]*:[^/@\s]*@|^([\w.-]+\+)?(https?|ftps?):\/\/[^/@\s]+@/i;
 
 /**
- * Whether the git config read from `cwd` (or only `file`) has a `remote.*.url`/`pushurl` value, or a `url.<base>.insteadOf`/`pushInsteadOf`
- * base (the URL git rewrites to), with userinfo (`SECRET_USERINFO`). Read here with `git config -z --get-regexp`, never printed. A config
+ * Whether the git config read from `cwd` (or only `file`) has a `remote.*.url`/`pushurl` or `submodule.*.url` (#55) value, or a
+ * `url.<base>.insteadOf`/`pushInsteadOf` base (the URL git rewrites to), with userinfo (`SECRET_USERINFO`). Read here with `git config -z --get-regexp`, never printed. A config
  * git cannot read (any exit but 1, a timeout, a folder that is gone) counts.
  */
 function configHoldsUserinfo(cwd: string, file?: string): boolean {
 	try {
-		const config = execFileSync("git", ["config", ...(file ? ["--file", file] : []), "-z", "--get-regexp", "^(remote\\..*\\.(push)?url|url\\..*\\.(push)?insteadof)$"], { cwd, timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).toString("utf8");
+		const config = execFileSync("git", ["config", ...(file ? ["--file", file] : []), "-z", "--get-regexp", "^(remote\\..*\\.(push)?url|url\\..*\\.(push)?insteadof|submodule\\..*\\.url)$"], { cwd, timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).toString("utf8");
 		return config.split("\0").some((e) => {
 			const [key, value] = [e.split("\n")[0], e.slice(e.indexOf("\n") + 1)];
 			return SECRET_USERINFO.test(key.startsWith("url.") ? key.slice(4) : value);

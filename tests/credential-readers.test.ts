@@ -1033,4 +1033,19 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 			assert.equal(isReadOnly("rg --hidden FAKE", d, true, process.platform, new RealPaths(500), true), false, name);
 		}
 	}));
+	test("#55 item 3: a `submodule.*.url` with userinfo counts as a remote URL does; a plain one does not", async () => {
+		const leaky = repo("subleak", {}, []);
+		git(leaky, "config", "submodule.lib.url", "https://FAKE@example.invalid/lib.git");
+		const plain = repo("subplain", {}, []);
+		git(plain, "config", "submodule.lib.url", "https://example.invalid/lib.git");
+		for (const c of ["git config --get submodule.lib.url", "git config submodule.lib.url", "git remote -v"]) {
+			assert.equal(printsRemoteUrl(leaky, c), true, c);
+			assert.equal(printsRemoteUrl(plain, c), false, c);
+		}
+		for (const c of ["git config --get submodule.lib.url", "cat .git/config"]) {
+			assert.ok(await asPerson(c, leaky), c);
+			assert.ok(await crewRefused(c, leaky), c);
+		}
+		assert.equal(isReadOnly("cat .git/config", plain, true), true);
+	});
 });
