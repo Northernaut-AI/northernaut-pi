@@ -2683,8 +2683,9 @@ function gitDirWalkStarts(words: string[]): string[] {
  * The git config files a recursive read from folder `top` reads (#55): of every `.git` folder or bare repository at any depth below `top`
  * but in `node_modules`, its `config` and each `modules/**\/config` (submodules, nested too). In a git repository git lists what may hold
  * one (`gitFiles`: a nested repository or an ignored folder as `dir/`, walked; a submodule's own `.git`; an untracked bare repository's
- * `config`); outside one, or for a reader that follows links, a readdir walk. Listings count against `budget` (entries, as the #48 walk)
- * and each git listing against the resolver's budget; over either it throws (fails closed).
+ * `config`; and every folder git enters, for a `.git` it does not list, #58); outside one, or for a reader that follows links, a readdir
+ * walk. Listings and folder checks count against `budget` (entries, as the #48 walk) and each git listing against the resolver's budget;
+ * over either it throws (fails closed).
  */
 function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: { left: number }): string[] {
 	const configs = new Set<string>();
@@ -2709,6 +2710,21 @@ function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: {
 			for (const e of list(at)) if (e.isDirectory()) queue.push(join(at, e.name));
 		}
 	};
+	// A `.git` entry as a repository, whether or not git lists it (#58): a folder, or a file whose `gitdir:` names one; an unreadable file throws (fails closed).
+	const checked = new Set<string>();
+	const addDotGit = (folder: string) => {
+		if (checked.has(folder)) return;
+		checked.add(folder);
+		if (--budget.left < 0) throw new Error("too large to check");
+		const g = join(folder, ".git");
+		const st = lstatSafe(g);
+		if (follow ? isGitDir(g) : st?.isDirectory()) addGitDir(g);
+		else if (st?.isFile()) {
+			const to = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(g, "utf8"))?.[1];
+			if (to === undefined) throw new Error(`${g} names no gitdir`);
+			addGitDir(resolve(folder, to));
+		}
+	};
 	const seen = new Set<string>();
 	for (const queue = [top]; queue.length; ) {
 		const dir = queue.shift()!;
@@ -2718,17 +2734,17 @@ function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: {
 			addGitDir(dir); // a bare repository
 			continue;
 		}
-		const dotGit = join(dir, ".git");
-		if (follow ? isGitDir(dotGit) : lstatSafe(dotGit)?.isDirectory()) addGitDir(dotGit);
-		const useGit = !follow && (dir === top || existsSync(dotGit));
+		addDotGit(dir);
+		const useGit = !follow && (dir === top || existsSync(join(dir, ".git")));
 		if (useGit) fsr.count();
 		const listed = useGit ? gitListing(fsr, dir, true) : undefined;
 		for (const rel of listed ?? []) {
 			const parts = rel.replace(/\/$/, "").split("/");
 			if (parts.includes("node_modules")) continue;
 			const abs = join(dir, ...parts);
+			// Every folder git enters may hold a `.git` it does not list: `git init` in a folder whose files the outer repository tracks (#58), a submodule.
+			for (let n = 1; n < parts.length && parts[n - 1] !== ".git"; n++) addDotGit(join(dir, ...parts.slice(0, n)));
 			if (rel.endsWith("/")) queue.push(abs); // a nested repository or an ignored folder
-			else if (parts.at(-1) === ".git" && lstatSafe(abs)?.isDirectory()) addGitDir(abs); // a submodule's own .git folder
 			else if (parts.at(-1) === "config" && isGitDir(dirname(abs))) configs.add(abs); // an untracked bare repository
 		}
 		// From inside an ignored folder git lists only `./`: that folder is walked (review C1).

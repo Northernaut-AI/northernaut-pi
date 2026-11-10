@@ -1552,4 +1552,52 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		// A harmless script still goes to Jev.
 		assert.deepEqual(await gateWith("git submodule foreach 'git status'", crew, { rating: 0 }, sup), { verdict: undefined, asked: ["git submodule foreach 'git status'"] });
 	}));
+	test("#58 item 4: a `git init` inside a folder whose files the outer repository tracks counts as a repository: its config and its credential files", () => withHome(async () => {
+		const nested = (name: string, url: string) => {
+			const d = repo(name, { ".gitignore": ".env\n", "src/a.ts": "url\n", "vendor/x/z.ts": "url\n" }, [".gitignore", "src/a.ts", "vendor/x/z.ts"]);
+			const x = join(d, "vendor", "x");
+			git(x, "init", "-q");
+			git(x, "config", "remote.origin.url", url);
+			return d;
+		};
+		const token = nested("p58-init-token", "https://u:FAKE@example.invalid/x.git");
+		for (const c of ["grep -rn url .", "grep -rn url vendor", "rg --hidden url", "find . -type f -exec cat {} +"]) {
+			assert.equal(isReadOnly(c, token, true), false, c);
+			assert.ok(await asPerson(c, token), c);
+			assert.ok(await crewRefused(c, token), c);
+		}
+		assert.ok(await asPerson("", token, grepTool({ pattern: "url", path: "." })));
+		assert.ok(await crewRefused("", token, grepTool({ pattern: "url", path: "vendor" })));
+		for (const c of ["grep -rn url src", "grep -rn --exclude-dir=.git url .", "rg url"]) assert.ok(await ranNoCheck(c, crew, token), c);
+		const plain = nested("p58-init-plain", "https://example.invalid/x.git");
+		assert.ok(await ranNoCheck("grep -rn url .", crew, plain));
+		// Its tracked credential file counts too, though the outer repository ignores it.
+		const x = join(plain, "vendor", "x");
+		writeFileSync(join(x, ".env"), "FAKE=1\n");
+		git(x, "add", "-f", ".env");
+		git(x, "commit", "-qm", "env");
+		for (const c of ["grep -rn url .", "rg --hidden FAKE", "grep -rn FAKE vendor"]) assert.ok(await crewRefused(c, plain), c);
+		assert.ok(await crewRefused("", plain, grepTool({ pattern: "FAKE", path: "." })));
+		assert.ok(await ranNoCheck("grep -rn url src", crew, plain));
+		// A `.git` file counts as the repository its `gitdir:` names; one with no gitdir line counts (fails closed).
+		const linked = repo("p58-init-file", { "src/a.ts": "url\n", "vendor/y/z.ts": "url\n" }, ["src/a.ts", "vendor/y/z.ts"]);
+		const store = join(base, "p58-store.git");
+		git(base, "init", "-q", "--bare", store);
+		git(store, "config", "remote.origin.url", "https://FAKE@example.invalid/y.git");
+		writeFileSync(join(linked, "vendor", "y", ".git"), `gitdir: ${store}\n`);
+		assert.ok(await asPerson("grep -rn url .", linked));
+		writeFileSync(join(linked, "vendor", "y", ".git"), "not a gitfile\n");
+		assert.ok(await asPerson("grep -rn url .", linked));
+		rmSync(join(linked, "vendor", "y", ".git"));
+		assert.ok(await ranNoCheck("grep -rn url .", {}, linked));
+	}));
+	test("#58 item 4: over the walk budget the folder check counts (fails closed)", () => withHome(async () => {
+		// More folders than WALK_ENTRIES in git's listing (index entries only: fast to make, and each folder is still checked for a `.git`).
+		const d = repo("p58-many", { "src/a.ts": "url\n" }, ["src/a.ts"]);
+		const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: d, input: "" }).toString().trim();
+		execFileSync("git", ["update-index", "--index-info"], { cwd: d, input: Array.from({ length: WALK_ENTRIES + 1 }, (_, i) => `100644 ${blob}\tmany/d${i}/f\n`).join("") });
+		const { verdict, asked } = await gateWith("grep -rn url .", {}, { ui: "No", rating: 0 }, d); // one call: the listing is large
+		assert.deepEqual([verdict?.block, asked], [true, []]);
+		assert.ok(await ranNoCheck("grep -rn url src", {}, d));
+	}));
 });
