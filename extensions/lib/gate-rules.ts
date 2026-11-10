@@ -1818,7 +1818,8 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 		}
 		const glob = /[*?[]/.test(w);
 		// A bare `*` names no path, unless the shell matches dotfiles (`bash -O dotglob -c 'cat *'`): then it reaches a `.env` (#75 review C3).
-		if (!/[./\\]/.test(w) && !(glob && !fsr.skipDotfiles)) return;
+		const bare = !/[./\\]/.test(w);
+		if (bare && !(glob && !fsr.skipDotfiles)) return;
 		if (glob) {
 			let matches: string[] = [];
 			try {
@@ -1826,7 +1827,7 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 			} catch (e) {
 				// A glob with too many matches, or over the budget, cannot be checked: the gate turns this into an ask.
 				if (crew) throw e;
-				if (!fsr.skipDotfiles) hits.add(`${w} (matches too many paths to check)`);
+				if (bare) hits.add(`${w} (matches too many paths to check)`);
 				matches = [];
 			}
 			for (const m of matches.length ? matches : [w.replace(/[*?]/g, "x")]) {
