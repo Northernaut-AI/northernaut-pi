@@ -1913,6 +1913,9 @@ describe("rarer gate gaps (#65, #66)", () => {
 		assert.deepEqual(readerLinkHits(cwd, ["cat", `${dir}/.*`], dotless), [`${dir}/.* (a credential file)`]);
 		assert.equal(bashSkipsDotfiles("cat *"), true);
 		for (const c of ["shopt -s dotglob", "echo $GLOBIGNORE", "bash -O dotglob", "eval x", ". ./x"]) assert.equal(bashSkipsDotfiles(c), false, c);
+		// A quoted or escaped switch name, or a variable-setting builtin fed a quoted or expanded word, may set the switch: dotfiles stay in (#66 review C2).
+		for (const c of ["export GLOB''IGNORE=x; cat *", "printf -v GLOB''IGNORE x; cat *", "declare GLOB''IGNORE=x; cat *", "dot\\glob=1; cat *", "sh\\opt -s dotglob; cat *", "GLOB\"\"IGNORE=x; cat *", "export \"$n\"=x; cat *", "printf -v \"$n\" x; cat *", "read $n <<< x; cat *", "mapfile -t \"$n\" < f; cat *", "local '$n'=1; cat *", "readonly $n=1 && cat *", "typeset \"$n\"=1; cat *"]) assert.equal(bashSkipsDotfiles(c), false, c);
+		for (const c of ["export FOO=1; cat *", "echo hi && cat *", "cat 'a b' *", "cd \"/x\" && git status"]) assert.equal(bashSkipsDotfiles(c), true, c);
 		// An environment that changes globbing (BASH_ENV runs a file) turns the rule off.
 		process.env.BASH_ENV = "/nonexistent";
 		try {
@@ -1925,6 +1928,7 @@ describe("rarer gate gaps (#65, #66)", () => {
 		assert.ok(await ranNoCheck("cat *", crew, cwd));
 		assert.ok(await crewRefused("cat .*", cwd));
 		assert.ok(await crewRefused("shopt -s dotglob; cat *", cwd));
+		for (const c of ["export GLOB''IGNORE=x; cat *", "printf -v GLOB''IGNORE x; cat *", "declare GLOB''IGNORE=x; cat *", "export GLOB''IGNORE=x; cat src/../*", "export \"$n\"=x; cat *"]) assert.ok(await crewRefused(c, cwd), c);
 	}));
 	test("#66 item 3: with core.ignorecase the rg skip asks git about every ignored folder and file in one `check-ignore --stdin` call", { skip: process.platform === "win32" && "a shell wrapper around git" }, () => withHome(async () => {
 		const d = repo("p66-batch-ignore", { ".gitignore": ".env\ndist/\nout/\ncache/\ncoverage/\n", "src/a.ts": "foo\n", ".env": "FAKE=1\n", "dist/x.js": "foo\n", "out/y.js": "foo\n", "cache/z": "foo\n", "coverage/c": "foo\n" }, [".gitignore", "src/a.ts"]);

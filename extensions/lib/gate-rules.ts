@@ -2204,8 +2204,14 @@ function globPaths(cwd: string, word: string, fsr: RealPaths): string[] {
  * Whether bash expands `*` and `?` in `command` without dotfiles (its default): no `dotglob`, `GLOBIGNORE`, `shopt`, `-O`, `BASHOPTS`, `SHELLOPTS`, no
  * `source`, `eval` or `.` that may set one, and none set in the environment (`BASH_ENV` runs a file). Set `RealPaths.skipDotfiles` from it (#66).
  */
-export const bashSkipsDotfiles = (command: string) => !/dotglob|globignore|shopt|bashopts|shellopts/i.test(command) && !/(^|[\s;&|(])-O/.test(command)
-	&& !/(^|[\s;&|(])(source|eval)(\s|$)|(^|[;&|(])\s*\.\s/.test(command) && !process.env.GLOBIGNORE && !process.env.BASH_ENV && !process.env.BASHOPTS && !process.env.SHELLOPTS;
+export const bashSkipsDotfiles = (command: string) => {
+	// Quotes and backslashes go first: `GLOB''IGNORE` and `dot\glob` are the names bash reads (#66 review C2).
+	const bare = command.replace(/['"\\]/g, "");
+	// A builtin that sets a variable from a quoted or expanded word (`export "$n"=x`, `printf -v "$n" x`) may set an off-switch: unsure, so dotfiles stay in.
+	const setsUnseen = command.split(/[;&|\n(]/).some((seg) => /(^|\s)(declare|export|typeset|local|readonly|printf\s+-v|read|mapfile|readarray|let)(\s|$)/.test(seg.replace(/['"\\]/g, "")) && /[$'"`\\]/.test(seg));
+	return !setsUnseen && !/dotglob|globignore|shopt|bashopts|shellopts/i.test(bare) && !/(^|[\s;&|(])-O/.test(bare)
+		&& !/(^|[\s;&|(])(source|eval)(\s|$)|(^|[;&|(])\s*\.\s/.test(bare) && !process.env.GLOBIGNORE && !process.env.BASH_ENV && !process.env.BASHOPTS && !process.env.SHELLOPTS;
+};
 
 /** The paths a word names: a Pi tool's path (`fsr.literal`) is one path, never a glob (#67); a shell word with glob characters is expanded. */
 function wordPaths(cwd: string, word: string, fsr: RealPaths): string[] {
