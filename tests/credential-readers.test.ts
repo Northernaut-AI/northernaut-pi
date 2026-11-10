@@ -2,16 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
 import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand, withNested } from "../extensions/lib/gate-rules.ts";
+import { bareNativePath, sh } from "./sh.ts";
 
-/** A path as a bash command spells it: `/` for `\` (bash eats a `\`, so the gate refuses one), a name with a space as one quoted word. */
-const sh = (p: string) => {
-	const s = p.replace(/\\/g, "/");
-	return /\s/.test(s) ? `"${s}"` : s;
-};
 /** A path as a git config value spells it: `/` for `\`, which git reads as an escape. */
 const gitPath = (p: string) => p.replace(/\\/g, "/");
 
@@ -24,13 +20,19 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 after(() => rmSync(proj, { recursive: true, force: true }));
 after(() => rmSync(agentDir, { recursive: true, force: true }));
 
+let lastPrompt = "";
+/** #77: `name` must be one of the paths in the refusal's title (not in the command it quotes), at a path boundary: a path bash mangled (`C:Usersx.env`) names no credential file. */
+const namesPath = (title: string, name: string) => new RegExp(`(^|[\\s,/])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(,|\\s|$)`).test(title);
+
 /** The real gate with a fake Jev that rates every command `rating` and records what it was asked. */
 async function gateWith(command: string, env: Record<string, string>, opts: { rating?: number; ui?: "Yes" | "No"; tool?: { toolName: string; input: Record<string, unknown> } } = {}, cwd = proj) {
+	const bare = opts.tool ? undefined : bareNativePath(command, [proj, tmpdir(), homedir(), cwd]);
+	assert.equal(bare, undefined, `a native Windows path in a command needs sh(): ${command}`);
 	const asked: string[] = [];
 	const ctx = {
 		cwd,
 		hasUI: opts.ui !== undefined,
-		ui: { select: async () => opts.ui },
+		ui: { select: async (prompt: string) => { lastPrompt = prompt; return opts.ui; } },
 		signal: undefined,
 		modelRegistry: {
 			findOfType: () => ({}),
@@ -466,15 +468,19 @@ describe("git listings: fixed work tree, and submodules (#48 review b)", () => {
 });
 
 /** #53: fixture repositories, fake URLs and text only; no test runs a token command or reads a real credential file. */
-const asPerson = async (c: string, cwd = proj, tool?: { toolName: string; input: Record<string, unknown> }) => {
+/** `name`: the credential file the refusal must report (#77), checked in the prompt a person sees and in the reason a crew role gets, both before the command they quote. */
+const asPerson = async (c: string, cwd = proj, tool?: { toolName: string; input: Record<string, unknown> }, name?: string) => {
+	lastPrompt = "";
 	const yes = await gateWith(c, {}, { ui: "Yes", rating: 0, tool }, cwd);
 	const no = await gateWith(c, {}, { ui: "No", rating: 0, tool }, cwd);
+	if (name !== undefined) assert.ok(namesPath(lastPrompt.split("\n\n")[0], name), `the prompt names ${name}: ${lastPrompt}`);
 	return yes.verdict === undefined && !yes.asked.length && no.verdict?.block === true && !no.asked.length;
 };
-const crewRefused = async (c: string, cwd = proj, tool?: { toolName: string; input: Record<string, unknown> }) => {
+const crewRefused = async (c: string, cwd = proj, tool?: { toolName: string; input: Record<string, unknown> }, name?: string) => {
 	for (const env of [{}, { CREW_GRANTED_COMMANDS: JSON.stringify([c]) }] as Record<string, string>[]) {
 		const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", ...env }, { rating: 0, tool }, cwd);
 		if (verdict?.block !== true || asked.length) return false;
+		if (name !== undefined) assert.ok(namesPath((verdict.reason ?? "").split(" (blocked")[0], name), `the reason names ${name}: ${verdict.reason}`);
 	}
 	return true;
 };
@@ -605,7 +611,7 @@ describe("credential files in the home folder, in every session (#53, ruling 2)"
 		for (const c of ["cat ~/.bashrc", "ls ~/.aws", "ls /*/*", "cat ~/*"]) assert.equal(isReadOnly(c, proj, true), true, c); // bash's `*` skips dot names
 	});
 	test("the gate: a person is asked, Jev never; a crew role is refused before Jev, even when granted; text and `cat ~/.bashrc` run", async () => {
-		for (const c of ["cat ~/.git-credentials", "cat $HOME/.aws/credentials", "type %USERPROFILE%\\.docker\\config.json", `cat ${home}/.config/gh/hosts.yml`, "less ~/.netrc", "cat ~root/.netrc"]) {
+		for (const c of ["cat ~/.git-credentials", "cat $HOME/.aws/credentials", "type %USERPROFILE%\\.docker\\config.json", `cat ${sh(`${home}/.config/gh/hosts.yml`)}`, "less ~/.netrc", "cat ~root/.netrc"]) {
 			assert.ok(await asPerson(c), c);
 			assert.ok(await crewRefused(c), c);
 		}
@@ -803,7 +809,7 @@ describe("#53 re-review: the exact repros (R1 to R10), and the narrowed stops", 
 	test("R7: `git -C <dir>` remote listings are read from the session folder (see the remote URL suite)", () => {
 		assert.equal(printsRemoteUrl(token, "git -C . remote -v"), true);
 		assert.equal(printsRemoteUrl(plain, "git -C . remote -v"), false);
-		assert.equal(printsRemoteUrl(plain, `git -C ${relative(plain, token)} remote -v`), true);
+		assert.equal(printsRemoteUrl(plain, `git -C ${sh(relative(plain, token))} remote -v`), true);
 	});
 	test("R8: `~user/..` and another user's credential file count", () => {
 		for (const c of [`cat ~root/../${homeBelowRoot.slice(1)}/.netrc`, `cat ~root/..${homeBelowRoot}/.netrc`, "cat ~someone/sub/.aws/credentials", "cat ~x/a/.config/gcloud/adc.json"]) assert.notDeepEqual(homeCredentialPaths(c, proj), [], c);
@@ -1186,7 +1192,7 @@ describe("the gate gaps left after #53 (#55, #56)", () => {
 		for (const path of [".env", ".env.production", "sub/.env", "link", join(d, ".env"), "@.env", ".npmrc", ".envrc", "./sub/../.env"]) {
 			assert.ok(await asPerson("", d, read(path)), path);
 			assert.ok(await crewRefused("", d, read(path)), path);
-			if (!path.startsWith("@")) assert.ok(await asPerson(`cat ${path}`, d), `cat ${path}`); // the shell rule it matches (`@` is Pi's own prefix)
+			if (!path.startsWith("@")) assert.ok(await asPerson(`cat ${sh(path)}`, d, undefined, basename(path)), `cat ${path}`); // the shell rule it matches (`@` is Pi's own prefix)
 		}
 		const tool = grepTool({ pattern: "FAKE", path: ".env" });
 		assert.ok(await asPerson("", d, tool));
@@ -1503,7 +1509,7 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		for (const f of ["id_ed25519", "id_ed25519.pub", "known_hosts", "mykey"]) writeFileSync(join(home, ".ssh", f), "FAKE\n");
 		const d = join(base, "p63");
 		mkdirSync(d);
-		for (const c of ["cat ~/.s*/id_ed25519", "cat ~/.s?h/id_ed25519", "cat ~/.[s]sh/id_ed25519", `cat ${home}/.s*/id_ed25519`, "cat ~/.s*/id_ecdsa", "cat ~/.s*/id_dsa", "cat ~/.s*/mykey", "cat ~/.S*/mykey", "cat ~/.s*/*", "head ~/.?sh/sub/key"]) {
+		for (const c of ["cat ~/.s*/id_ed25519", "cat ~/.s?h/id_ed25519", "cat ~/.[s]sh/id_ed25519", `cat ${sh(home)}/.s*/id_ed25519`, "cat ~/.s*/id_ecdsa", "cat ~/.s*/id_dsa", "cat ~/.s*/mykey", "cat ~/.S*/mykey", "cat ~/.s*/*", "head ~/.?sh/sub/key"]) {
 			assert.notDeepEqual(homeCredentialPaths(c, d), [], c);
 			assert.ok(await asPerson(c, d), c);
 		}
@@ -1520,14 +1526,14 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		const d = join(base, "p61");
 		mkdirSync(d);
 		for (const f of ["../p61-other/.env", join(out, ".env"), "../p61-other/.env.production", "../p61-other/.npmrc", "../p61-other/sub/.envrc", "../p61-other/sub/../.env"]) {
-			for (const c of [`cat ${f}`, `head -n 1 ${f}`, `grep FAKE ${f}`, `cd ${d} && cat ${f}`]) assert.ok(await asPerson(c, d), c);
+			for (const c of [`cat ${sh(f)}`, `head -n 1 ${sh(f)}`, `grep FAKE ${sh(f)}`, `cd ${sh(d)} && cat ${sh(f)}`]) assert.ok(await asPerson(c, d, undefined, basename(f)), c);
 			assert.ok(await asPerson("", d, read(f)), `read ${f}`);
-			assert.ok(await crewRefused(`cat ${f}`, d), f);
+			assert.ok(await crewRefused(`cat ${sh(f)}`, d, undefined, basename(f)), f);
 			assert.ok(await crewRefused("", d, read(f)), f);
 		}
 		// A template and a plain file outside the project: neither form asks a person.
 		for (const f of ["../p61-other/.env.example", "../p61-other/notes.txt"]) {
-			assert.ok(await ranNoCheck(`cat ${f}`, {}, d), f);
+			assert.ok(await ranNoCheck(`cat ${sh(f)}`, {}, d), f);
 			assert.deepEqual(await gateWith("", {}, { tool: read(f) }, d), { verdict: undefined, asked: [] }, f);
 		}
 	}));
@@ -1742,11 +1748,11 @@ describe("credential paths left after #59 (#58, #60, #61, #63)", () => {
 		mkdirSync(d);
 		for (const [at, other] of [[real, link], [link, real]]) {
 			await withHome(async () => {
-				for (const c of [`cat ${other}/.s*/id_ed25519`, `cat ${other}/.ssh/id_ed25519`, `cat ${other}/.netrc`, `cat ${other}/.s?h/mykey`]) {
+				for (const c of [`cat ${sh(other)}/.s*/id_ed25519`, `cat ${sh(other)}/.ssh/id_ed25519`, `cat ${sh(other)}/.netrc`, `cat ${sh(other)}/.s?h/mykey`]) {
 					assert.notDeepEqual(homeCredentialPaths(c, d), [], `${at}: ${c}`);
 					assert.ok(await asPerson(c, d), `${at}: ${c}`);
 				}
-				for (const c of [`cat ${other}/.ssh/known_hosts`, `cat ${other}/.s*/*.pub`, `ls ${other}/.ssh`, `cat ${other}/notes.txt`]) assert.deepEqual(homeCredentialPaths(c, d), [], `${at}: ${c}`);
+				for (const c of [`cat ${sh(other)}/.ssh/known_hosts`, `cat ${sh(other)}/.s*/*.pub`, `ls ${sh(other)}/.ssh`, `cat ${sh(other)}/notes.txt`]) assert.deepEqual(homeCredentialPaths(c, d), [], `${at}: ${c}`);
 			}, at);
 		}
 	});
@@ -2083,12 +2089,12 @@ describe("rarer gate gaps (#65, #66)", () => {
 		const d = join(base, "p66-home-cwd");
 		mkdirSync(d);
 		await withHome(async () => {
-			for (const c of ["cat ~/k/id_rsa", "cat $HOME/k/id_rsa", `cat ${h}/k/id_rsa`, `cat ${alias}/SSH~1/id_rsa`, `cat ${h}/SSH~1/id_rsa`, "head -1 ~/k/id_rsa", `cd ${h} && cat k/id_rsa`]) {
+			for (const c of ["cat ~/k/id_rsa", "cat $HOME/k/id_rsa", `cat ${sh(h)}/k/id_rsa`, `cat ${sh(alias)}/SSH~1/id_rsa`, `cat ${sh(h)}/SSH~1/id_rsa`, "head -1 ~/k/id_rsa", `cd ${sh(h)} && cat k/id_rsa`]) {
 				assert.notDeepEqual(homeCredentialPaths(c, d), [], c);
 				assert.ok(await asPerson(c, d), c);
 			}
 			// Not a credential file: other words below the home folder, a link to another folder, known_hosts, a plain file in the project below it.
-			for (const c of ["cat ~/other/notes.txt", "cat ~/k2/notes.txt", "cat ~/k/known_hosts", `cat ${alias}/other/notes.txt`, `cat ${alias}/k2/notes.txt`, "ls ~/k", "cat ~/nothing", "echo ~/k/id_rsa"]) {
+			for (const c of ["cat ~/other/notes.txt", "cat ~/k2/notes.txt", "cat ~/k/known_hosts", `cat ${sh(alias)}/other/notes.txt`, `cat ${sh(alias)}/k2/notes.txt`, "ls ~/k", "cat ~/nothing", "echo ~/k/id_rsa"]) {
 				assert.deepEqual(homeCredentialPaths(c, d), [], c);
 			}
 			// A project below the home folder: its own words are not resolved again (`readerLinkHits` reads their links), words outside it are.

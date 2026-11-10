@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { sh } from "./sh.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -131,7 +132,7 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 		assert.equal(isReadOnly(`cd '${join(out, "above", basename(proj), "sub")}' && git status`, proj, true), false);
 	});
 	// No path transform (#42 round 3): Pi's `@` and `file://` forms, `~`, globs and `$` are bash's own words, not the project root.
-	for (const t of ["@", "@.", '"@"', `@${proj}`, `file://${proj}`, `"file://${proj}"`, "~", `~${proj}`, "-", "'-'", "*", "'*'", "[.]", "'$PWD'", "''", `'${proj}/.'`, `'${proj}/sub/..'`, `'${proj}é'`, `'${proj}.'`, `'${proj} '`, "sub/..", "'./.'", "'.//'", "root-link"]) {
+	for (const t of ["@", "@.", '"@"', `@${sh(proj)}`, `file://${sh(proj)}`, `"file://${proj}"`, "~", `~${sh(proj)}`, "-", "'-'", "*", "'*'", "[.]", "'$PWD'", "''", `'${proj}/.'`, `'${proj}/sub/..'`, `'${proj}é'`, `'${proj}.'`, `'${proj} '`, "sub/..", "'./.'", "'.//'", "root-link"]) {
 		test(`cd ${t} is not the project root`, () => assert.equal(isReadOnly(`cd ${t} && git status`, proj, true), false));
 	}
 	// Inside double quotes an operator is literal, but `$`, backticks and `\` are not, so those still fail (crew#221).

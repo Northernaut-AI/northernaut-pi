@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { RealPaths, isReadOnly, recursiveCredentialRead, shellWords } from "../extensions/lib/gate-rules.ts";
+import { bareNativePath, sh } from "./sh.ts";
 
 /**
  * #62: on Windows the temp folder is reached as `C:\Users\FURKAN~1\...` (8.3) while the OS names it `C:\Users\Furkan Kaya\...`. A symlinked
@@ -52,5 +53,23 @@ describe("the credential suites with a symlinked temp root (#62)", { skip }, () 
 		const out = execFileSync(process.execPath, ["--test", "--test-reporter=tap", "tests/credential-readers.test.ts", "tests/env-readers.test.ts"], { env, encoding: "utf8", timeout: 600_000 });
 		assert.match(out, /# tests [1-9]\d{2,}\b/, "the child ran the suites"); // a run with no test would pass too; TAP asked for by name, since Node 23+ picks the spec reporter even on a pipe
 		assert.match(out, /# fail 0\b/);
+	});
+});
+
+describe("test commands spell a native Windows path for bash (#77)", () => {
+	const root = "C:\\Users\\Furkan Kaya\\AppData\\Local\\Temp\\gate-x";
+	test("sh: `/` for `\\`, a name with a space quoted", () => {
+		assert.equal(sh("C:\\a\\b.env"), "C:/a/b.env");
+		assert.equal(sh(`${root}\\.env`), `"C:/Users/Furkan Kaya/AppData/Local/Temp/gate-x/.env"`);
+		assert.equal(sh("/tmp/x/.env"), "/tmp/x/.env");
+	});
+	test("a native path outside quotes is found on win32 only; quoted, sh()-spelled and POSIX paths are not", () => {
+		assert.equal(bareNativePath(`cat ${root}\\.env`, [root], "win32"), root);
+		assert.equal(bareNativePath(`cd ${root} && cat .env`, [root], "win32"), root);
+		assert.equal(bareNativePath(`cat ${root}\\.env`, [root], "linux"), undefined);
+		assert.equal(bareNativePath(`cat ${sh(`${root}\\.env`)}`, [root], "win32"), undefined);
+		assert.equal(bareNativePath(`cd "${root}" && git status`, [root], "win32"), undefined);
+		assert.equal(bareNativePath(`bash -c 'cat ${root}'`, [root], "win32"), undefined);
+		assert.equal(bareNativePath("cat /tmp/x/.env", ["/tmp/x"], "win32"), undefined);
 	});
 });
