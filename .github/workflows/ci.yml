@@ -1,10 +1,14 @@
 name: CI
+# Billed minutes: private repo, Windows costs 2x. No run on push to main: branch protection needs the PR up to date with main, so the PR run tested that state.
+# Run it by hand: Actions > CI > Run workflow. Both jobs run on every PR: the gate is the whole repo, so no paths filter.
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
