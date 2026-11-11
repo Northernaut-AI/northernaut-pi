@@ -124,6 +124,9 @@ function unquotedGlobWords(part: string): string[] {
  */
 export function globMayExpandToOption(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
 	const base = cwd ?? process.cwd();
+	// A word whose place gives it a role: jq's first is its program (`jq *` with a file `0|env` prints the environment), xxd's second its
+	// output file, git's a revision (`git show *` with a file `HEAD:.npmrc`). Any expansion there counts (#95 review).
+	if (/^\s*(jq|xxd|git)(\s|$)/.test(part) && unquotedGlobWords(part).length) return true;
 	try {
 		for (const w of unquotedGlobWords(part)) {
 			const first = w.slice(0, w.lastIndexOf("/", w.search(GLOB_CHARS)) + 1);

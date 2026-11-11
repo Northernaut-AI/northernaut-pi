@@ -689,6 +689,10 @@ describe("a glob that may expand to an option, and git remote show (#95)", () =>
 		rmSync(join(clean, "loop"));
 		rmSync(join(clean, "big"), { recursive: true });
 	});
+	test("a glob where the word's place gives it a role (jq's program, xxd's output, git's revision): not read-only even in a clean folder", () => {
+		for (const c of ["jq *", "jq -r *", "jq . *.json", "xxd *.ts", "git show *", "git diff *", "git log *"]) assert.equal(isReadOnly(c, clean, true, process.platform, undefined, true), false, c);
+		for (const c of ["jq . package.json", "xxd a.ts", "git show HEAD", "cat *", "grep foo *"]) assert.equal(isReadOnly(c, clean, true, process.platform, undefined, true), true, c);
+	});
 	test("git remote show contacts the remote: not read-only; -n, -v and get-url stay", () => {
 		for (const c of ["git remote show origin", "git remote show", "git remote -v show origin", "git remote show -n"]) assert.equal(isReadOnly(c, clean, true), false, c);
 		for (const c of ["git remote", "git remote -v", "git remote show -n origin", "git remote get-url origin"]) assert.equal(isReadOnly(c, clean, true), true, c);
