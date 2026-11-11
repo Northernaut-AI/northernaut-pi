@@ -247,7 +247,7 @@ describe("a folder after cd, when the session folder is another spelling of the 
 	test("`cd src && cat a.ts` runs; `cd config && cat .e*` still stops", async () => {
 		const real = repo({ "src/a.ts": "x\n", "config/.env": "FAKE=1\n", ".gitignore": ".env\n" }, ["src/a.ts", ".gitignore"]);
 		const linked = join(base, `link-${Date.now()}`);
-		symlinkSync(real, linked, "dir");
+		symlinkSync(real, linked, process.platform === "win32" ? "junction" : "dir"); // a junction needs no admin right on Windows
 		await runs("cd src && cat a.ts", linked);
 		await stops("cd config && cat .e*", linked);
 	});
