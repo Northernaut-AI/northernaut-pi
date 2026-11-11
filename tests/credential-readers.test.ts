@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
@@ -612,7 +612,10 @@ describe("credential files in the home folder, in every session (#53, ruling 2)"
 	});
 	test("other home files, folders listed, and a project .npmrc are not home credential files; `cat ~/.bashrc` stays read-only", () => {
 		for (const c of ["cat ~/.bashrc", "cat ~/.gitconfig.bak", "cat ~/.config/gh/config.yml", "cat ~/.docker/daemon.json", "ls ~/.aws", "ls ~", "echo ~", "cat .npmrc", "cat src/.netrc.md", "grep -r token src"]) assert.deepEqual(homeCredentialPaths(c, proj), [], c);
-		for (const c of ["cat ~/.bashrc", "ls ~/.aws", "ls /*/*", "cat ~/*"]) assert.equal(isReadOnly(c, proj, true), true, c); // bash's `*` skips dot names
+		for (const c of ["cat ~/.bashrc", "ls ~/.aws", "ls /*/*"]) assert.equal(isReadOnly(c, proj, true), true, c);
+		// bash's `*` skips dot names; a real home may hold a name starting with `-` (`-1.14-windows.xml`), and then `~/*` may expand to an option (#95).
+		const dashInHome = readdirSync(homedir()).some((n) => n.startsWith("-"));
+		assert.equal(isReadOnly("cat ~/*", proj, true), !dashInHome, "cat ~/*");
 	});
 	test("the gate: a person is asked, Jev never; a crew role is refused before Jev, even when granted; text and `cat ~/.bashrc` run", async () => {
 		for (const c of ["cat ~/.git-credentials", "cat $HOME/.aws/credentials", "type %USERPROFILE%\\.docker\\config.json", `cat ${sh(`${home}/.config/gh/hosts.yml`)}`, "less ~/.netrc", "cat ~root/.netrc"]) {
