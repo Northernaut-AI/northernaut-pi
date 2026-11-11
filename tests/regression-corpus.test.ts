@@ -100,6 +100,8 @@ const CORPUS = [
 	// #88 review: lists that name no file, programs that take names and not content, jq field names, PowerShell name filters
 	"docker ps -q | xargs docker stop", "pgrep node | xargs kill", "lsof -ti :3000 | xargs kill", "git ls-files | xargs wc -l",
 	"find . -name '*.ts' | xargs grep -l foo", "find . -name '*.ts' | xargs eslint", "find src -name '*.ts' | xargs wc -l",
+	// #95: a glob over a folder with no name that starts with `-` keeps running; `git remote show -n` asks no remote
+	"rg x *", "grep foo *", "cat *", "rg x src/*", "ls *", "ls src/*.ts", "git remote show -n origin",
 	"jq '.env' package.json", "jq -r '.scripts.env' package.json", "jq 'has(\"env\")' package.json", "jq '.env.NODE_ENV' package.json", "pytest -rfEsx",
 ];
 /** #88 review: the same commands for PowerShell, in a repository that holds a git-ignored `.env` at its root as well. */

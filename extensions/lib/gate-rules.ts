@@ -55,7 +55,8 @@ export function isDangerous(command: string): boolean {
 
 /** `git branch` and `git remote` are read-only only in their listing forms. */
 const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current|--merged|--no-merged|--contains\s+\S+))*\s*$/;
-const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+(show|get-url)\s+\S+\s*$/;
+// `git remote show NAME` asks the remote over the network; `show -n` answers from the local config (#95).
+const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+get-url\s+\S+\s*$|^\s*git\s+remote\s+show\s+-n\s+\S+\s*$/;
 /** The only redirections a read-only command may have: `2>&1`, `2>/dev/null` and `>/dev/null`, each a word of its own. */
 const HARMLESS_REDIRECT = /(?<=[ \t])(2>&1|2?>[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
 
@@ -81,16 +82,72 @@ const ENV_DRIVE = /(^|[\s(;|&,=])env:|\benvironment::|\b(hkcu|hklm|hkey_current_
 // The resolver follows `platform`: on win32 a name the folder does not list (an 8.3 `ENV~1`) goes to realpathSync.native, which expands it.
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform), crew = false): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command) || (!bash && ENV_DRIVE.test(command.replace(/['"`]/g, ""))) || homeCredentialPaths(command, cwd).length) return false;
-	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !readsLinkedEnviron(cwd, command, fsr, crew);
+	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !globMayExpandToOption(cwd, command, fsr) && !readsLinkedEnviron(cwd, command, fsr, crew);
 	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
 	if (!parts) return false;
 	for (const part of parts) {
 		const words = shellWords(part);
 		if (words[0] !== "cd") {
-			if (!isSingleReadOnly(part)) return false;
+			if (!isSingleReadOnly(part) || globMayExpandToOption(cwd, part, fsr)) return false;
 		} else if (!cwd || words.length !== 2 || !isProjectRoot(cwd, words[1], platform)) return false;
 	}
 	return !parts.some((part) => readsLinkedEnviron(cwd, part, fsr, crew));
+}
+
+/** The words of `part` (quotes dropped) that hold a `*`, `?` or `[` outside quotes: the shell expands those. */
+function unquotedGlobWords(part: string): string[] {
+	const out: string[] = [];
+	let cur = "";
+	let quote = "";
+	let glob = false;
+	for (const c of part + " ") {
+		if (quote) {
+			if (c === quote) quote = "";
+			else cur += c;
+		} else if (c === "'" || c === '"') quote = c;
+		else if (/\s/.test(c)) {
+			if (glob) out.push(cur);
+			cur = "";
+			glob = false;
+		} else {
+			if (GLOB_CHARS.test(c)) glob = true;
+			cur += c;
+		}
+	}
+	return out;
+}
+
+/**
+ * Whether an unquoted glob in `part` may expand to a word that starts with `-`, which the program then reads as an option (`rg x *` with a file
+ * named `--pre=sh`, #95): a folder the glob reads (its directory part, `.` with none; the first folder too when an earlier segment is a glob)
+ * holds a name that starts with `-`. A folder that cannot be listed, or too many matches, counts (fails closed). Without `cwd` the process folder is read.
+ */
+export function globMayExpandToOption(cwd: string | undefined, part: string, fsr: RealPaths): boolean {
+	const base = cwd ?? process.cwd();
+	// A word whose place gives it a role: jq's first is its program (`jq *` with a file `0|env` prints the environment), xxd's second its
+	// output file, git's a revision (`git show *` with a file `HEAD:.npmrc`). Any expansion there counts (#95 review).
+	if (/^\s*(jq|xxd|git)(\s|$)/.test(part) && unquotedGlobWords(part).length) return true;
+	try {
+		for (const w of unquotedGlobWords(part)) {
+			const first = w.slice(0, w.lastIndexOf("/", w.search(GLOB_CHARS)) + 1);
+			const last = w.slice(0, w.lastIndexOf("/") + 1);
+			if (/^~[^/]/.test(w)) return true; // `~user`: a folder the gate cannot know
+			const dirs = new Set([first, ...(GLOB_CHARS.test(last) ? globPaths(base, last, fsr) : [last])]);
+			for (const d of dirs) {
+				const dir = resolve(base, d.startsWith("~") ? join(homedir(), d.slice(1)) : d || ".");
+				try {
+					if (readdirSync(dir).some((n) => n.startsWith("-"))) return true;
+				} catch (e) {
+					// Not a folder, or one this user cannot list (Windows' `System Volume Information`, a locked `pagefile.sys`): bash expands
+					// nothing there either. Anything else (a link loop) counts.
+					if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EBUSY"].includes((e as NodeJS.ErrnoException).code ?? "")) return true;
+				}
+			}
+		}
+	} catch {
+		return true;
+	}
+	return false;
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */

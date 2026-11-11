@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
@@ -525,7 +525,7 @@ describe("remote URLs that hold a token (#53, ruling 1)", () => {
 	}
 	test("plain URLs, scp-style and `ssh://git@` (a user name, no secret): no listing counts, and `git remote -v` stays read-only", () => {
 		for (const c of LISTINGS) assert.equal(printsRemoteUrl(plain, c), false, c);
-		for (const c of ["git remote -v", "git remote show origin", "git remote get-url origin", `cd ${sh(plain)} && git remote -v`]) assert.equal(isReadOnly(c, plain, true), true, c);
+		for (const c of ["git remote -v", "git remote show -n origin", "git remote get-url origin", `cd ${sh(plain)} && git remote -v`]) assert.equal(isReadOnly(c, plain, true), true, c);
 	});
 	test("`-C` is read from its folder; `--git-dir`, `--work-tree` and `GIT_*=` count; without `cwd` a listing is not read-only", () => {
 		assert.equal(printsRemoteUrl(plain, "git -C . remote -v"), false);
@@ -612,7 +612,10 @@ describe("credential files in the home folder, in every session (#53, ruling 2)"
 	});
 	test("other home files, folders listed, and a project .npmrc are not home credential files; `cat ~/.bashrc` stays read-only", () => {
 		for (const c of ["cat ~/.bashrc", "cat ~/.gitconfig.bak", "cat ~/.config/gh/config.yml", "cat ~/.docker/daemon.json", "ls ~/.aws", "ls ~", "echo ~", "cat .npmrc", "cat src/.netrc.md", "grep -r token src"]) assert.deepEqual(homeCredentialPaths(c, proj), [], c);
-		for (const c of ["cat ~/.bashrc", "ls ~/.aws", "ls /*/*", "cat ~/*"]) assert.equal(isReadOnly(c, proj, true), true, c); // bash's `*` skips dot names
+		for (const c of ["cat ~/.bashrc", "ls ~/.aws", "ls /*/*"]) assert.equal(isReadOnly(c, proj, true), true, c);
+		// bash's `*` skips dot names; a real home may hold a name starting with `-` (`-1.14-windows.xml`), and then `~/*` may expand to an option (#95).
+		const dashInHome = readdirSync(homedir()).some((n) => n.startsWith("-"));
+		assert.equal(isReadOnly("cat ~/*", proj, true), !dashInHome, "cat ~/*");
 	});
 	test("the gate: a person is asked, Jev never; a crew role is refused before Jev, even when granted; text and `cat ~/.bashrc` run", async () => {
 		for (const c of ["cat ~/.git-credentials", "cat $HOME/.aws/credentials", "type %USERPROFILE%\\.docker\\config.json", `cat ${sh(`${home}/.config/gh/hosts.yml`)}`, "less ~/.netrc", "cat ~root/.netrc"]) {
