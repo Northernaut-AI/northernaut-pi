@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, test } from "node:test";
+import gate from "../extensions/permission-gate.ts";
+import { sh } from "./sh.ts";
+
+/**
+ * #46: common read-only and build commands from crew's jobs (commands only, no output). In a normal repository, with no credential file in it, each
+ * must pass the gate for a crew role and for a person with no refusal and no question: the credential and environment rules must not park them.
+ * A refusal here is a regression of a rule added to the gate. Fixture text only; nothing reads a real credential file.
+ */
+const base = mkdtempSync(join(tmpdir(), "gate-corpus-"));
+const agentDir = mkdtempSync(join(tmpdir(), "gate-corpus-agent-"));
+process.env.PI_CODING_AGENT_DIR = agentDir; // the gate reads Pi's shell settings: none of the machine's own may change a test
+after(() => rmSync(base, { recursive: true, force: true }));
+after(() => rmSync(agentDir, { recursive: true, force: true }));
+
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, stdio: "pipe" }).toString();
+const repo = (name: string, files: Record<string, string>) => {
+	const d = join(base, name);
+	mkdirSync(d, { recursive: true });
+	git(d, "init", "-q");
+	for (const [f, text] of Object.entries(files)) {
+		mkdirSync(dirname(join(d, f)), { recursive: true });
+		writeFileSync(join(d, f), text);
+	}
+	git(d, "add", "-A");
+	git(d, "commit", "-qm", "init");
+	return d;
+};
+/** The gate with a Jev that rates every command safe; `ui` answers a question "No", so a question blocks. */
+async function verdict(command: string, cwd: string, role: boolean): Promise<{ block?: boolean; reason?: string } | undefined> {
+	const ctx = {
+		cwd,
+		hasUI: !role,
+		ui: { select: async () => "No" },
+		signal: undefined,
+		modelRegistry: { findOfType: () => ({}), classify: async () => ({ stopReason: "stop", answers: { destructive: { type: "bool", probability: 0 } } }) },
+	};
+	let h: ((event: unknown, ctx: unknown) => Promise<unknown>) | undefined;
+	gate({ on: (name: string, fn: typeof h) => { if (name === "tool_call") h = fn; } } as never);
+	const saved = process.env.CREW_ROLE;
+	if (role) process.env.CREW_ROLE = "worker";
+	else delete process.env.CREW_ROLE;
+	try {
+		return (await h!({ toolName: "bash", input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined;
+	} finally {
+		if (saved === undefined) delete process.env.CREW_ROLE;
+		else process.env.CREW_ROLE = saved;
+	}
+}
+
+const d = repo("normal", {
+	".gitignore": "node_modules\ndist\n",
+	"package.json": '{ "name": "demo", "scripts": { "test": "node --test", "build": "tsc" } }\n',
+	"README.md": "# demo\n",
+	"tsconfig.json": "{}\n",
+	"Makefile": "test:\n\ttrue\n",
+	"src/a.ts": "export const a = 1; // foo\n",
+	"src/b.ts": "export const b = 2;\n",
+	"tests/a.test.ts": "// foo\n",
+	".env.example": "TOKEN=\n",
+	"node_modules/pkg/index.js": "foo\n",
+	"node_modules/pkg/package.json": "{}\n",
+	"node_modules/@scope/lib/index.js": "foo\n",
+});
+
+const CORPUS = [
+	// git
+	"git status", "git status --short", "git status -sb", "git diff", "git diff --stat", "git diff HEAD~1 --name-only", "git log --oneline -20", "git log --oneline", "git log -5 --format=%s", "git show HEAD --stat",
+	"git show HEAD --name-only", "git branch", "git branch -a", "git remote -v", "git rev-parse HEAD", "git ls-files", "git ls-files src", "git blame src/a.ts", "git diff --cached --stat", "git status && git diff --stat",
+	// search
+	"rg -n foo src", "rg foo", "rg --files", "rg -l foo src tests", "rg -n 'export const' src", "rg --hidden foo src", "grep -rn foo src", "grep -n foo src/a.ts", "grep -r foo src", "grep -rn foo src tests", "grep -rl foo tests",
+	"grep -c foo README.md", "git grep -n foo", "git grep foo -- src",
+	// read
+	"ls", "ls -la", "ls -la src", "ls src tests", "pwd", "cat package.json", "cat README.md", "cat src/a.ts", "cat tsconfig.json", "cat .env.example", "head -50 README.md", "tail -20 README.md", "head -n 5 src/a.ts",
+	"wc -l src/*.ts", "wc -l README.md", "find src -name '*.ts'", "find . -name '*.ts' -not -path './node_modules/*'", "find tests -type f", "sort package.json",
+	"ls | head -5", "cat src/a.ts | head", "sed -n 1,20p src/a.ts", "awk 'NR<5' README.md", "diff src/a.ts src/b.ts", "echo done", "which node", "wc -l package.json",
+	// build, test, tools
+	"node --version", "npm --version", "npm ls", "npm test", "npm run build", "npm run lint", "npm run typecheck", "npm run test -- --grep foo", "npx tsc --noEmit", "npx tsc -p tsconfig.json", "npx prettier --check src",
+	"npx eslint src", "node --test tests", "node --test tests/*.test.ts", "make", "make test", "docker ps", "docker images", "tsc --noEmit", "gh pr list", "gh issue list", "gh pr view 5",
+	// wrapped and compound, as crew's steps write them
+	`cd ${sh(d)} && ls && cat package.json`, `cd ${sh(d)} && git status`, `cd ${sh(d)} && npm test`, "timeout 60 npm test", "nice -n 5 npm test", "bash -c 'git status'", "sh -c 'ls -a'", "timeout 5 rg foo src",
+	"cd src && ls", "git log --oneline | head -5", "npm test 2>&1", "npm test 2>&1 | tail -20",
+	// the fixes of the security review: tools with a recursive or archive option that read no tree, quoted text given to a program, and a shell word that is only printed
+	"ls -R", "ls -R src", "sort -r src/a.ts", "sed -r 's/a/b/' src/a.ts", "tar -xzf x.tgz", "tar -tf x.tgz", "tar czf x.tgz src", "diff -rq src tests", "git diff --no-index --stat src tests", "pnpm -r run build", "pip install -r requirements.txt", "chmod -R u+r src",
+	"node -r ts-node/register src/a.ts", "npm test -- -t 'reads the env file'", "docker run --rm node:20 echo 'hello world'", "gh issue list --search 'is:open label:bug'", "ps aux | grep bash", "cat README.md | grep sh", "rg -n 'env:' src", "rg -n \"env:\" .github",
+	"npm exec -- tsc --noEmit", "npx -y prettier --check src", "chronic ls", "setsid npm test", "time npm test", "npx vitest run",
+];
+
+describe("regression corpus (#46): common commands in a normal repository pass the gate unasked", () => {
+	for (const command of CORPUS) {
+		test(command, async () => {
+			assert.equal(await verdict(command, d, true), undefined, `crew refused: ${command}`);
+			assert.equal(await verdict(command, d, false), undefined, `a person was asked: ${command}`);
+		});
+	}
+});
+
+/**
+ * Parked on main too, before #73, #80 and #46 (checked on the commit they branch from), so they are no regression and stay out of the corpus: `jq` is not a read-only
+ * command, so naming `package.json` (a Tier 2 path) asks; `env VAR=x cmd` is an environment reader by rule (ADR 0007). A fix flips this test.
+ */
+describe("parked before this change (not changed here)", () => {
+	for (const command of ["jq . package.json", "cat package.json | jq .name", "env CI=1 npm test"]) {
+		test(command, async () => {
+			assert.notEqual(await verdict(command, d, true), undefined, command);
+		});
+	}
+});

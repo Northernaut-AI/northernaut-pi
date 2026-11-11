@@ -41,7 +41,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { piShells } from "./lib/pi-shell.ts";
-import { FS_BUDGET, RealPaths, bashSkipsDotfiles, withNested, credentialReadIn, crewStateHit, environFileLink, feedsContentReader, gitConfigReads, hasUnknownWrapperOption, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readsFileOperands, readsEnvironment, recursiveEnvironReader, relabelsObjects, replaceRefsMoved, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, bashSkipsDotfiles, withNested, credentialReadIn, crewStateHit, environFileLink, feedsContentReader, gitConfigReads, hasUnknownWrapperOption, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, printsEnvironment, printsRemoteUrl, readerLinkHits, readerSuffixes, readsFileOperands, readsEnvironment, recursiveEnvironReader, relabelsObjects, replaceRefsMoved, shellSegments, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -104,7 +104,7 @@ export default function (pi: ExtensionAPI) {
 				outside = role ? [...outsidePathsInCommand(ctx.cwd, command, fsr, bash), ...scan((t) => outsidePathsInCommand(ctx.cwd, t, fsr, bash))] : [];
 				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr, !!role);
 				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
-				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => (readsFileOperands(w, process.platform) ? readerLinkHits(ctx.cwd, w, fsr) : []));
+				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => [w, ...readerSuffixes(w)]).flatMap((w) => (readsFileOperands(w, process.platform) ? readerLinkHits(ctx.cwd, w, fsr) : []));
 				// A credential file in the home folder (`~/.git-credentials`), in every session (#53).
 				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...scan((t) => tier2PathsInCommand(ctx.cwd, t, extraTier2, !!role, fsr, bash)), ...linked, ...homeCredentialPaths(command, ctx.cwd)])];
 			} catch (e) {
