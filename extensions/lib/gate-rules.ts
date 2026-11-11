@@ -4510,4 +4510,197 @@ function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] 
 }
 
 /** Version of what this file decides (ADR 0008); the gate marker sends it so crew can see whether the gate's copy is the one crew tested. Raise it with a rule change crew must know of. */
-export const GATE_RULES_SCHEMA = 1;
+export const GATE_RULES_SCHEMA = 2;
+
+// ---- ADR 0008 phase 2a: rule ids, GATE_ROWS and the one order function (no change to any verdict) ----
+
+/** A built-in row of the gate: `locked` rows can never be turned off by an owner (ADR 0008 decision 4.4; nothing reads it before phase 2b). */
+export interface GateRow {
+	id: string;
+	kind: "danger" | "outbound" | "crew-state" | "credential" | "environment" | "outside" | "tier2" | "sandbox";
+	reason: string;
+	locked: boolean;
+}
+
+/**
+ * `DANGEROUS`, split where one pattern holds rows of both kinds (find -delete or -exec, git restore or filter-branch), so a refusal names its row.
+ * `isDangerous` still decides (crew pins the `DANGEROUS` list itself); a test keeps the two equal.
+ */
+const DANGER_ROWS: (GateRow & { pattern: RegExp })[] = (
+	[
+		["rm-rf", false, /\brm\s+-[a-z]*[rf]/i, "rm -r or rm -f deletes files and folders"],
+		["find-delete", false, /\bfind\b.*\s-delete/i, "find -delete deletes every match"],
+		["find-exec", true, /\bfind\b.*\s-exec(dir)?\s/i, "find -exec runs a program on every match"],
+		["disk-wipe", true, /\b(shred|wipefs|mkfs)\b|\bdd\s+if=/i, "wipes or formats a disk or a file"],
+		["xargs-rm", false, /\bxargs\b.*\brm\b/i, "xargs rm deletes what it is given"],
+		["rmdir-s", false, /\b(rmdir|del|rd)\s+\/s\b/i, "deletes a folder tree on Windows"],
+		["remove-item", false, /\bRemove-Item\b/i, "PowerShell's delete"],
+		["sudo", true, /\bsudo\b/i, "runs as root"],
+		["chmod-777", true, /\b(chmod|chown)\b.*777/i, "opens file permissions to everyone"],
+		["push-force", true, /\bgit\s+push\b.*(--force|\s-f\b|--force-with-lease|--delete|\s:)/i, "a forced or deleting push rewrites or removes remote history"],
+		["push-main", true, /\bgit\s+push\b.*\b(main|master)\b/i, "a push to main or master"],
+		["git-reset-hard", false, /\bgit\s+reset\s+--hard\b/i, "discards uncommitted work"],
+		["git-clean", false, /\bgit\s+clean\s+-[a-z]*f/i, "deletes untracked files"],
+		["git-branch-d", false, /\bgit\s+branch\s+-D\b/i, "force-deletes a branch"],
+		["git-checkout-dot", false, /\bgit\s+checkout\s+(--\s+)?\.(\s|$)/i, "discards every uncommitted change"],
+		["git-restore", false, /\bgit\s+restore\b/i, "discards work"],
+		["git-stash-drop", false, /\bgit\s+stash\s+(drop|clear)\b/i, "discards stashed work"],
+		["git-filter", true, /\bgit\s+(filter-branch|filter-repo)\b/i, "rewrites history and can run any program"],
+		["supabase-db", true, /\bsupabase\s+db\s+(reset|push)\b/i, "changes or resets a database"],
+		["db-drop", true, /\b(drop|truncate)\s+(table|database|schema)\b/i, "destroys database data"],
+		["publish", true, /\bnpm\s+publish\b|\bbun\s+publish\b/i, "publishes a package"],
+		["deploy", true, /\b(vercel|railway|eas)\b.*\b(deploy|submit|up|--prod)\b/i, "deploys to production"],
+	] as const
+).map(([name, locked, pattern, reason]) => ({ id: `danger:${name}`, kind: "danger", reason, locked, pattern }));
+
+/** The rule id of a dangerous command: its row (`danger:<name>`). */
+const dangerRule = (command: string) => DANGER_ROWS.find((r) => r.pattern.test(command))?.id ?? "danger:other";
+
+/** Every built-in row of the gate with a stable id (`^[A-Za-z0-9._:-]{1,64}$`). An owner may turn off only the rows with `locked: false` (ADR 0008 decision 4.4, ruling 2). */
+export const GATE_ROWS: readonly GateRow[] = [
+	{ id: "crew-state", kind: "crew-state", reason: "the panel token, settings, job and run files are off limits to every step", locked: true },
+	{ id: "outbound:curl-send", kind: "outbound", reason: "curl or wget that sends data", locked: true },
+	{ id: "outbound:web-request-send", kind: "outbound", reason: "PowerShell web request that sends data", locked: true },
+	{ id: "outbound:publish", kind: "outbound", reason: "publishes a package", locked: true },
+	{ id: "outbound:deploy-tool", kind: "outbound", reason: "a deploy tool", locked: true },
+	{ id: "outbound:remote-host", kind: "outbound", reason: "reaches another machine", locked: true },
+	{ id: "outbound:git", kind: "outbound", reason: "git push and the other commands that send commits", locked: true },
+	{ id: "outbound:gh", kind: "outbound", reason: "gh commands that write to GitHub", locked: true },
+	{ id: "outbound:crew-person", kind: "outbound", reason: "crew approve, merge, run and the other person-only commands", locked: true },
+	...DANGER_ROWS.map(({ pattern: _pattern, ...row }): GateRow => row),
+	{ id: "outside", kind: "outside", reason: "a command that names a place outside the project (or builds one from a variable) is refused", locked: true },
+	{ id: "credential", kind: "credential", reason: ".env files, ~/.git-credentials, a git config with a token and a recursive read that reaches a credential file are refused before any grant", locked: true },
+	{ id: "environment", kind: "environment", reason: "printenv, /proc/self/environ and the other environment readers are refused before any grant", locked: true },
+	{ id: "tier2:risk-map", kind: "tier2", reason: "risk-map.yml can never be changed by a step", locked: true },
+	{ id: "tier2:pi", kind: "tier2", reason: ".pi/** (the gate's own rules) can never be changed by a step", locked: true },
+	{ id: "tier2:product-pack", kind: "tier2", reason: "product-pack.yml (the CI allow list) can never be changed by a step", locked: true },
+	{ id: "tier2:git", kind: "tier2", reason: "a hook or config in .git runs at the next host git command", locked: true },
+	{ id: "bash-not-sandbox", kind: "sandbox", reason: "with CREW_SANDBOX, bash must be sandbox-bash and powershell is refused", locked: true },
+];
+
+/** What the order function and the gate return for one call (ADR 0008, "Order of checks"). */
+export interface GateVerdict {
+	verdict: "allow" | "refuse" | "judge";
+	/** The rule that decided (decision 7): `readonly`, `grant`, `allowed`, `danger:<row>`, `crew-state`, `outbound`, `outside`, `tier2`, `credential`, `environment`, `unchecked`, `jev`... */
+	rule: string;
+	/** A refusal: what a gate with no one to ask returns. It ends with ` [rule <id>]`, so crew's `Refusals` can read the rule. */
+	note?: string;
+	/** A refusal a person may approve in a session with a UI: the title and the detail they are shown. Absent: never asked. */
+	ask?: { title: string; detail: string };
+}
+
+export const ruleNote = (text: string, rule: string) => `${text} [rule ${rule}]`;
+
+/** A refusal that asks a person where there is a UI, and refuses with `note` where there is none. */
+export const askVerdict = (title: string, detail: string, rule: string): GateVerdict => ({
+	verdict: "refuse",
+	rule,
+	note: ruleNote(`${title} (blocked: no UI to confirm): ${detail}`, rule),
+	ask: { title, detail },
+});
+
+export const crewStateNote = (role: string, tool: string, state: string) =>
+	ruleNote(`crew ${role} may not read or change crew's own state (the panel token, settings, job and run files): ${tool}: ${state}`, "crew-state");
+
+/** Tier 2 globs crew adds, and the built-in entries it removes (ADR 0004): for crew roles only. A bad CREW_TIER2_EXCLUDE parses to [] (no excludes). */
+export const crewTier2Extra = (role: string | undefined, env: Readonly<Record<string, string | undefined>>): Tier2Extra =>
+	role ? { add: parseTier2Globs(env.CREW_TIER2_GLOBS), exclude: parseTier2Globs(env.CREW_TIER2_EXCLUDE) } : [];
+
+export interface CommandGateInput {
+	tool: "bash" | "powershell";
+	/** The tool call's whole input (`command` and whatever else it holds): checked for crew's state. */
+	input: Record<string, unknown>;
+	cwd: string;
+	/** CREW_ROLE. Absent: a person's session, where the crew-only steps (1, 2, 7) and scans do not run. */
+	role?: string;
+	/** The variables the order reads, passed in (never `process.env`): CREW_HOME, CREW_GRANTED_COMMANDS, CREW_ALLOWED_COMMANDS, CREW_TIER2_GLOBS, CREW_TIER2_EXCLUDE. */
+	env: Readonly<Record<string, string | undefined>>;
+	platform?: NodeJS.Platform;
+	/** One resolver per tool call; made here when the caller has none. */
+	fsr?: RealPaths;
+	/** Whether the shell settings leave `*` matching no dotfile for this command (Pi's shell files are the caller's to read, #75). Absent: dotfiles match. */
+	skipsDotfiles?: (command: string) => boolean;
+}
+
+/**
+ * The gate's decision for a bash or powershell command: the checks in the order of ADR 0008 (steps 1, 2, 3, 5, 6, 7, 10, 11) and the rule that
+ * decided. `judge` means every rule passed and Jev rates it (step 11); the caller asks. Steps 4 (owner block rows), 8 (ask rows), 9 (the allow list)
+ * and 10a (`runs-code`) are for phases 2b and 3: no row, list or field is read yet, so they change no result. Today's order is the table's.
+ * A refusal with `ask` is one a person may approve in a session with a UI; the rest are never asked. An error thrown by a scanner outside the
+ * first `try` is not caught, as before.
+ */
+export function commandVerdict(i: CommandGateInput): GateVerdict {
+	const { tool, input, cwd, role, env } = i;
+	const platform = i.platform ?? process.platform;
+	const command = String(input.command ?? "");
+	const fsr = i.fsr ?? new RealPaths(role ? FS_BUDGET : Infinity);
+	// 1. crew's own state (any tool; here for the shell tools)
+	const state = role ? crewStateHit(cwd, tool, input, env.CREW_HOME, fsr) : undefined;
+	if (role && state) return { verdict: "refuse", rule: "crew-state", note: crewStateNote(role, tool, state) };
+	const extraTier2 = crewTier2Extra(role, env);
+	// 2. outbound and crew's person-only commands
+	if (role && isOutbound(command)) return { verdict: "refuse", rule: "outbound", note: ruleNote(`crew ${role} may not send work outside (the crew pushes after a human approves): ${command}`, "outbound") };
+	// 3. dangerous patterns
+	if (isDangerous(command)) return askVerdict("Dangerous command", command, dangerRule(command));
+	// 4. owner block rows: phase 2b
+	let readOnly: boolean;
+	let tier2: string[];
+	let kind: string;
+	try {
+		const bash = tool === "bash";
+		fsr.skipDotfiles = bash && (i.skipsDotfiles?.(command) ?? false);
+		// A script a command runs (`bash -c`, `zsh -c`) is scanned as its own command, under the same dotfile rule: the whole command's, so its `-O dotglob` or `-o globdots` counts (#75 review C3).
+		const scripts: string[] = [];
+		withNested(shellSegments(command, false), 0, scripts);
+		const scan = <T>(run: (text: string) => T[]): T[] => scripts.flatMap(run);
+		const outside = role ? [...outsidePathsInCommand(cwd, command, fsr, bash), ...scan((t) => outsidePathsInCommand(cwd, t, fsr, bash))] : [];
+		// 5. a plainly read-only command
+		readOnly = !outside.length && isReadOnly(command, cwd, bash, platform, fsr, !!role);
+		// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
+		const linked = readOnly ? [] : shellSegments(command).flatMap((w) => [w, ...readerSuffixes(w)]).flatMap((w) => (readsFileOperands(w, platform) ? readerLinkHits(cwd, w, fsr) : []));
+		// 6. Tier 2 paths, outside paths; a credential file in the home folder (`~/.git-credentials`) in every session (#53).
+		const own = readOnly ? [] : [...tier2PathsInCommand(cwd, command, extraTier2, !!role, fsr, bash), ...scan((t) => tier2PathsInCommand(cwd, t, extraTier2, !!role, fsr, bash)), ...tier2PathsAfterCds(cwd, withNested(shellSegments(command, false), 0, []) ?? shellSegments(command), extraTier2, !!role, fsr, bash)];
+		const credentials = readOnly ? [] : [...linked, ...homeCredentialPaths(command, cwd)];
+		tier2 = [...new Set([...outside, ...own, ...credentials])];
+		kind = outside.length ? "outside" : own.length ? "tier2" : "credential";
+	} catch (e) {
+		return askVerdict(`Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command, "unchecked");
+	}
+	if (readOnly) return { verdict: "allow", rule: "readonly" };
+	if (tier2.length) return askVerdict(`Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command, kind);
+	// 6. before any grant: a word that leads to an environment file through a symlink (`cat x`, x -> /proc/self/environ); a recursive read that starts at `/`, `/proc` or below it.
+	const segments = shellSegments(command);
+	// For the recursive readers a redirection's target is never a search start (`grep -r KEY > out` searches `.`); an input file stays a read (#55 follow-up). The link checks keep every target: `echo x > dangle` writes through a dangling link (review I4).
+	// A script a command runs (`bash -c`, `eval`, `env -S`) is read as the commands it holds; one that cannot be read is unchecked (#72).
+	const texts: string[] = [];
+	const nested = withProcessSubstitutions(command, withNested(shellSegments(command, false), 0, texts), texts);
+	const searches = nested ?? [];
+	const link = environFileLink(cwd, segments.flatMap((w) => w.slice(1)), fsr);
+	const recursive = searches.some((w) => !["follows", undefined].includes(recursiveEnvironReader(cwd, w, fsr)));
+	// What is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a command that only prints the environment. A dangling link counts here only as a reader's file operand.
+	const readerLink = environFileLink(cwd, segments.filter((w) => readsFileOperands(w, platform)).flatMap((w) => w.slice(1)), fsr);
+	// Crew roles: a recursive read that reaches a credential file in the project (`grep -r KEY .` with a .env), #48.
+	const credentialRead = !!role && searches.some((_, n) => credentialReadIn(cwd, searches, n, fsr) !== undefined);
+	// In every session: a remote URL listing, or a read of a git config file, when a URL there holds a token (#53).
+	const remote = printsRemoteUrl(cwd, command) || searches.some((_, n) => gitConfigReadsIn(cwd, searches, n, fsr) !== undefined || xargsFeedCredential(cwd, searches, n, fsr) !== undefined) || (tool === "powershell" && powershellListingReads(cwd, command, fsr) !== undefined) || searches.some(relabelsObjects) || searches.some(hasUnknownWrapperOption) || searches.some((w, n) => feedsContentReader(w, searches, n)) || (!!role && replaceRefsMoved(command, searches));
+	// The first check that fires, in the order the gate has always run them, names the rule.
+	const before =
+		link === "environ" || readerLink !== undefined ? "environment"
+		: !nested ? "unchecked"
+		: recursive ? "environment"
+		: credentialRead ? "credential"
+		: printsEnvironment(command) ? "environment"
+		: remote ? "credential"
+		: tool === "powershell" && powershellOpaque(command) ? "unchecked"
+		: undefined;
+	if (before) return askVerdict("Unchecked command", command, before);
+	// 7. exact grants: a person's grant, the product's own commands
+	if (role && parseAllowedCommands(env.CREW_GRANTED_COMMANDS).includes(command.trim())) return { verdict: "allow", rule: "grant" };
+	if (role && isAllowedCommand(command, parseAllowedCommands(env.CREW_ALLOWED_COMMANDS))) return { verdict: "allow", rule: "allowed" };
+	// 8 (owner ask rows) and 9 (the allow list): phase 2b and 3
+	// 10. What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
+	if (readsEnvironment(command) || link !== undefined) return askVerdict("Unchecked command", command, "environment");
+	// 11. Jev
+	return { verdict: "judge", rule: "jev" };
+}
+
