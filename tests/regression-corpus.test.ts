@@ -89,6 +89,8 @@ const CORPUS = [
 	"ls -R", "ls -R src", "sort -r src/a.ts", "sed -r 's/a/b/' src/a.ts", "tar -xzf x.tgz", "tar -tf x.tgz", "tar czf x.tgz src", "diff -rq src tests", "git diff --no-index --stat src tests", "pnpm -r run build", "pip install -r requirements.txt", "chmod -R u+r src",
 	"node -r ts-node/register src/a.ts", "npm test -- -t 'reads the env file'", "docker run --rm node:20 echo 'hello world'", "gh issue list --search 'is:open label:bug'", "ps aux | grep bash", "cat README.md | grep sh", "rg -n 'env:' src", "rg -n \"env:\" .github",
 	"npm exec -- tsc --noEmit", "npx -y prettier --check src", "chronic ls", "setsid npm test", "time npm test", "npx vitest run",
+	// #86: jq of a plain file is read-only, and `env VAR=x cmd` runs cmd
+	"jq . package.json", "cat package.json | jq .name", "jq -r .name package.json", "jq --arg a b .name package.json", "env CI=1 npm test", "env NODE_ENV=test npm run build", "env -u FOO npm test",
 ];
 
 describe("regression corpus (#46): common commands in a normal repository pass the gate unasked", () => {
@@ -96,18 +98,6 @@ describe("regression corpus (#46): common commands in a normal repository pass t
 		test(command, async () => {
 			assert.equal(await verdict(command, d, true), undefined, `crew refused: ${command}`);
 			assert.equal(await verdict(command, d, false), undefined, `a person was asked: ${command}`);
-		});
-	}
-});
-
-/**
- * Parked on main too, before #73, #80 and #46 (checked on the commit they branch from), so they are no regression and stay out of the corpus: `jq` is not a read-only
- * command, so naming `package.json` (a Tier 2 path) asks; `env VAR=x cmd` is an environment reader by rule (ADR 0007). A fix flips this test.
- */
-describe("parked before this change (not changed here)", () => {
-	for (const command of ["jq . package.json", "cat package.json | jq .name", "env CI=1 npm test"]) {
-		test(command, async () => {
-			assert.notEqual(await verdict(command, d, true), undefined, command);
 		});
 	}
 });

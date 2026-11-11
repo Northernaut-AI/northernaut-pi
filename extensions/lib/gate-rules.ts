@@ -47,7 +47,7 @@ const abbreviatesRunsProgram = (command: string) =>
 	});
 /** Command words match in case on every platform, as on Linux and macOS (`HEAD` is libwww-perl's, not `head`); on Windows a case variant is refused, which fails closed. */
 const READ_ONLY =
-	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
+	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|jq|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
 
 export function isDangerous(command: string): boolean {
 	return DANGEROUS.some((p) => p.test(command));
@@ -94,7 +94,7 @@ export function isReadOnly(command: string, cwd?: string, bash = false, platform
 }
 
 /** Read-only commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). */
-const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|grep|rg|wc)$/;
+const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|jq|grep|rg|wc)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -137,6 +137,7 @@ function fileOperands(words: string[]): string[] {
 	const [name = "", ...rest] = words;
 	// `git show REV:PATH` names PATH in the tree: the part after the first `:` is an operand too.
 	if (gitPrintsFiles(words)) return rest.slice(1).flatMap((w) => (w.includes(":") && !w.startsWith("-") ? [w, w.slice(w.indexOf(":") + 1)] : [w]));
+	if (/^jq$/i.test(name)) return jqOperands(rest);
 	if (!/^(grep|rg)$/i.test(name)) return rest;
 	let patternGiven = rest.some((o) => /^(-[^-]*[ef]|--regexp|--file)/.test(o));
 	const out: string[] = [];
@@ -149,6 +150,26 @@ function fileOperands(words: string[]): string[] {
 	}
 	return out;
 }
+/**
+ * jq's file words (#86): the files after the filter, a `--rawfile`/`--slurpfile` file, the program file of `-f`/`--from-file` (a short cluster with `f` too) and `-L` folders. The filter (the first
+ * plain word, unless `-f` gives the program) and the values of `--arg`, `--argjson` and `--indent` are text, not files.
+ */
+function jqOperands(args: string[]): string[] {
+	const out: string[] = [];
+	let program = args.some((w) => w === "--from-file" || /^-[^-]*f/.test(w)); // with -f the first plain word is a file too
+	for (let i = 0; i < args.length; i++) {
+		const w = args[i];
+		if (/^--(arg|argjson)$/.test(w)) i += 2;
+		else if (/^--(rawfile|slurpfile)$/.test(w)) out.push(args[i + 2] ?? ""), (i += 2);
+		else if (w === "--indent") i++;
+		else if (w === "--library-path" || /^-[^-]*L$/.test(w)) out.push(args[++i] ?? "");
+		else if (w.startsWith("-") && w !== "-") continue;
+		else if (!program) program = true;
+		else out.push(w);
+	}
+	return out;
+}
+
 /** Env templates with no secrets, read-only when they are a regular file with one hard link, on a path with no link (`cat .env.example`). */
 const ENV_TEMPLATES = new Set([".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults"]);
 const isEnvTemplate = (cwd: string, rel: string, noLink: boolean) => {
@@ -1423,6 +1444,8 @@ function readOnlyParts(command: string): string[] | undefined {
 	return quote || parts.some((p) => !p.trim()) ? undefined : parts;
 }
 
+const JQ_RUNS = /^(--from-file|--library-path)$|\b(env|import|include|modulemeta)\b|\$(ENV|__prog)/i;
+
 /** True only for a single, plainly read-only command with no shell syntax or writing options. */
 function isSingleReadOnly(command: string): boolean {
 	if (SHELL_SYNTAX.test(blankQuoted(command))) return false;
@@ -1438,6 +1461,8 @@ function isSingleReadOnly(command: string): boolean {
 	// sort writes (`-o`, `--output`), runs a program (`--compress-program`) and takes long options by any start: only plain flags and a
 	// key or separator, attached or as the next word, are read-only (#49).
 	if (/^\s*sort(\s|$)/.test(command) && sortRuns(shellWords(command).slice(1))) return false;
+	// jq (#86) reads the files it is given; its program may read more: a program file, a module, `env`/`$ENV`.
+	if (/^\s*jq(\s|$)/.test(command) && shellWords(command).some((w) => JQ_RUNS.test(w) || /^-[^-]*[fL]/.test(w))) return false;
 	if (/^\s*git\s+branch\b/.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/.test(command)) return GIT_REMOTE_LIST.test(command);
 	return READ_ONLY.test(command);
@@ -3122,6 +3147,18 @@ const ENV_REDIRECT = /^(<|>|<<|<<<|>>|>&|&>)$/;
 /** A program's name: its last path part, in lower case, with no `.exe`, from the word and from the raw word. */
 const envProgramOf = (t: { word: string; raw: string }) => [t.word, t.raw].map((w) => w.replace(/^.*[\\/]/, "").toLowerCase().replace(/\.exe$/, ""));
 
+/** Whether `env`'s words (after `env`) name a command to run: past its options (`-u`/`-C` take a value) and `NAME=value` words; `-S` runs text, so it is not one. */
+function envRunsCommand(args: string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a === "--") return i + 1 < args.length;
+		if (/^(-[^-]*S|--split-string)/.test(a)) return false;
+		if (/^(-[^-]*[uC]|--unset|--chdir)$/.test(a)) i++;
+		else if (!a.startsWith("-") && !/^[A-Za-z_]\w*=/.test(a)) return true;
+	}
+	return false;
+}
+
 /** Whether one command line, as tokens, starts a program that reads the environment (`readsEnvironment`'s word rules). */
 function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 	let start = true; // a command may start at this word
@@ -3159,11 +3196,17 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 			} else args.push(a.word);
 		}
 		const next = "word" in (tokens[i + 1] ?? {}) ? (tokens[i + 1] as { word: string }).word : undefined;
-		if (is(/^(env|printenv|compgen)$/)) return true;
+		if (is(/^(printenv|compgen)$/)) return true;
+		// `env NAME=value cmd` runs cmd (#86): a wrapper, its command read as any program after one; with no command, or `-S`, it prints the environment or runs text the gate cannot read.
+		if (is("env")) {
+			if (!envRunsCommand(args)) return true;
+			wrapped = true;
+			continue;
+		}
 		if (is("set") && (!next || !/^[-+]/.test(next))) return true;
 		if (is(/^(export|declare|typeset)$/) && !(next && /^[A-Za-z_]\w*(=|$)/.test(next))) return true;
 		if (is("ps") && args.some((a) => /e/i.test(a))) return true;
-		if (is("jq") && args.some((a) => /\benv\b|\$ENV\b/.test(a))) return true;
+		if (is("jq") && args.some((a) => JQ_RUNS.test(a) || /^-[^-]*[fL]/.test(a))) return true; // its program reads the environment, or is a file or module the gate cannot read (#86)
 		if (is("cmake") && args.some((a) => a.toLowerCase() === "environment")) return true;
 		if (is(/^(npm|pnpm|yarn)$/) && /^(run|run-script)? ?env$/.test(args.filter((a) => !a.startsWith("-")).slice(0, 2).join(" "))) return true;
 		if (is("eval") && readsEnvironment(args.join(" "))) return true;
