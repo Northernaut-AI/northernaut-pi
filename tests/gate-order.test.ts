@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -107,6 +108,13 @@ describe("GATE_ROWS", () => {
 			assert.equal(isDangerous(command), true, command);
 			assert.ok(v.rule.startsWith("danger:") && v.rule !== "danger:other", `${command}: ${v.rule}`);
 		}
+	});
+	test("when several danger rows match, a locked row is named first", () => {
+		assert.equal(verdict("rm -rf x && sudo y", null).rule, "danger:sudo");
+		assert.equal(verdict("sudo y; rm -rf x", null).rule, "danger:sudo");
+		assert.equal(verdict("git restore . ; git filter-branch", null).rule, "danger:git-filter");
+		assert.equal(verdict("find . -delete -exec ls {} ;", null).rule, "danger:find-exec");
+		assert.equal(verdict("rm -rf x && git clean -fd", null).rule, "danger:rm-rf");
 	});
 	test("the schema moved to 2", () => assert.equal(GATE_RULES_SCHEMA, 2));
 });
@@ -234,5 +242,67 @@ describe("CREW_GATE_LOG", () => {
 		let built = false;
 		appendGateLog(undefined, () => ((built = true), gateLogLine("x", "bash", {}, { decision: "allow", rule: "readonly" })));
 		assert.equal(built, false, "with no file named, no line is even built");
+	});
+	test("the cut of `reason` keeps the real rule suffix, and `rule` is the field to read", async () => {
+		const file = join(root, "d.log");
+		const command = `rm -rf ${"x".repeat(400)} [rule readonly]`;
+		await withEnv(logTo("d.log"), async () => void (await handler()(bash(command))));
+		const [l] = lines(file);
+		assert.equal(l.rule, "danger:rm-rf");
+		assert.ok(String(l.reason).endsWith(" [rule danger:rm-rf]"), String(l.reason));
+		assert.ok(String(l.reason).length <= 300 + " [rule danger:rm-rf]".length);
+	});
+
+	describe("the log file is never followed, blocked on or written when it is no regular file", () => {
+		const posix = process.platform !== "win32";
+		test("a FIFO at the path: the call returns its verdict at once and nothing is written", { skip: !posix && "FIFOs are POSIX only" }, async () => {
+			const fifo = join(root, "fifo.log");
+			execFileSync("mkfifo", [fifo]);
+			// No reader: opening for write would block without O_NONBLOCK.
+			await withEnv(logTo("fifo.log"), async () => assert.equal(await handler()(bash("ls")), undefined));
+			// With a reader: the open succeeds, `fstat` says it is no regular file, nothing is written.
+			const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+			try {
+				await withEnv(logTo("fifo.log"), async () => assert.equal(await handler()(bash("ls")), undefined));
+				assert.equal(readSync(reader, Buffer.alloc(16)), 0, "no byte reached the FIFO");
+			} finally {
+				closeSync(reader);
+			}
+		});
+		test("a link at the path: nothing is written to its target", async (t) => {
+			const target = join(root, "target.json");
+			writeFileSync(target, "keep");
+			const link = join(root, "link.log");
+			try {
+				// Windows: a junction to a folder (a file symlink needs rights); the folder is no file, so nothing is written either.
+				if (posix) symlinkSync(target, link);
+				else symlinkSync(root, link, "junction");
+			} catch {
+				return t.skip("this system refuses the link");
+			}
+			await withEnv(logTo("link.log"), async () => assert.equal(await handler()(bash("ls")), undefined));
+			assert.equal(readFileSync(target, "utf8"), "keep");
+		});
+	});
+
+	describe("a crew role may not touch the log: crew state", () => {
+		const log = join(root, "state.log").replaceAll("\\", "/");
+		const cases: [string, Record<string, unknown>][] = [
+			["bash cat", bash(`cat ${log}`)],
+			["bash redirect", bash(`echo x >> ${log}`)],
+			["read tool", { toolName: "read", input: { path: log } }],
+			["write tool", { toolName: "write", input: { path: log, content: "x" } }],
+		];
+		for (const [name, event] of cases) {
+			test(name, async () => {
+				const r = await withEnv({ CREW_ROLE: "worker", CREW_HOME: crewHome, CREW_GATE_LOG: log }, () => handler()(event));
+				assert.equal(r?.block, true, name);
+				assert.ok(r?.reason?.endsWith(" [rule crew-state]"), String(r?.reason));
+			});
+		}
+		test("a path next to it is not state", async () => {
+			const r = await withEnv({ CREW_ROLE: "worker", CREW_HOME: crewHome, CREW_GATE_LOG: log }, () => handler()(bash(`cat ${join(root, "other.txt").replaceAll("\\", "/")}`)));
+			assert.ok(!r?.reason?.endsWith(" [rule crew-state]"), String(r?.reason));
+		});
 	});
 });

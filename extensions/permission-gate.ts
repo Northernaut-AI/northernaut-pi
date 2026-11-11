@@ -190,7 +190,7 @@ export default function (pi: ExtensionAPI) {
 		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.
 		// One resolver per tool call: each folder is read once for all checks, and a crew role has a file-system budget.
 		const fsr = new RealPaths(role ? FS_BUDGET : Infinity);
-		const state = role ? crewStateHit(ctx.cwd, event.toolName, event.input, process.env.CREW_HOME, fsr) : undefined;
+		const state = role ? crewStateHit(ctx.cwd, event.toolName, event.input, process.env.CREW_HOME, fsr, process.env.CREW_GATE_LOG) : undefined;
 		if (role && state) return { block: true, reason: crewStateNote(role, event.toolName, state) };
 		// Person sessions never read crew's Tier 2 changes. A bad CREW_TIER2_EXCLUDE parses to [] (no excludes).
 		const extraTier2 = crewTier2Extra(role, process.env);

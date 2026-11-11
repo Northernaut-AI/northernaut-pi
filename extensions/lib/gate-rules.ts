@@ -3240,10 +3240,12 @@ export const MAX_CHECKED_COMMAND = 50_000;
  * Why a crew step's tool call touches crew's state, or undefined. For any tool: the text check, then every string in the input
  * resolved as a path against `cwd`; for bash and powershell also each word of the command. An error while checking is a hit.
  */
-export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome?: string, fsr = new RealPaths(FS_BUDGET)): string | undefined {
+export function crewStateHit(cwd: string, tool: string, input: unknown, crewHome?: string, fsr = new RealPaths(FS_BUDGET), gateLog?: string): string | undefined {
 	try {
-		if (touchesCrewState(JSON.stringify(input ?? {}), crewHome)) return "named in the input";
-		const homes = crewHomes(crewHome);
+		// The gate log (CREW_GATE_LOG) is crew state like the crew home: a step may not read or write what the gate measured.
+		const logFile = gateLog ? resolve(gateLog) : undefined;
+		if (touchesCrewState(JSON.stringify(input ?? {}), crewHome) || (logFile && touchesCrewState(JSON.stringify(input ?? {}), logFile))) return "named in the input";
+		const homes = [...crewHomes(crewHome), ...(logFile ? [logFile] : [])];
 		const roots = crewRoots(homes, fsr);
 		for (const s of inputStrings(input)) {
 			const hit = stateTarget(cwd, s, roots, fsr);
@@ -4553,8 +4555,11 @@ const DANGER_ROWS: (GateRow & { pattern: RegExp })[] = (
 	] as const
 ).map(([name, locked, pattern, reason]) => ({ id: `danger:${name}`, kind: "danger", reason, locked, pattern }));
 
-/** The rule id of a dangerous command: its row (`danger:<name>`). */
-const dangerRule = (command: string) => DANGER_ROWS.find((r) => r.pattern.test(command))?.id ?? "danger:other";
+/** The rule id of a dangerous command: its row (`danger:<name>`). When several rows match, a locked one is named first, so an owner's `off` is never matched to an unlocked row while a locked one also refuses. */
+const dangerRule = (command: string) => {
+	const hits = DANGER_ROWS.filter((r) => r.pattern.test(command));
+	return (hits.find((r) => r.locked) ?? hits[0])?.id ?? "danger:other";
+};
 
 /** Every built-in row of the gate with a stable id (`^[A-Za-z0-9._:-]{1,64}$`). An owner may turn off only the rows with `locked: false` (ADR 0008 decision 4.4, ruling 2). */
 export const GATE_ROWS: readonly GateRow[] = [
@@ -4613,7 +4618,11 @@ export interface CommandGateInput {
 	cwd: string;
 	/** CREW_ROLE. Absent: a person's session, where the crew-only steps (1, 2, 7) and scans do not run. */
 	role?: string;
-	/** The variables the order reads, passed in (never `process.env`): CREW_HOME, CREW_GRANTED_COMMANDS, CREW_ALLOWED_COMMANDS, CREW_TIER2_GLOBS, CREW_TIER2_EXCLUDE. */
+	/**
+	 * The crew variables the order reads, passed in: CREW_HOME, CREW_GATE_LOG, CREW_GRANTED_COMMANDS, CREW_ALLOWED_COMMANDS, CREW_TIER2_GLOBS, CREW_TIER2_EXCLUDE.
+	 * Not all of the order's inputs: the scanners it calls still read the process's `process.env` (CDPATH, GLOBIGNORE, BASH_ENV, BASHOPTS, SHELLOPTS,
+	 * GIT_CONFIG_GLOBAL, RIPGREP_CONFIG_PATH, XDG_CONFIG_HOME, HOME) and `homedir()`. A caller with another bash environment (ADR 0008 decision 4.5) must pass those too in 2b.
+	 */
 	env: Readonly<Record<string, string | undefined>>;
 	platform?: NodeJS.Platform;
 	/** One resolver per tool call; made here when the caller has none. */
@@ -4635,7 +4644,7 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	const command = String(input.command ?? "");
 	const fsr = i.fsr ?? new RealPaths(role ? FS_BUDGET : Infinity);
 	// 1. crew's own state (any tool; here for the shell tools)
-	const state = role ? crewStateHit(cwd, tool, input, env.CREW_HOME, fsr) : undefined;
+	const state = role ? crewStateHit(cwd, tool, input, env.CREW_HOME, fsr, env.CREW_GATE_LOG) : undefined;
 	if (role && state) return { verdict: "refuse", rule: "crew-state", note: crewStateNote(role, tool, state) };
 	const extraTier2 = crewTier2Extra(role, env);
 	// 2. outbound and crew's person-only commands

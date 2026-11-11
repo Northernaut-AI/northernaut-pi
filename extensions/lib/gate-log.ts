@@ -4,7 +4,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, writeSync } from "node:fs";
 
 /** The file stops growing here: a line that would pass it is not written. */
 export const GATE_LOG_MAX_BYTES = 1024 * 1024;
@@ -40,28 +40,40 @@ export function inputDigest(input: unknown): Record<string, string> {
 /** A rating to 3 decimals, never rounded across `threshold` (0.2996 is 0.299, not 0.3). */
 export const logRating = (p: number, threshold: number): number => (p < threshold ? Math.min(Math.round(p * 1000), Math.round(threshold * 1000) - 1) : Math.round(p * 1000)) / 1000;
 
+/** A refusal note cut to 300 characters of body, with its real ` [rule <id>]` suffix after the cut: a long command cannot push the real suffix out and leave a forged one. Read the rule from `rule`, not from `reason`. */
+function cutKeepingRule(reason: string, rule: string): string {
+	const suffix = ` [rule ${rule}]`;
+	return reason.endsWith(suffix) ? reason.slice(0, -suffix.length).slice(0, 300) + suffix : reason.slice(0, 300);
+}
+
 export function gateLogLine(id: string, tool: string, input: Record<string, unknown>, r: { decision: GateLogLine["decision"]; rule: string; reason?: string; jev?: number | "unavailable" }): GateLogLine {
 	const command = String(input.command ?? "").trim();
 	return {
 		tool_use_id: id, tool, decision: r.decision, rule: r.rule, parts: null,
-		...(r.reason !== undefined ? { reason: r.reason.slice(0, 300) } : {}),
+		...(r.reason !== undefined ? { reason: cutKeepingRule(r.reason, r.rule) } : {}),
 		command: command.slice(0, 120), tooLong: command.length > 2000,
 		...(r.jev !== undefined ? { jev: r.jev } : {}), input: inputDigest(input),
 	};
 }
 
-/** Appends `line` to `file` unless it is absent or the file would pass 1 MiB. Never throws and never writes to stderr. */
+/**
+ * Appends `line` to `file` unless it is absent, is not a regular file, or would pass 1 MiB. The file is opened with O_NOFOLLOW (a link is never followed) and
+ * O_NONBLOCK (a FIFO with no reader fails at once), then checked with `fstat` on the descriptor. Windows has no O_NOFOLLOW: a link (junction too) is skipped by `lstat`.
+ * Never throws, never writes to stderr, never waits: a log that cannot be written changes no decision.
+ */
 export function appendGateLog(file: string | undefined, line: () => GateLogLine): void {
 	if (!file) return;
 	try {
 		const text = `${JSON.stringify(line())}\n`;
-		let size = 0;
+		const noFollow = constants.O_NOFOLLOW ?? 0;
+		if (!noFollow && lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return;
+		const fd = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | noFollow | (constants.O_NONBLOCK ?? 0), 0o600);
 		try {
-			size = statSync(file).size;
-		} catch {
-			// no file yet
+			const st = fstatSync(fd);
+			if (st.isFile() && st.size + Buffer.byteLength(text) <= GATE_LOG_MAX_BYTES) writeSync(fd, text);
+		} finally {
+			closeSync(fd);
 		}
-		if (size + Buffer.byteLength(text) <= GATE_LOG_MAX_BYTES) appendFileSync(file, text);
 	} catch {
 		// a log that cannot be written never changes a decision
 	}
