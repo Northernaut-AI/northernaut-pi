@@ -11,8 +11,16 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 export const SANDBOX_MARKER = "northernaut.sandbox-bash";
 export const GATE_MARKER = "northernaut.gate";
 
-/** Sends `details()` once for each session start, with the first agent run. A throwing `details` is the marker's failure, not Pi's. */
-export function markOncePerSession(pi: ExtensionAPI, customType: string, details: () => Record<string, unknown>): void {
+/**
+ * Sends `details()` once for each session start, with the first agent run. When `details` throws, the marker is still sent, built by
+ * `failed(message)` (default `{error: message}`), so crew sees a marker that says it failed instead of a missing one.
+ */
+export function markOncePerSession(
+	pi: ExtensionAPI,
+	customType: string,
+	details: () => Record<string, unknown>,
+	failed: (message: string) => Record<string, unknown> = (error) => ({ error }),
+): void {
 	let sent = false;
 	pi.on("session_start", () => {
 		sent = false;
@@ -20,7 +28,13 @@ export function markOncePerSession(pi: ExtensionAPI, customType: string, details
 	pi.on("before_agent_start", () => {
 		if (sent) return undefined;
 		sent = true;
-		return { message: { customType, content: customType, display: false, details: details() } };
+		let body: Record<string, unknown>;
+		try {
+			body = details();
+		} catch (e) {
+			body = failed(e instanceof Error ? e.message : String(e));
+		}
+		return { message: { customType, content: customType, display: false, details: body } };
 	});
 }
 

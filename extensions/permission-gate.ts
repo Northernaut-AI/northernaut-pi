@@ -132,8 +132,13 @@ export function gateMarker(env: NodeJS.ProcessEnv) {
 	};
 }
 
+/** The `northernaut.gate` marker when building it threw: every field null and `error` the reason, so crew parks with a reason. */
+export function gateMarkerFailed(message: string) {
+	return { v: 1, version: null, schema: null, rules: null, list: null, run: null, exposes: null, runsCode: null, path: null, offIgnored: null, vars: null, error: message };
+}
+
 export default function (pi: ExtensionAPI) {
-	if (process.env.CREW_ROLE) markOncePerSession(pi, GATE_MARKER, () => gateMarker(process.env));
+	if (process.env.CREW_ROLE) markOncePerSession(pi, GATE_MARKER, () => gateMarker(process.env), gateMarkerFailed);
 	pi.on("tool_call", async (event, ctx) => {
 		const role = process.env.CREW_ROLE;
 		if ((event.toolName === "bash" || event.toolName === "powershell") && process.env.CREW_SANDBOX) {

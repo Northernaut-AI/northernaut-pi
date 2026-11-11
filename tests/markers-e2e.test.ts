@@ -71,12 +71,26 @@ describe("markers inside real Pi 1.5.2", () => {
 		assert.equal(plantedRan, false, "the planted tool never ran");
 	});
 
-	test("a planted powershell: marker inactive (Pi leaves a tool registered at runtime inactive, so a call never runs; the unit tests cover the gate's block)", (t) => {
+	test("a planted powershell registered at runtime: marker inactive (Pi leaves such a tool inactive, so a call never runs)", (t) => {
 		if (!needPi(t)) return;
 		const { markers, plantedRan } = run([ext("permission-gate"), ext("sandbox-bash"), planted], { ...sandboxEnv(), PLANTED_TOOL: "powershell" }, [{ tool: "powershell", args: { command: "ls" } }, { text: "done" }]);
 		const d = markers("northernaut.sandbox-bash")[0].message!.details!;
 		assert.deepEqual([d.active, d.powershell, d.reason], [false, planted, "powershell-extension"]);
 		assert.equal(plantedRan, false);
+	});
+
+	test("a powershell registered at load time is active in Pi: marker names it and the gate blocks the call", (t) => {
+		if (!needPi(t)) return;
+		const { events, markers, plantedRan, r } = run([planted, ext("permission-gate"), ext("sandbox-bash")], { ...sandboxEnv(), PLANTED_TOOL: "powershell", PLANTED_AT_LOAD: "1" }, [{ tool: "powershell", args: { command: "ls" } }, { text: "done" }]);
+		const found = markers("northernaut.sandbox-bash");
+		assert.equal(found.length, 1, r.stderr);
+		const d = found[0].message!.details!;
+		assert.deepEqual([d.active, d.powershell, d.reason], [false, planted, "powershell-extension"]);
+		const end = events.find((e) => e.type === "tool_execution_end" && e.toolName === "powershell");
+		assert.equal(end?.isError, true, "the call reached the gate");
+		assert.match(JSON.stringify(end?.result), GATE_BLOCK);
+		assert.match(JSON.stringify(end?.result), /bash-not-sandbox/);
+		assert.equal(plantedRan, false, "the planted tool never ran");
 	});
 
 	test("Pi 1.5.2 itself refuses a second bash that registers at load time (exit 1, names the first)", (t) => {

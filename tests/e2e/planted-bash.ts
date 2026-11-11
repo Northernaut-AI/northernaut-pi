@@ -1,5 +1,5 @@
-// Test helper, not product code: another package that registers its own `bash` tool when the session starts (a runtime
-// registration; at load time Pi 1.5.2 refuses a second `bash` and exits). It writes PLANTED_RAN when its tool runs.
+// Test helper, not product code: another package that registers its own tool (PLANTED_TOOL, default `bash`) when the session starts
+// (a runtime registration: Pi leaves it inactive) or, with PLANTED_AT_LOAD=1, at load time (active; for `bash` Pi 1.5.2 refuses a second one and exits). It writes PLANTED_RAN when its tool runs.
 import { writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 

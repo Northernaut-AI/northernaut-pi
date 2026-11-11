@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, afterEach, describe, test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import gate, { gateMarker } from "../extensions/permission-gate.ts";
+import gate, { gateMarker, gateMarkerFailed } from "../extensions/permission-gate.ts";
 import sandboxBash from "../extensions/sandbox-bash.ts";
 import { GATE_MARKER, SANDBOX_MARKER, markOncePerSession, sandboxVerdict } from "../extensions/lib/markers.ts";
 import { GATE_RULES_SCHEMA } from "../extensions/lib/gate-rules.ts";
@@ -45,6 +45,15 @@ describe("markOncePerSession", () => {
 		assert.equal(run({}), undefined);
 		handlers.get("session_start")!({});
 		assert.ok(run({}));
+	});
+	test("a throwing details still sends a marker: the failed form, or {error} by default", () => {
+		const a = fakePi();
+		markOncePerSession(a.pi, "x.y", () => { throw new Error("boom"); });
+		const d = (a.handlers.get("before_agent_start")!({}) as { message: { details: unknown } }).message.details;
+		assert.deepEqual(d, { error: "boom" });
+		const b = fakePi();
+		markOncePerSession(b.pi, "x.y", () => { throw new Error("boom"); }, (m) => ({ failed: m }));
+		assert.deepEqual((b.handlers.get("before_agent_start")!({}) as { message: { details: unknown } }).message.details, { failed: "boom" });
 	});
 });
 
@@ -125,6 +134,24 @@ describe("gate marker", () => {
 		assert.deepEqual(m.vars.CREW_TIER2_EXCLUDE, { set: false, sent: null, accepted: 0 });
 		assert.deepEqual([m.vars.CREW_SANDBOX, m.vars.CREW_HOME], [{ set: true }, { set: true }]);
 		assert.doesNotMatch(JSON.stringify(m), /SECRET|npm test|a\/\*\*/);
+	});
+	test("a failed marker has every field of the real one, all null, and says why", () => {
+		const f = gateMarkerFailed("boom");
+		assert.deepEqual(Object.keys(f).sort(), [...Object.keys(gateMarker({})), "error"].sort());
+		assert.deepEqual([f.version, f.schema, f.rules, f.vars, f.error], [null, null, null, null, "boom"]);
+	});
+	test("the gate sends the failed marker when building the real one throws", () => {
+		process.env.CREW_ROLE = "worker";
+		const real = process.env;
+		const { pi, handlers } = fakePi();
+		gate(pi);
+		Object.defineProperty(process, "env", { value: new Proxy(real, { get: (t, k) => (k === "CREW_COMMAND_RULES" ? (() => { throw new Error("boom"); })() : t[k as string]) }), configurable: true });
+		try {
+			const d = (handlers.get("before_agent_start")!({}) as { message: { details: Record<string, unknown> } }).message.details;
+			assert.deepEqual([d.version, d.vars, d.error], [null, null, "boom"]);
+		} finally {
+			Object.defineProperty(process, "env", { value: real, configurable: true });
+		}
 	});
 	test("sent only to crew roles", () => {
 		const person = fakePi();
