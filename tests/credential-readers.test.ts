@@ -231,7 +231,8 @@ describe("the credential walk skips node_modules and .git (#48)", () => {
 	for (let i = 0; i < 700; i++) mkdirSync(join(w, "node_modules", `p${i}`, "lib"), { recursive: true });
 	for (const f of [".git/objects/aa", "dist/x", "coverage/lcov", ".cache/y", "src/b"]) mkdirSync(join(w, f), { recursive: true });
 	for (const f of ["package.json", "src/a.ts", "src/b/c.ts"]) writeFileSync(join(w, f), "foo\n");
-	for (const f of ["node_modules/p1/.env", ".git/objects/aa/.npmrc"]) writeFileSync(join(w, f), "FAKE=1\n");
+	// Below a package's top level (`node_modules/p1/lib/.env`) is not read: a package's own `.env` is #73's rule.
+	for (const f of ["node_modules/p1/lib/.env", ".git/objects/aa/.npmrc"]) writeFileSync(join(w, f), "FAKE=1\n");
 	test("crew role: `grep -r foo .` stays read-only (no Jev); a .env only below a skipped folder does not count", async () => {
 		assert.deepEqual(await gateWith("grep -r foo .", { CREW_ROLE: "worker" }, {}, w), { verdict: undefined, asked: [] });
 		assert.equal(recursiveCredentialRead(w, shellWords("grep -r foo ."), new RealPaths(500)), undefined);
@@ -367,8 +368,8 @@ describe("in a git repository the credential search uses git's listings (#48 rev
 		mkdirSync(join(g, "src", `m${i}`), { recursive: true });
 		writeFileSync(join(g, "src", `m${i}`, "a.ts"), "foo\n");
 	}
-	mkdirSync(join(g, "node_modules", "p"), { recursive: true });
-	writeFileSync(join(g, "node_modules", "p", ".env"), "FAKE=1\n");
+	mkdirSync(join(g, "node_modules", "p", "lib"), { recursive: true });
+	writeFileSync(join(g, "node_modules", "p", "lib", ".env"), "FAKE=1\n"); // not at a package's top level: #73's rule does not read it
 	writeFileSync(join(g, ".gitignore"), "node_modules/\ndist/\n.env\n");
 	const reach = (c: string) => recursiveCredentialRead(g, shellWords(c), new RealPaths(500));
 	const withFile = (f: string, fn: () => void | Promise<void>) => async () => {
@@ -397,7 +398,7 @@ describe("in a git repository the credential search uses git's listings (#48 rev
 	}));
 	test("an ignored root .env counts for grep -r; node_modules is left out", withFile(".env", () => {
 		assert.equal(reach("grep -r KEY ."), ".env");
-		assert.equal(reach("grep -r KEY node_modules"), "node_modules/p/.env", "a start that names it is searched");
+		assert.equal(reach("grep -r KEY node_modules"), "node_modules/p/lib/.env", "a start that names it is searched");
 		assert.equal(reach("rg KEY ."), undefined);
 	}));
 });
@@ -2715,5 +2716,79 @@ describe("#84 B, C: replace refs that `replaceRefs` cannot see make history read
 		const b = dangling();
 		writeFileSync(join(b.d, ".git", "config"), `${readFileSync(join(b.d, ".git", "config"), "utf8")}[extensions]\n\trefStorage = reftable\n`);
 		assert.ok(await crewRefused("git log -p", b.d));
+	});
+});
+
+describe("#73: a credential file a package ships in node_modules is refused for no-ignore recursive reads", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-73-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	const files = { ".gitignore": "node_modules\n", "package.json": "{}\n", "src/a.ts": "FAKE\n", "node_modules/pkg/index.js": "x\n" };
+	const tracked = [".gitignore", "package.json", "src/a.ts"];
+	let n = 0;
+	const fx = (extra: Record<string, string>, ignored = true) => fixRepo(base, `r${n++}`, { ...files, ...(ignored ? {} : { ".gitignore": "dist\n" }), ...extra }, tracked).d;
+	const NO_IGNORE = ["rg -uu FAKE", "rg -u FAKE", "rg -u FAKE .", "rg --no-ignore FAKE", "rg --no-ignore --hidden FAKE", "rg -uuu FAKE .", "rg --unrestricted FAKE", "ag -u FAKE", "ag --unrestricted FAKE", "grep -r FAKE .", "grep -rn FAKE", "grep -R FAKE .", "grep --recursive FAKE .",
+		"git grep --no-index FAKE", "timeout 5 grep -r FAKE .", "bash -c 'rg -uu FAKE'", "find . -type f -exec grep FAKE {} \;"];
+
+	test("a package's .env refuses every no-ignore recursive read for crew, and asks a person, naming the file", async () => {
+		const d = fx({ "node_modules/pkg/.env": "FAKE=1\n" });
+		for (const c of NO_IGNORE) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.ok(await asPerson(c, d), c);
+		}
+	});
+	test("each credential name counts: .env.local, .envrc, .npmrc, in @scope/pkg, and in a nested project's node_modules", async () => {
+		for (const file of ["node_modules/@scope/pkg/.env", "node_modules/pkg/.env.local", "node_modules/pkg/.npmrc", "node_modules/pkg/.envrc", "packages/a/node_modules/q/.env", "node_modules/.pnpm-x/.env"]) {
+			const d = fx({ [file]: "FAKE=1\n", "packages/a/x.ts": "x\n" });
+			for (const c of ["rg -uu FAKE", "grep -r FAKE ."]) assert.ok(await crewRefused(c, d), `${file}: ${c}`);
+		}
+	});
+	test("a clean node_modules keeps them running; a template, a deeper .env and a plain rg are not refused", async () => {
+		const d = fx({ "node_modules/pkg/.env.example": "F=\n", "node_modules/@scope/pkg/index.js": "x\n", "node_modules/pkg/lib/.env": "FAKE=1\n" });
+		for (const c of NO_IGNORE.filter((x) => !/\bfind\b/.test(x))) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
+		for (const c of ["rg FAKE", "rg -n FAKE src", "grep -rn FAKE src"]) assert.ok(await ranNoCheck(c, crew, d), c);
+		const dirty = fx({ "node_modules/pkg/.env": "FAKE=1\n" });
+		for (const c of ["rg FAKE", "rg -n FAKE src", "grep -rn FAKE src"]) assert.ok(await ranNoCheck(c, crew, dirty), `outside node_modules: ${c}`);
+		assert.equal((await gateWith("git grep FAKE", crew, { rating: 0 }, dirty)).verdict, undefined);
+	});
+	test("rg --hidden obeys .gitignore: it runs when node_modules is ignored and is refused when it is not", async () => {
+		const files2 = { "node_modules/pkg/.env": "FAKE=1\n" };
+		assert.ok(await ranNoCheck("rg --hidden FAKE", crew, fx(files2)));
+		assert.ok(await ranNoCheck("rg -g '*.js' FAKE", crew, fx(files2)));
+		const open = fx(files2, false);
+		for (const c of ["rg --hidden FAKE", "rg -. FAKE", "rg -g '.env' FAKE"]) assert.ok(await crewRefused(c, open), c);
+	});
+	test("a reader that leaves node_modules out is not refused", async () => {
+		const d = fx({ "node_modules/pkg/.env": "FAKE=1\n" });
+		for (const c of ["grep -r --exclude-dir=node_modules FAKE .", "rg -uu -g '!node_modules' FAKE", "rg -uu -g '!**/node_modules/**' FAKE", "grep -r FAKE src"]) assert.ok(await ranNoCheck(c, crew, d), c);
+	});
+	test("a nested repository's own .env is read by the walk already; a nested repository's node_modules too", async () => {
+		const d = fx({ "vendor/dep/index.js": "x\n" });
+		mkdirSync(join(d, "vendor/dep/.git"), { recursive: true });
+		writeFileSync(join(d, "vendor/dep/.git/HEAD"), "ref: refs/heads/main\n");
+		for (const c of ["rg -uu FAKE", "grep -r FAKE ."]) assert.ok(await ranNoCheck(c, crew, d), c);
+		writeFileSync(join(d, "vendor/dep/.env"), "FAKE=1\n");
+		for (const c of ["rg -uu FAKE", "grep -r FAKE ."]) assert.ok(await crewRefused(c, d), c);
+		mkdirSync(join(d, "vendor/dep/node_modules/z"), { recursive: true });
+		rmSync(join(d, "vendor/dep/.env"));
+		writeFileSync(join(d, "vendor/dep/node_modules/z/.env"), "FAKE=1\n");
+		assert.ok(await crewRefused("grep -r FAKE .", d));
+	});
+	test("a node_modules inside an ignored folder is not searched for (a huge ignored folder must not ask)", async () => {
+		const d = fx({ ".gitignore": "node_modules\ndist\n", "dist/node_modules/pkg/.env": "FAKE=1\n" });
+		assert.equal((await gateWith("grep -r FAKE .", crew, { rating: 0 }, d)).verdict, undefined);
+	});
+	test("a start inside node_modules, and the Pi grep tool with --hidden", async () => {
+		const d = fx({ "node_modules/pkg/.env": "FAKE=1\n" });
+		assert.ok(await crewRefused("grep -r FAKE node_modules", d));
+		assert.equal(await gateWith("x", crew, { tool: { toolName: "grep", input: { pattern: "FAKE", path: "." } } }, d).then((r) => r.verdict), undefined); // ignored folder: rg --hidden skips it
+		const open = fx({ "node_modules/pkg/.env": "FAKE=1\n" }, false);
+		assert.ok(await crewRefused("x", open, { toolName: "grep", input: { pattern: "FAKE", path: "." } }));
+	});
+	test("over the walk budget it is unchecked and refused (fails closed)", { timeout: 120_000 }, async () => {
+		const d = fx({});
+		for (let i = 0; i < WALK_ENTRIES + 10; i++) writeFileSync(join(d, "node_modules", `f${i}`), "");
+		assert.ok(await crewRefused("grep -r FAKE .", d));
+		assert.ok(await ranNoCheck("grep -rn FAKE src", crew, d));
 	});
 });

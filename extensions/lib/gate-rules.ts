@@ -779,6 +779,113 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
 }
 
 /**
+ * #73: the `node_modules` folders a recursive reader may enter below start folder `top` (the walk never lists them, `WALK_SKIP`): one in `top`, and one in
+ * any folder below it that git lists (a nested repository too; not one inside a folder git ignores), or, outside git, in any folder. Over `budget`, it throws (the caller counts that as unchecked).
+ */
+function nodeModulesBelow(top: string, fsr: RealPaths, budget: { left: number }): string[] {
+	const parents = new Set([top]);
+	const queue: string[] = [];
+	const listed = gitListing(fsr, top, true);
+	const open = new Set(listed ? gitListing(fsr, top, false) ?? [] : []);
+	for (const rel of listed ?? []) {
+		const parts = rel.replace(/\/$/, "").split("/");
+		if (!rel.endsWith("/")) parents.add(join(top, ...parts.slice(0, -1)));
+		else if (open.has(rel)) queue.push(join(top, ...parts)); // a nested repository; an ignored folder (`dist/`, `.venv/`) is left unwalked: it may be huge
+	}
+	if (!listed) queue.push(top);
+	for (const dir of queue) {
+		parents.add(dir);
+		let ents: Dirent[] = [];
+		try {
+			ents = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			// not a folder, gone or unreadable: the reader lists nothing there either
+		}
+		if ((budget.left -= ents.length + 1) < 0) throw new Error("over the walk budget");
+		for (const e of ents) if (e.isDirectory() && !WALK_SKIP.has(e.name)) queue.push(join(dir, e.name));
+	}
+	if ((budget.left -= parents.size) < 0) throw new Error("over the walk budget");
+	return [...parents].map((p) => join(p, "node_modules")).filter((p) => lstatSafe(p)?.isDirectory() || lstatSafe(p)?.isSymbolicLink());
+}
+
+/** #73: the first credential file (not a template) at the top level of a package in `nm`: `nm/*\/NAME` and `nm/@scope/*\/NAME`, as a path from `cwd`. Throws over `budget`. */
+function packageCredential(cwd: string, nm: string, fsr: RealPaths, budget: { left: number }): string | undefined {
+	const list = (dir: string): Dirent[] => {
+		let ents: Dirent[] = [];
+		try {
+			ents = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			// a file or a dangling link: nothing to list
+		}
+		if ((budget.left -= ents.length + 1) < 0) throw new Error("over the walk budget");
+		return ents;
+	};
+	for (const e of list(nm)) {
+		for (const pkg of e.name.startsWith("@") ? list(join(nm, e.name)).map((s) => join(nm, e.name, s.name)) : [join(nm, e.name)]) {
+			for (const f of list(pkg)) if (!f.isDirectory() && isCredentialName(f.name) && !isEnvTemplate(pkg, f.name, true)) return reportedName(cwd, join(pkg, f.name), fsr);
+		}
+	}
+	return undefined;
+}
+
+/**
+ * #73 (ruling: option 3): for a recursive reader (`recursiveStarts`) that can enter `node_modules` below a start, the first package there that ships a
+ * credential file at its top level (`packageCredential`); in any session, as a person is asked about `cat .env`. The reader enters it when it reads
+ * ignored files (`grep -r`, `ack`, `git grep --no-index`, `find -exec`, `rg -u`/`--no-ignore*`, `ag -u`), or reads hidden ones and the folder is not
+ * git-ignored or git's ignore is not rg's (`rg --hidden`, `-.`, a positive glob, `ag --hidden`); plain `rg` and `ag` read no dotfile. Not when
+ * `--exclude-dir` or an rg glob names the folder at every depth. Over the walk budget, a hit (`unchecked`, fails closed).
+ */
+function packageCredentialRead(cwd: string, words: string[], fsr: RealPaths): string | undefined {
+	const reader = words.slice(commandIndex(words));
+	const found = recursiveStarts(reader);
+	if (!found) return undefined;
+	const name = commandName(reader[0] ?? "");
+	const raw = reader.slice(1);
+	const args = Object.hasOwn(SEARCH_OPTS, name) ? searchArgs(reader, name) : undefined;
+	const has = (...n: string[]) => !!args?.opts.some(([o]) => n.includes(o));
+	const rgGlob = name === "rg" ? rgGlobs(reader) : [];
+	let hidden = false; // reads dotfiles but obeys .gitignore: the folder counts unless git ignores it too
+	if (name === "rg" || name === "ag") {
+		const noIgnore = has("-u") || hasLong(name, raw, "--unrestricted") || (name === "rg" && raw.some((w) => w.startsWith("--no-ignore")));
+		const dotfiles = hasLong(name, raw, "--hidden") || (name === "rg" && (has("-.") || rgGlob.some((g) => !g.glob.startsWith("!"))));
+		if (!noIgnore && !dotfiles) return undefined;
+		hidden = !noIgnore;
+	}
+	if (args?.opts.some(([n, v]) => n === "--exclude-dir" && fnmatch(v, "node_modules")) || rgGlob.some((g) => /^!(\*\*\/node_modules(\/\*\*)?|node_modules\/?)$/.test(g.glob))) return undefined;
+	const budget = { left: WALK_ENTRIES };
+	try {
+		for (const v of found.starts) {
+			for (const p of wordPaths(cwd, v, fsr)) {
+				const top = physicalTarget(cwd, p, fsr);
+				if (!fsr.entries(top)) continue;
+				for (const nm of basename(top) === "node_modules" ? [top] : nodeModulesBelow(top, fsr, budget)) {
+					if (hidden && nodeModulesIgnored(nm, fsr)) continue;
+					const key = `${nm}\0packages`;
+					if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, [packageCredential(cwd, nm, fsr, budget) ?? ""]);
+					const hit = fsr.gitLists.get(key)?.[0];
+					if (hit) return `${hit} (a credential file a package ships)`;
+				}
+			}
+		}
+	} catch {
+		return `${found.starts.join(" ")} (node_modules too large to check)`;
+	}
+	return undefined;
+}
+
+/** Whether git ignores folder `nm` and rg surely skips what git ignores there (`rgSkipsIgnored`); a git that fails, or a folder it does not ignore, is false. */
+function nodeModulesIgnored(nm: string, fsr: RealPaths): boolean {
+	const root = gitRoot(dirname(nm));
+	if (!root) return false;
+	try {
+		gitIn(root, root, ["check-ignore", "-q", "--no-index", "--", relative(fsr.canonical(root), fsr.canonical(nm)).replace(/\\/g, "/")]);
+	} catch {
+		return false; // exit 1: not ignored; any other failure counts the same
+	}
+	return rgSkipsIgnored(root, nm, fsr);
+}
+
+/**
  * The credential files (not templates) that `git log --name-status -z` output names as added, and the names each was renamed to (a
  * rename chain is followed), so `git log -p -- npmrc.bak` after `git mv .npmrc npmrc.bak` counts (review M4).
  */
@@ -3377,6 +3484,8 @@ export function gitConfigReads(cwd: string, words: string[], fsr = new RealPaths
 		const reader = words.slice(commandIndex(words));
 		const letIn = commandName(reader[0] ?? "") === "rg" ? globLetsInSkipped(rgGlobs(reader)) : undefined;
 		if (letIn) return `${letIn} (a glob that lets rg into a folder the gate does not walk)`;
+		const shipped = packageCredentialRead(cwd, words, fsr);
+		if (shipped) return shipped;
 		const walked = new Set(gitDirWalkStarts(reader));
 		const follow = !!recursiveStarts(reader)?.follow;
 		const budget = { left: WALK_ENTRIES };

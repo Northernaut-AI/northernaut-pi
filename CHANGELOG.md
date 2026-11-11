@@ -4,6 +4,8 @@ All notable changes. Newest first. Versions follow SemVer.
 
 ## [Unreleased]
 ### Fixed
+- Permission gate: a credential file that a package ships at its top level (`node_modules/*/.env`, `node_modules/@scope/pkg/.npmrc`...) now refuses a recursive read that can enter `node_modules` for crew and asks a person (#73): `rg -u`/`-uu`/`--no-ignore`, `ag -u`, `grep -r`, `ack`, `git grep --no-index`, and `rg --hidden` when git does not ignore the folder. A clean `node_modules` keeps these running; over the walk budget the command is unchecked. Decision: option 3 of the issue, extended to every `node_modules` below a start.
+
 - Sandbox bash: `dockerExecArgs` no longer refuses every call when `CREW_SANDBOX_ROOT` and Pi's cwd name the same folder differently (a symlink, a junction, a Windows 8.3 name, drive-letter case) (#78). Both are made canonical (`realpathSync.native`, the nearest existing parent for a folder that does not exist yet) before the relative path into `/work` is taken. A real outside path (a sibling, `..`, another drive) and a link inside the root that leads outside it still throw, since the real path is compared.
 
 ### Added
