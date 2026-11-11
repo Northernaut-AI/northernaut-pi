@@ -1296,6 +1296,40 @@ function replaceRefs(root: string): boolean {
 }
 
 /**
+ * Where `git grep` ends its revisions and starts its pathspecs, as git reads its arguments (builtin/grep.c): options run to the first word
+ * that is no option, or to a `--`; option values (`-e X`, `-f F`, `--max-depth N`, `-A N`, `-OX`, and the `=` forms) go with their option, so `-e --` is a pattern;
+ * a `--` before any pattern is skipped, and the next word is the pattern; after it the words are revisions up to the next `--`. The index in `args`
+ * of that `--`, -1 for none; undefined when the reading is not sure (an option that may take a value and is not known, an abbreviated long option).
+ */
+function grepSeparator(args: string[]): number | undefined {
+	const valued = ["--regexp", "--file", "--max-depth", "--after-context", "--before-context", "--context", "--max-count", "--threads"];
+	let [i, patterns] = [0, false];
+	for (; i < args.length && args[i] !== "--" && args[i].startsWith("-") && args[i] !== "-"; i++) {
+		const w = args[i];
+		if (w.startsWith("--")) {
+			const name = w.split("=")[0];
+			if (valued.includes(name)) {
+				if (!w.includes("=")) i++;
+				patterns ||= name === "--regexp" || name === "--file";
+			} else if (name.length > 2 && valued.some((v) => v.startsWith(name))) return undefined;
+			continue;
+		}
+		for (let k = 1; k < w.length; k++) {
+			if ("efABCm".includes(w[k])) {
+				patterns ||= w[k] === "e" || w[k] === "f";
+				if (k + 1 >= w.length) i++;
+				break;
+			}
+			if (w[k] === "O") break; // its pager is the rest of the word
+			if (!`${SEARCH_OPTS.git.flags}()rU`.includes(w[k])) return undefined;
+		}
+	}
+	if (i < args.length && args[i] === "--" && !patterns) i += 2; // skipped, then the pattern
+	else if (i < args.length && args[i] !== "--" && !patterns) i++; // the pattern
+	return args.indexOf("--", i);
+}
+
+/**
  * For crew roles (#53): the first credential file (`isCredentialName`, not a template) that git tracks in the repository (`gitFiles`,
  * submodules included, listed once per call on `fsr`), or that any commit added on any ref or reflog (#55) or in a named revision none
  * reaches (`FETCH_HEAD`, #58), and that `git diff`, `show`, `log`, `whatchanged`, `diff-tree`, `diff-index`,
@@ -1310,7 +1344,9 @@ function replaceRefs(root: string): boolean {
  */
 function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: number, fsr: RealPaths, moved = false): string | undefined {
 	const [sub, args] = [words[gi], words.slice(gi + 1)];
-	const dd = args.indexOf("--");
+	// `git grep` has its own separator (`grepSeparator`); `undefined` is a parse that is not sure: no pathspec leaves anything out.
+	const dsep = sub === "grep" ? grepSeparator(args) : args.indexOf("--");
+	const dd = dsep ?? -1;
 	const before = dd < 0 ? args : args.slice(0, dd);
 	// Only `<rev>:<path>` is one blob; `:/text`, `:0:path`, `rev@{date 10:00}` (no `:` outside braces) are not, or name the path elsewhere (#53 review R3).
 	// Split at the first `:` outside `{...}`, as git does (`stash@{0}:src/a.ts`); nested braces fail closed (#53 re-review N4).
@@ -1362,13 +1398,23 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 		ops = ops.filter((o) => blobPath(o) === undefined);
 	}
 	// After a `cd` the words are read from another folder (#53 review R10), and an unclear object ignores them: no pathspec leaves anything out.
-	if (moved || unclear || sub === "bundle") flagsOnly = false; // `bundle create <file> <revs>`: no pathspec
+	if (moved || unclear || dsep === undefined || sub === "bundle") flagsOnly = false; // `bundle create <file> <revs>`: no pathspec
 	// An empty pathspec after `--` limits nothing (`git grep x --` searches the whole tree): no specs, and no word before `--` is one.
 	let specs: string[] | undefined = dd >= 0 && !moved && !unclear && dd < args.length - 1 ? args.slice(dd + 1) : undefined;
 	let revs = ops;
 	const first = !specs && flagsOnly && dd < 0 ? ops.findIndex((o) => existsSync(resolve(dir, o))) : -1;
 	if (first >= 0) [specs, revs] = [ops.slice(first), ops.slice(0, first)];
-	const norm = specs?.map((p) => (/^:|[*?[\\]/.test(p) ? "" : relative(root, resolve(dir, p)).replace(/\\/g, "/").toLowerCase()));
+	// An absolute pathspec or one with `..` also by real path (a link to the repository, `link/src/..`); the root or a folder above it, or a link that cannot be resolved, is the whole tree.
+	const norm = specs?.flatMap((p) => {
+		if (/^:|[*?[\\]/.test(p)) return [""];
+		const real = isAbsolute(p) || p.split(SEP).includes("..") ? physicalTarget(dir, p, fsr) : undefined;
+		if (real !== undefined && [...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep))) return [""];
+		return [[root, resolve(dir, p)], ...(real === undefined ? [] : [[fsr.real(root), real]])].flatMap(([r, t]) => {
+			const [down, up] = [relative(r, t), relative(t, r)];
+			if (!up.startsWith("..") && !isAbsolute(up)) return [""]; // `t` is `r`, or holds it
+			return down.startsWith("..") || isAbsolute(down) ? [] : [down.replace(/\\/g, "/").toLowerCase()];
+		});
+	});
 	// History may hold a credential file deleted since (#55): unless the command reads only the work tree and index (a plain `git diff`
 	// or `git grep`), one `git log --all --diff-filter=D` per repository and tool call, within the budget; on error it counts.
 	const history = !((sub === "diff" || sub === "grep") && !revs.length);

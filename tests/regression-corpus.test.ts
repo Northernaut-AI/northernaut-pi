@@ -74,7 +74,7 @@ const CORPUS = [
 	"git show HEAD --name-only", "git branch", "git branch -a", "git remote -v", "git rev-parse HEAD", "git ls-files", "git ls-files src", "git blame src/a.ts", "git diff --cached --stat", "git status && git diff --stat",
 	// search
 	"rg -n foo src", "rg foo", "rg --files", "rg -l foo src tests", "rg -n 'export const' src", "rg --hidden foo src", "grep -rn foo src", "grep -n foo src/a.ts", "grep -r foo src", "grep -rn foo src tests", "grep -rl foo tests",
-	"grep -c foo README.md", "git grep -n foo", "git grep foo -- src",
+	"grep -c foo README.md", "git grep -n foo", "git grep foo -- src", "git grep -n foo --", "git grep foo -- .", "git log -p --", "git grep -- foo", "git grep -e -- src",
 	// read
 	"ls", "ls -la", "ls -la src", "ls src tests", "pwd", "cat package.json", "cat README.md", "cat src/a.ts", "cat tsconfig.json", "cat .env.example", "head -50 README.md", "tail -20 README.md", "head -n 5 src/a.ts",
 	"wc -l src/*.ts", "wc -l README.md", "find src -name '*.ts'", "find . -name '*.ts' -not -path './node_modules/*'", "find tests -type f", "sort package.json",
