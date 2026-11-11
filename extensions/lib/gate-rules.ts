@@ -3423,7 +3423,8 @@ function readsEnvironmentWords(tokens: ShellToken[], quoted = false): boolean {
 		const fed = piped || ops.some((o) => o === "<<" || o === "<<<");
 		if (fed && (is(/^(at|batch)$/) || (!names.some((n) => NOT_WRAPPERS.has(n)) && args.some((a) => STDIN_SHELLS.test(envProgramOf({ word: a, raw: a })[0]))))) return true;
 		// `env` or `printenv` as a later word of a program the gate does not read (`dbus-run-session env`, `expect -c 'spawn env'`, `proot env`): it probably runs it (#88).
-		if (!names.some((n) => NOT_WRAPPERS.has(n) || NAMES_ONLY.has(n) || ENV_WRAPPERS.has(n)) && args.some((a, k) => /^(env|printenv)$/.test(envProgramOf({ word: a, raw: a })[0]) && args[k - 1] !== "venv")) return true;
+		// In quoted text (prose an unknown program may run) only a command position counts: `mytool 'show the env list'` is data.
+		if (!quoted && !names.some((n) => NOT_WRAPPERS.has(n) || NAMES_ONLY.has(n) || ENV_WRAPPERS.has(n)) && args.some((a, k) => /^(env|printenv)$/.test(envProgramOf({ word: a, raw: a })[0]) && args[k - 1] !== "venv")) return true;
 		if (names.some((n) => ENV_WRAPPERS.has(n))) wrapped = true; // fails closed: `timeout -s KILL 5 env`, `exec -a x env`
 		if (!wrapped) (start = false), (piped = false);
 	}
