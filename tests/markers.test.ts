@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, afterEach, describe, test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -62,9 +62,9 @@ describe("sandboxVerdict", () => {
 		assert.deepEqual(v([["bash", SB], ["powershell", "builtin:powershell"], ["read", "builtin:read"]]), { active: true, source: SB, powershell: null });
 	});
 	test("a path that is a link to sandbox-bash counts as sandbox-bash", () => {
-		const link = join(tmp, "link-sandbox-bash.ts");
-		symlinkSync(SB, link);
-		assert.equal(v([["bash", link]]).active, true);
+		const link = join(tmp, "link-extensions");
+		symlinkSync(dirname(SB), link, "junction"); // a folder link: a junction on Windows needs no admin right (Node ignores the type elsewhere)
+		assert.equal(v([["bash", join(link, basename(SB))]]).active, true);
 	});
 	test("another extension's bash is named", () => {
 		assert.deepEqual(v([["bash", "/x/other.ts"]]), { active: false, source: "/x/other.ts", powershell: null, reason: "bash-not-sandbox" });
