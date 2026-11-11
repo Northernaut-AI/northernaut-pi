@@ -4508,3 +4508,6 @@ function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] 
 	}
 	return is(s[0], "proc") && is(s.at(-1), "environ") && (s.length === 3 || (s.length === 5 && is(s[2], "task")));
 }
+
+/** Version of what this file decides (ADR 0008); the gate marker sends it so crew can see whether the gate's copy is the one crew tested. Raise it with a rule change crew must know of. */
+export const GATE_RULES_SCHEMA = 1;

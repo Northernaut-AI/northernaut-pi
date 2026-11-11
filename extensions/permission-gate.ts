@@ -36,12 +36,21 @@
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
  *   For crew roles with no map, CREW_TIER2_EXCLUDE removes exact default entries (never the gate's own), for bash too.
  *
+ * - crew roles, at the first agent run: one `northernaut.gate` marker with this gate's version and schema and what it read of crew's
+ *   variables (ADR 0008 decision 6); crew refuses a step whose marker is missing or does not show its rules.
+ * - CREW_SANDBOX set: a `bash` call is blocked unless the `bash` tool Pi calls is sandbox-bash's, and every `powershell` call is blocked
+ *   (sandbox-bash has none, so it would run on the host): `bash-not-sandbox` (#250, ADR 0008).
+ *
  * Fails closed: no UI (print/JSON mode, crew steps) -> anything that would ask is blocked.
  */
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { GATE_MARKER, markOncePerSession, sandboxVerdict } from "./lib/markers.ts";
 import { piShells } from "./lib/pi-shell.ts";
-import { FS_BUDGET, RealPaths, bashSkipsDotfiles, withNested, withProcessSubstitutions, credentialReadIn, crewStateHit, environFileLink, feedsContentReader, gitConfigReadsIn, xargsFeedCredential, powershellListingReads, hasUnknownWrapperOption, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, powershellOpaque, printsEnvironment, printsRemoteUrl, readerLinkHits, readerSuffixes, readsFileOperands, readsEnvironment, recursiveEnvironReader, relabelsObjects, replaceRefsMoved, shellSegments, tier2PathsAfterCds, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, GATE_RULES_SCHEMA, RealPaths, bashSkipsDotfiles, withNested, withProcessSubstitutions, credentialReadIn, crewStateHit, environFileLink, feedsContentReader, gitConfigReadsIn, xargsFeedCredential, powershellListingReads, hasUnknownWrapperOption, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, powershellOpaque, printsEnvironment, printsRemoteUrl, readerLinkHits, readerSuffixes, readsFileOperands, readsEnvironment, recursiveEnvironReader, relabelsObjects, replaceRefsMoved, shellSegments, tier2PathsAfterCds, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -73,9 +82,76 @@ async function ask(ctx: ExtensionContext, title: string, detail: string) {
 	return choice === "Yes" ? undefined : { block: true as const, reason: `${title}: not approved` };
 }
 
+const SIBLING_SANDBOX_BASH = join(dirname(fileURLToPath(import.meta.url)), "sandbox-bash.ts");
+
+function packageVersion(): string {
+	try {
+		return String((JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8")) as { version?: string }).version ?? "unknown");
+	} catch {
+		return "unknown"; // an unreadable version reads as older than any crew needs, so crew parks
+	}
+}
+
+/** What the gate read of one variable crew sends: whether it is set, how many entries it held and how many were accepted (never the values). */
+function listVar(raw: string | undefined, accepted: (raw: string | undefined) => string[]) {
+	let sent: number | null = null;
+	try {
+		const list: unknown = JSON.parse(raw ?? "");
+		sent = Array.isArray(list) ? list.length : null;
+	} catch {
+		sent = null;
+	}
+	return { set: !!raw, sent, accepted: accepted(raw).length };
+}
+
+/**
+ * The `northernaut.gate` marker. `rules`, `list`, `run`, `exposes`, `runsCode`, `path` and `offIgnored` are ADR 0008's fields for
+ * CREW_COMMAND_RULES, which this version does not read: `rules` is `"unreadable"` when crew sends it, and the others are null (not read).
+ * `vars` is what the gate does read today. Crew refuses a step that sent a field this marker does not echo.
+ */
+export function gateMarker(env: NodeJS.ProcessEnv) {
+	return {
+		v: 1,
+		version: packageVersion(),
+		schema: GATE_RULES_SCHEMA,
+		rules: env.CREW_COMMAND_RULES === undefined ? "absent" : "unreadable",
+		list: null,
+		run: null,
+		exposes: null,
+		runsCode: null,
+		path: null,
+		offIgnored: [] as string[],
+		vars: {
+			CREW_HOME: { set: !!env.CREW_HOME },
+			CREW_SANDBOX: { set: !!env.CREW_SANDBOX },
+			CREW_GRANTED_COMMANDS: listVar(env.CREW_GRANTED_COMMANDS, parseAllowedCommands),
+			CREW_ALLOWED_COMMANDS: listVar(env.CREW_ALLOWED_COMMANDS, parseAllowedCommands),
+			CREW_TIER2_GLOBS: listVar(env.CREW_TIER2_GLOBS, parseTier2Globs),
+			CREW_TIER2_EXCLUDE: listVar(env.CREW_TIER2_EXCLUDE, parseTier2Globs),
+		},
+	};
+}
+
+/** The `northernaut.gate` marker when building it threw: every field null and `error` the reason, so crew parks with a reason. */
+export function gateMarkerFailed(message: string) {
+	return { v: 1, version: null, schema: null, rules: null, list: null, run: null, exposes: null, runsCode: null, path: null, offIgnored: null, vars: null, error: message };
+}
+
 export default function (pi: ExtensionAPI) {
+	if (process.env.CREW_ROLE) markOncePerSession(pi, GATE_MARKER, () => gateMarker(process.env), gateMarkerFailed);
 	pi.on("tool_call", async (event, ctx) => {
 		const role = process.env.CREW_ROLE;
+		if ((event.toolName === "bash" || event.toolName === "powershell") && process.env.CREW_SANDBOX) {
+			// powershell: sandbox-bash registers none, so any powershell tool runs on the host.
+			let why: string | undefined = event.toolName === "powershell" ? "powershell tools run on the host, not in the sandbox" : undefined;
+			try {
+				const v = event.toolName === "bash" ? sandboxVerdict(pi, SIBLING_SANDBOX_BASH) : undefined;
+				if (v && (v.reason === "no-bash-tool" || v.reason === "bash-not-sandbox")) why = `the active bash tool is ${v.source ?? "missing"}, not sandbox-bash`;
+			} catch (e) {
+				why = `the active bash tool could not be checked (${e instanceof Error ? e.message : String(e)})`;
+			}
+			if (why) return { block: true, reason: `bash-not-sandbox: blocked, ${why}: this step must run in the sandbox` };
+		}
 		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.
 		// One resolver per tool call: each folder is read once for all checks, and a crew role has a file-system budget.
 		const fsr = new RealPaths(role ? FS_BUDGET : Infinity);
