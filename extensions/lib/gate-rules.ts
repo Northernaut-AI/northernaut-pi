@@ -3,7 +3,7 @@
  * without Pi. See tests/gate-rules.test.ts. Lives in lib/ so Pi does not load it as an extension.
  */
 
-import { type Dirent, closeSync, constants, existsSync, fstatSync, globSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
+import { type Dirent, readFileSync, statSync, closeSync, constants, existsSync, fstatSync, globSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
@@ -1960,7 +1960,7 @@ function piPath(raw: string): string {
  * Paths to check for a tool's target: as given, and where it really points. Outside cwd counts as Tier 2. `rewrite` false: `raw` as a
  * shell reads it, with no `piPath` rewrite (a shell word, or a tool that reads the path as written, #69).
  */
-export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths(), rewrite = true): { rel: string; outside: boolean }[] {
+export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths(), rewrite = true): { rel: string; outside: boolean; abs: string }[] {
 	const target = rewrite ? piPath(raw) : raw;
 	const abs = resolve(isAbsolute(target) ? target : join(cwd, target));
 	const root = fsr.real(resolve(cwd));
@@ -1969,7 +1969,7 @@ export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths(), 
 	return [abs, fsr.real(abs), ...walked].map((p) => {
 		const base = p === abs ? resolve(cwd) : root;
 		const rel = relative(base, p).replace(/\\/g, "/");
-		return { rel, outside: rel.startsWith("../") || rel === ".." || isAbsolute(rel) };
+		return { rel, outside: rel.startsWith("../") || rel === ".." || isAbsolute(rel), abs: p };
 	});
 }
 
@@ -2230,18 +2230,22 @@ function scannedForms(command: string): string[] {
  * read-only command that names one is not allowed outright: it asks. `bash`: for the bash tool only, `2>/dev/null` and `>/dev/null`
  * (HARMLESS_REDIRECT) name no path (#42).
  */
-export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths(), bash = false): string[] {
-	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, harmlessDropped(c, bash), fsr)))];
+export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPaths(), bash = false, details?: Map<string, string[]>): string[] {
+	return [...new Set(scannedForms(raw).flatMap((c) => outsidePathsInForm(cwd, harmlessDropped(c, bash), fsr, details)))];
 }
 
 /** PowerShell's `2>$null` and `>$null` (`$null` in any case): output thrown away, no file. */
 const POWERSHELL_HARMLESS = /(?<=[ \t])2?>[ \t]*\$null(?=[ \t\n;&|]|$)/gi;
 const harmlessDropped = (command: string, bash: boolean) => command.replace(bash ? HARMLESS_REDIRECT : POWERSHELL_HARMLESS, " ");
 
-function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths): string[] {
+function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths, details?: Map<string, string[]>): string[] {
 	const outside = (p: string) => {
-		const out = candidatePaths(cwd, p, fsr).find((c) => c.outside);
-		return out && `${out.rel} (outside the project)`;
+		const found = candidatePaths(cwd, p, fsr).filter((c) => c.outside);
+		if (!found.length) return undefined;
+		const text = `${found[0].rel} (outside the project)`;
+		// `details`: every outside spelling of the word (as typed, and where its links lead), for the owner's outside rows (ADR 0008 4.3).
+		details?.set(text, [...new Set([...(details.get(text) ?? []), ...found.map((c) => c.abs)])]);
+		return text;
 	};
 	const hits: string[] = [];
 	for (const words of shellSegments(command)) {
@@ -4512,11 +4516,11 @@ function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] 
 }
 
 /** Version of what this file decides (ADR 0008); the gate marker sends it so crew can see whether the gate's copy is the one crew tested. Raise it with a rule change crew must know of. */
-export const GATE_RULES_SCHEMA = 2;
+export const GATE_RULES_SCHEMA = 3;
 
 // ---- ADR 0008 phase 2a: rule ids, GATE_ROWS and the one order function (no change to any verdict) ----
 
-/** A built-in row of the gate: `locked` rows can never be turned off by an owner (ADR 0008 decision 4.4; nothing reads it before phase 2b). */
+/** A built-in row of the gate: `locked` rows can never be turned off by an owner (ADR 0008 decision 4.4; `parseCommandRules` ignores an `off` id of one). */
 export interface GateRow {
 	id: string;
 	kind: "danger" | "outbound" | "crew-state" | "credential" | "environment" | "outside" | "tier2" | "sandbox";
@@ -4556,9 +4560,11 @@ const DANGER_ROWS: (GateRow & { pattern: RegExp })[] = (
 ).map(([name, locked, pattern, reason]) => ({ id: `danger:${name}`, kind: "danger", reason, locked, pattern }));
 
 /** The rule id of a dangerous command: its row (`danger:<name>`). When several rows match, a locked one is named first, so an owner's `off` is never matched to an unlocked row while a locked one also refuses. */
-const dangerRule = (command: string) => {
+const dangerRule = (command: string, off: readonly string[] = []) => {
 	const hits = DANGER_ROWS.filter((r) => r.pattern.test(command));
-	return (hits.find((r) => r.locked) ?? hits[0])?.id ?? "danger:other";
+	// `off` filters row by row: a row the owner turned off is dropped, and a locked one never is.
+	const active = hits.filter((r) => r.locked || !off.includes(r.id));
+	return hits.length ? (active.find((r) => r.locked) ?? active[0])?.id : "danger:other";
 };
 
 /** Every built-in row of the gate with a stable id (`^[A-Za-z0-9._:-]{1,64}$`). An owner may turn off only the rows with `locked: false` (ADR 0008 decision 4.4, ruling 2). */
@@ -4592,6 +4598,8 @@ export interface GateVerdict {
 	note?: string;
 	/** A refusal a person may approve in a session with a UI: the title and the detail they are shown. Absent: never asked. */
 	ask?: { title: string; detail: string };
+	/** `judge` with CREW_COMMAND_RULES read: what the shadow fields ask for (ADR 0008, phase 2b). `exposes`: ask Jev's second question and log it. `runsCode`: a part would be refused as `runs-code`. Neither changes a verdict. */
+	shadow?: { exposes: boolean; runsCode: boolean };
 }
 
 export const ruleNote = (text: string, rule: string) => `${text} [rule ${rule}]`;
@@ -4632,9 +4640,10 @@ export interface CommandGateInput {
 }
 
 /**
- * The gate's decision for a bash or powershell command: the checks in the order of ADR 0008 (steps 1, 2, 3, 5, 6, 7, 10, 11) and the rule that
- * decided. `judge` means every rule passed and Jev rates it (step 11); the caller asks. Steps 4 (owner block rows), 8 (ask rows), 9 (the allow list)
- * and 10a (`runs-code`) are for phases 2b and 3: no row, list or field is read yet, so they change no result. Today's order is the table's.
+ * The gate's decision for a bash or powershell command: the checks in the order of ADR 0008 (steps 1 to 8, 10, 11) and the rule that
+ * decided. `judge` means every rule passed and Jev rates it (step 11); the caller asks. Phase 2b reads CREW_COMMAND_RULES (crew roles): `off` in step 3,
+ * block rows in step 4, outside rows in step 6, exact allow rows in step 7, ask rows in step 8, and the shadow `exposes` and `runsCode` fields at 10a
+ * (reported in `shadow`, never acted on). Step 9 (the allow list) is phase 3. With no value the order is today's.
  * A refusal with `ask` is one a person may approve in a session with a UI; the rest are never asked. An error thrown by a scanner outside the
  * first `try` is not caught, as before.
  */
@@ -4650,8 +4659,14 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	// 2. outbound and crew's person-only commands
 	if (role && isOutbound(command)) return { verdict: "refuse", rule: "outbound", note: ruleNote(`crew ${role} may not send work outside (the crew pushes after a human approves): ${command}`, "outbound") };
 	// 3. dangerous patterns
-	if (isDangerous(command)) return askVerdict("Dangerous command", command, dangerRule(command));
-	// 4. owner block rows: phase 2b
+	const rulesRead = role ? crewCommandRules(env) : undefined;
+	const rules = rulesRead?.status === "ok" ? rulesRead.rules : undefined;
+	const danger = isDangerous(command) ? dangerRule(command, rules?.off) : undefined;
+	if (danger) return askVerdict("Dangerous command", command, danger);
+	// 4. owner block rows: refused before the read-only allow, a grant or Jev
+	const blocked = rules && rowHit(command, cwd, rules.rows.filter((r) => r.do === "block"));
+	if (blocked) return { verdict: "refuse", rule: `row:${blocked.id}`, note: ruleNote(settingText(blocked), `row:${blocked.id}`) };
+	let outsideRow: GateVerdict | undefined;
 	let readOnly: boolean;
 	let tier2: string[];
 	let kind: string;
@@ -4662,9 +4677,16 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 		const scripts: string[] = [];
 		withNested(shellSegments(command, false), 0, scripts);
 		const scan = <T>(run: (text: string) => T[]): T[] => scripts.flatMap(run);
-		const outside = role ? [...outsidePathsInCommand(cwd, command, fsr, bash), ...scan((t) => outsidePathsInCommand(cwd, t, fsr, bash))] : [];
+		const details = new Map<string, string[]>();
+		let outside = role ? [...outsidePathsInCommand(cwd, command, fsr, bash, details), ...scan((t) => outsidePathsInCommand(cwd, t, fsr, bash, details))] : [];
+		// 6 (outside rows, ADR 0008 4.3): only a plainly read-only command, whose outside paths all lie under rows.
+		if (rules?.outside.length && outside.length && isReadOnly(command, cwd, bash, platform, fsr, !!role)) {
+			const decided = outsideRowsSafe(outside, details, rules.outside, env, fsr);
+			outside = decided.left;
+			outsideRow = decided.verdict;
+		}
 		// 5. a plainly read-only command
-		readOnly = !outside.length && isReadOnly(command, cwd, bash, platform, fsr, !!role);
+		readOnly = !outside.length && !outsideRow && isReadOnly(command, cwd, bash, platform, fsr, !!role);
 		// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
 		const linked = readOnly ? [] : shellSegments(command).flatMap((w) => [w, ...readerSuffixes(w)]).flatMap((w) => (readsFileOperands(w, platform) ? readerLinkHits(cwd, w, fsr) : []));
 		// 6. Tier 2 paths, outside paths; a credential file in the home folder (`~/.git-credentials`) in every session (#53).
@@ -4675,7 +4697,10 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	} catch (e) {
 		return askVerdict(`Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command, "unchecked");
 	}
+	if (outsideRow) return outsideRow;
 	if (readOnly) return { verdict: "allow", rule: "readonly" };
+	// The owner's rules could not be read: nothing but a plainly read-only command runs, and no person is asked (a bug or tampering, ADR 0008 decision 4).
+	if (rulesRead?.status === "unreadable") return { verdict: "refuse", rule: "rules-unreadable", note: ruleNote(`crew's command rules could not be read: ${rulesRead.why}`, "rules-unreadable") };
 	if (tier2.length) return askVerdict(`Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command, kind);
 	// 6. before any grant: a word that leads to an environment file through a symlink (`cat x`, x -> /proc/self/environ); a recursive read that starts at `/`, `/proc` or below it.
 	const segments = shellSegments(command);
@@ -4706,10 +4731,504 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	// 7. exact grants: a person's grant, the product's own commands
 	if (role && parseAllowedCommands(env.CREW_GRANTED_COMMANDS).includes(command.trim())) return { verdict: "allow", rule: "grant" };
 	if (role && isAllowedCommand(command, parseAllowedCommands(env.CREW_ALLOWED_COMMANDS))) return { verdict: "allow", rule: "allowed" };
-	// 8 (owner ask rows) and 9 (the allow list): phase 2b and 3
+	// 7. the owner's exact allow rows (never over a refusal of steps 1 to 4 or 6, which ran above)
+	const owned = rules && ownerAllowHit(command, rules);
+	if (owned) return { verdict: "allow", rule: `row:${owned.id}` };
+	// 8. owner ask rows: a person decides
+	const asked = rules && rowHit(command, cwd, rules.rows.filter((r) => r.do === "ask"));
+	if (asked) return { verdict: "refuse", rule: `row:${asked.id}`, note: ruleNote(settingText(asked), `row:${asked.id}`), ask: { title: `Your setting asks first: ${asked.id}${asked.note ? ` (${asked.note})` : ""}`, detail: command } };
+	// 9 (the allow list): phase 3
 	// 10. What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
 	if (readsEnvironment(command) || link !== undefined) return askVerdict("Unchecked command", command, "environment");
-	// 11. Jev
-	return { verdict: "judge", rule: "jev" };
+	// 10a. an unlisted code runner on a host step with no `run`: shadow only in this phase, logged and never acted on (`exposes` the same, asked by the caller)
+	if (!rules) return { verdict: "judge", rule: "jev" };
+	const shadowed = (v: 0 | 1 | "shadow" | undefined) => v === "shadow" || v === 1;
+	return { verdict: "judge", rule: "jev", shadow: { exposes: shadowed(rules.exposes), runsCode: shadowed(rules.runsCode) && !env.CREW_SANDBOX && !rules.run && runsCode(command) } };
 }
 
+
+// ---- ADR 0008 phase 2b: CREW_COMMAND_RULES v1 (block, ask and exact allow rows, off, outside rows; exposes and runsCode in shadow only) ----
+
+export interface CommandRow {
+	id: string;
+	do: "block" | "ask" | "allow";
+	cmd: string;
+	note?: string;
+	/** `cmd` as words (quotes dropped, a trailing `*` removed) and whether it ended in `*`. */
+	words: string[];
+	prefix: boolean;
+}
+export interface OutsideRow {
+	id: string;
+	path: string;
+	do: "allow" | "ask" | "block";
+	note?: string;
+}
+export interface CommandRules {
+	/** Which of `rows`, `off` and `outside` crew sent (the gate marker reports `null` for the rest). */
+	sent: { rows: boolean; off: boolean; outside: boolean };
+	list?: 0 | 1;
+	run?: 0 | 1;
+	exposes?: 0 | 1 | "shadow";
+	runsCode?: 0 | 1 | "shadow";
+	rows: CommandRow[];
+	/** The `off` ids the gate accepted: known rows of `GATE_ROWS` that are not locked. */
+	off: string[];
+	outside: OutsideRow[];
+}
+/** `unreadable`: the whole value fails closed (`why` names the first problem, never a value). `offIgnored`: unknown or locked `off` ids, reported in the gate marker. */
+export type CommandRulesParse = { status: "absent" } | { status: "ok"; rules: CommandRules; offIgnored: string[] } | { status: "unreadable"; why: string };
+
+export const COMMAND_RULES_MAX_BYTES = 16 * 1024;
+const RULE_FIELDS = ["v", "list", "run", "exposes", "runsCode", "rows", "off", "outside"];
+const RULE_ID = /^[A-Za-z0-9._:-]{1,64}$/;
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+const CMD_OPERATORS = /[;&|<>$`(){}\r\n]/;
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** A path for comparison: a Windows drive path in one case with `/`, any other as it is. */
+const flatPath = (p: string) => (/^[A-Za-z]:/.test(p) ? p.replace(/\\/g, "/").toLowerCase() : p);
+const underPath = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+const ancestorsOf = (p: string): string[] => {
+	const out = [p];
+	for (let i = p.lastIndexOf("/"); i >= 0; i = i === 0 ? -1 : p.lastIndexOf("/", i - 1)) out.push(p.slice(0, i + 1), p.slice(0, i));
+	return out;
+};
+
+/** Folders no outside `allow` row may reach (ADR 0008 4.3): home, crew's home folders, Pi's agent folder (each also as links resolve now), and `/proc`, `/sys`, `/dev`. */
+function protectedFolders(env: Readonly<Record<string, string | undefined>>): string[] {
+	const home = homedir();
+	const agent = env.PI_CODING_AGENT_DIR?.replace(/^~(?=[/\\]|$)/, home) || join(home, ".pi", "agent");
+	const dirs = [home, ...crewHomes(env.CREW_HOME), agent, "/proc", "/sys", "/dev"];
+	return [...new Set(dirs.flatMap((d) => [d, canonicalPath(d)]))].map(flatPath);
+}
+
+/** Whether the match set of a row (`s` flattened and without its `*`; `star`: every path that starts with `s`) contains a protected folder or one above it, or lies under one. */
+const rowReachesProtected = (s: string, star: boolean, protectedFlat: string[]) =>
+	protectedFlat.some((z) => (star ? ancestorsOf(z).some((a) => a.startsWith(s)) || s.startsWith(`${z}/`) : underPath(z, s) || underPath(s, z)));
+
+/** Whether any object in valid JSON `text` repeats a key (`JSON.parse` would keep the last one: `"do":"block","do":"allow"`). Keys are compared as parsed (`\u0061` is `a`). */
+function hasDuplicateKey(text: string): boolean {
+	const stack: ({ keys: Set<string>; key: boolean } | null)[] = [];
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (c === '"') {
+			let j = i + 1;
+			while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+			const top = stack.at(-1);
+			if (top?.key) {
+				const name = JSON.parse(text.slice(i, j + 1)) as string;
+				if (top.keys.has(name)) return true;
+				top.keys.add(name);
+				top.key = false;
+			}
+			i = j;
+		} else if (c === "{") stack.push({ keys: new Set(), key: true });
+		else if (c === "[") stack.push(null);
+		else if (c === "}" || c === "]") stack.pop();
+		else if (c === ",") {
+			const top = stack.at(-1);
+			if (top) top.key = true;
+		}
+	}
+	return false;
+}
+
+/**
+ * CREW_COMMAND_RULES v1 (ADR 0008 decision 4), one pure parser the gate and crew share. Any problem makes the whole value unreadable (no half-read value can loosen);
+ * only an `off` id that is unknown or locked is ignored. `absent`: no value, or an empty one. `env` is read for CREW_HOME and PI_CODING_AGENT_DIR (an outside `allow`
+ * row that covers home, crew's home, Pi's agent folder or a folder above them makes the value unreadable).
+ */
+export function parseCommandRules(text: string | undefined, env: Readonly<Record<string, string | undefined>> = process.env): CommandRulesParse {
+	if (text === undefined || text === "") return { status: "absent" };
+	const bad = (why: string): CommandRulesParse => ({ status: "unreadable", why });
+	if (Buffer.byteLength(text) > COMMAND_RULES_MAX_BYTES) return bad("the value is over 16 KiB");
+	let v: unknown;
+	try {
+		v = JSON.parse(text);
+	} catch {
+		return bad("it is not valid JSON");
+	}
+	if (!isRecord(v)) return bad("it is not a JSON object");
+	if (hasDuplicateKey(text)) return bad("a JSON object repeats a key");
+	const unknown = Object.keys(v).find((k) => !RULE_FIELDS.includes(k));
+	if (unknown !== undefined) return bad(`unknown field ${JSON.stringify(unknown.slice(0, 40))}`);
+	if (v.v !== 1) return bad("v is not 1");
+	const rules: CommandRules = { sent: { rows: Object.hasOwn(v, "rows"), off: Object.hasOwn(v, "off"), outside: Object.hasOwn(v, "outside") }, rows: [], off: [], outside: [] };
+	for (const [k, allowed] of [["list", [0, 1]], ["run", [0, 1]], ["exposes", [0, 1, "shadow"]], ["runsCode", [0, 1, "shadow"]]] as const) {
+		if (!Object.hasOwn(v, k)) continue;
+		if (!(allowed as readonly unknown[]).includes(v[k])) return bad(`${k} is not one of ${allowed.map((a) => JSON.stringify(a)).join(", ")}`);
+		(rules as unknown as Record<string, unknown>)[k] = v[k];
+	}
+	const ids = new Set<string>();
+	const claim = (what: string, id: unknown) => (typeof id !== "string" || !RULE_ID.test(id) ? `${what} has no valid id` : ids.has(id) ? `${what} repeats id ${id}` : void ids.add(id));
+	const noteProblem = (what: string, o: Record<string, unknown>) => (o.note !== undefined && (typeof o.note !== "string" || o.note.length > 200 || !PRINTABLE_ASCII.test(o.note)) ? `${what}: note is over 200 characters or not printable ASCII` : undefined);
+	const list = (k: string, max: number): unknown[] | string => (!Object.hasOwn(v, k) ? [] : Array.isArray(v[k]) && v[k].length <= max ? v[k] : `${k} is not a list of at most ${max}`);
+
+	const rows = list("rows", 60);
+	if (typeof rows === "string") return bad(rows);
+	for (const [n, r] of rows.entries()) {
+		const what = `rows[${n}]`;
+		if (!isRecord(r) || Object.keys(r).some((k) => !["id", "do", "cmd", "note"].includes(k))) return bad(`${what} is not an object of id, do, cmd, note`);
+		const problem = claim(what, r.id) ?? noteProblem(what, r);
+		if (problem) return bad(problem);
+		if (r.do !== "block" && r.do !== "ask" && r.do !== "allow") return bad(`${what}: do is not block, ask or allow`);
+		const cmd = r.cmd;
+		if (typeof cmd !== "string" || cmd.length > 160 || !PRINTABLE_ASCII.test(cmd) || CMD_OPERATORS.test(cmd)) return bad(`${what}: cmd is over 160 characters, not printable ASCII, or holds a shell operator`);
+		const prefix = cmd.endsWith("*");
+		const words = shellWords(prefix ? cmd.slice(0, -1) : cmd);
+		if (!words.length || cmd.slice(0, -1).includes("*")) return bad(`${what}: cmd is empty or holds a * that is not its last character`);
+		if (r.do === "allow" && prefix) return bad(`${what}: an allow row is an exact command, it takes no trailing *`);
+		rules.rows.push({ id: r.id as string, do: r.do, cmd, ...(r.note !== undefined ? { note: r.note as string } : {}), words, prefix });
+	}
+
+	const off = list("off", 100);
+	if (typeof off === "string") return bad(off);
+	if (!off.every((o) => typeof o === "string")) return bad("off holds a value that is not a string");
+	const known = new Set(GATE_ROWS.filter((r) => !r.locked).map((r) => r.id));
+	rules.off = [...new Set(off as string[])].filter((o) => known.has(o));
+	const offIgnored = [...new Set(off as string[])].filter((o) => !known.has(o));
+
+	const outside = list("outside", 20);
+	if (typeof outside === "string") return bad(outside);
+	const prot = protectedFolders(env);
+	for (const [n, r] of outside.entries()) {
+		const what = `outside[${n}]`;
+		if (!isRecord(r) || Object.keys(r).some((k) => !["id", "path", "do", "note"].includes(k))) return bad(`${what} is not an object of id, path, do`);
+		const problem = claim(what, r.id) ?? noteProblem(what, r);
+		if (problem) return bad(problem);
+		if (r.do !== "allow" && r.do !== "ask" && r.do !== "block") return bad(`${what}: do is not allow, ask or block`);
+		const path = r.path;
+		if (typeof path !== "string" || !/^(\/|[A-Za-z]:[\\/])/.test(path) || /[\x00-\x1f]/.test(path) || path.slice(0, -1).includes("*")) return bad(`${what}: path is not absolute, or holds a * that is not its last character, or a control character`);
+		const star = path.endsWith("*");
+		const stem = star ? path.slice(0, -1) : path;
+		const s = flatPath(/^[A-Za-z]:/.test(stem) ? win32.normalize(stem) : posix.normalize(stem));
+		if (r.do === "allow" && rowReachesProtected(s, star, prot)) return bad(`${what}: an allow path may not reach the home folder, crew's home, Pi's agent folder, a folder above them, /proc, /sys or /dev`);
+		rules.outside.push({ id: r.id as string, path, do: r.do, ...(r.note !== undefined ? { note: r.note as string } : {}) });
+	}
+	return { status: "ok", rules, offIgnored };
+}
+
+/** The value parsed once for as long as the same value and folders are read (a session sends one). */
+let rulesCache: { key: string; parsed: CommandRulesParse } | undefined;
+export function crewCommandRules(env: Readonly<Record<string, string | undefined>>): CommandRulesParse {
+	const key = [env.CREW_COMMAND_RULES, env.CREW_HOME, env.PI_CODING_AGENT_DIR, homedir()].join("\0");
+	if (rulesCache?.key !== key) rulesCache = { key, parsed: parseCommandRules(env.CREW_COMMAND_RULES, env) };
+	return rulesCache.parsed;
+}
+
+const settingText = (row: { id: string; note?: string }) => `blocked by your setting: ${row.id}${row.note ? ` (${row.note})` : ""}`;
+
+/** A row's program as the rows match it: `commandName` with a version suffix dropped (`python3.12` is `python`). */
+const programKey = (word: string) => {
+	const name = commandName(word);
+	return name.replace(/[-_.]?\d+(\.\d+)*$/, "") || name;
+};
+
+/** Whether `row` matches one command's words: its program after the wrappers (or at any position when `anywhere`), then its other words in order with anything between and after. */
+function rowMatches(row: CommandRow, words: string[], anywhere: boolean): boolean {
+	const [program, ...rest] = row.words;
+	const { index, unknown } = walkWrappers(words);
+	// `index` is past the end when every word was a wrapper or an assignment (`X=1`, `timeout 10`, `env`): no command word, no match.
+	const last = Math.min(anywhere || unknown ? words.length - 1 : index, words.length - 1);
+	for (let i = 0; i <= last; i++) {
+		if (programKey(words[i]) !== programKey(program)) continue;
+		let at = i;
+		if (rest.every((w) => (at = words.indexOf(w, at + 1)) >= 0)) return true;
+	}
+	return false;
+}
+
+/** The words of a command where every shell character separates: the whole text read loosely, for what cannot be split. */
+const looseWords = (text: string) => text.split(/[\s;&|<>()`$'"{}\\]+/).filter(Boolean);
+
+/** Package-runner launchers (review I3): the subcommands that run a program by name (`npm exec x`), and the launcher options that take no value. */
+const LAUNCH_SUBS: Record<string, string[]> = { npm: ["exec", "x"], pnpm: ["exec", "dlx"], yarn: ["dlx", "exec"], bun: ["x"] };
+const LAUNCH_NO_VALUE = new Set(["-y", "--yes", "--no", "--no-yes", "--no-install", "--prefer-offline", "--prefer-online", "-q", "--quiet", "--silent", "--ignore-scripts"]);
+
+/**
+ * The program a package-runner launcher runs (`npx`, `bunx`, `npm exec`, `npm x`, `pnpm exec|dlx`, `yarn dlx|exec`, `bun x`), for row matching only (`walkWrappers` is shared with `isReadOnly` and stays as it is).
+ * `lists`: the inner command and the words of a `-c`/`--call` string; `anywhere`: after a launcher option this does not know the rest is matched from every word position.
+ */
+function launched(words: string[]): { lists: string[][]; anywhere: string[][] } {
+	const { index } = walkWrappers(words);
+	const name = programKey(words[index] ?? "");
+	const args = words.slice(index + 1);
+	const direct = name === "npx" || name === "bunx";
+	const sub = direct ? -1 : args.findIndex((a) => (LAUNCH_SUBS[name] ?? []).includes(a));
+	if (!direct && sub < 0) return { lists: [], anywhere: [] };
+	const rest = args.slice(sub + 1);
+	const lists: string[][] = [];
+	const anywhere: string[][] = [];
+	let i = 0;
+	for (; i < rest.length; i++) {
+		const w = rest[i];
+		if (w === "--") {
+			i++;
+			break;
+		}
+		if (!w.startsWith("-")) break;
+		const eq = w.indexOf("=");
+		const flag = eq < 0 ? w : w.slice(0, eq);
+		if (LAUNCH_NO_VALUE.has(flag)) continue;
+		if (/^(-p|--package)$/.test(flag)) i += eq < 0 ? 1 : 0;
+		else if (/^(-c|--call|--command)$/.test(flag)) {
+			const text = eq < 0 ? rest[++i] : w.slice(eq + 1);
+			if (text) lists.push(...commandWordLists(text).lists, looseWords(text));
+		} else {
+			anywhere.push(rest.slice(i));
+			return { lists, anywhere };
+		}
+	}
+	if (i < rest.length) lists.push(rest.slice(i));
+	return { lists, anywhere };
+}
+
+/** The command's parts as word lists (`readOnlyParts` for the split; nested scripts, reader suffixes and launched programs). `loose`: some of it could not be read, so matching ignores position and reads the raw text too. */
+function commandWordLists(command: string): { lists: string[][]; loose: boolean; anywhere: string[][] } {
+	const texts: string[] = [];
+	const parts = readOnlyParts(command);
+	const nested = withNested(shellSegments(command, false), 0, texts);
+	const loose = !parts || !nested;
+	const lists = [...(parts?.map(shellWords) ?? []), ...(nested ?? shellSegments(command, false)), ...(loose ? [command, ...texts].map(looseWords) : [])];
+	const anywhere: string[][] = [];
+	for (let frontier = lists, depth = 0; frontier.length && depth < 3; depth++) {
+		const more = frontier.map(launched);
+		frontier = more.flatMap((m) => m.lists);
+		lists.push(...frontier);
+		anywhere.push(...more.flatMap((m) => m.anywhere));
+		// Launchers nested past the last level cannot be read: what is left matches at any position.
+		if (depth === 2) anywhere.push(...frontier);
+	}
+	// A package manager or launcher also runs a binary from `node_modules/.bin` (`yarn prisma ...`, `pnpm run x ...`, `corepack pnpm ...`): its words match at any position.
+	for (const words of lists) {
+		const { index } = walkWrappers(words);
+		if (PACKAGE_PROGRAMS.has(programKey(words[index] ?? ""))) anywhere.push(words.slice(index + 1));
+	}
+	return { lists, loose, anywhere };
+}
+
+const SCRIPT_PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PACKAGE_PROGRAMS = new Set(["npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "corepack"]);
+const SHELL_RUNNERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "source", "."]);
+/** Per package manager: the options that take a value, which of those name a folder or a workspace, and the ones that select more than one (or that cannot be resolved). */
+const PM_FLAGS: Record<string, { valued: string[]; dir: string[]; workspace: string[]; unresolved: string[] }> = {
+	npm: { valued: ["-w", "--workspace", "--prefix", "-C", "--cache", "--registry", "--userconfig", "--loglevel"], dir: ["--prefix", "-C"], workspace: ["-w", "--workspace"], unresolved: ["-ws", "--ws", "--workspaces"] },
+	pnpm: { valued: ["-C", "--dir", "--filter", "-F", "--filter-prod", "--reporter", "--workspace-concurrency"], dir: ["-C", "--dir"], workspace: [], unresolved: ["--filter", "-F", "--filter-prod", "-r", "--recursive"] },
+	yarn: { valued: ["--cwd", "--cache-folder", "--registry"], dir: ["--cwd"], workspace: [], unresolved: [] },
+	bun: { valued: ["--cwd", "--filter", "-F"], dir: ["--cwd"], workspace: [], unresolved: ["--filter", "-F"] },
+};
+
+/** The text a command runs from a file: `package.json` scripts (with pre and post; the folder a workspace, `--prefix`, `-C` or `--cwd` option selects) and a shell file (`bash f.sh`). `unresolved`: a selected folder cannot be resolved inside the project. */
+function scriptTexts(lists: string[][], cwd: string): { texts: string[]; unresolved: boolean } {
+	const read = (file: string, limit: number) => {
+		try {
+			return statSync(file).isFile() && statSync(file).size <= limit ? readFileSync(file, "utf8") : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	const json = (file: string): Record<string, unknown> | undefined => {
+		try {
+			return JSON.parse(read(file, 1 << 20) ?? "") as Record<string, unknown>;
+		} catch {
+			return undefined;
+		}
+	};
+	const inProject = (dir: string) => {
+		try {
+			const rel = relative(realpathSync(cwd), realpathSync(dir));
+			return rel === "" || !(rel.startsWith("..") || isAbsolute(rel));
+		} catch {
+			return false;
+		}
+	};
+	/** A workspace by path, or by `name` in the folders the base `workspaces` patterns (`dir/*` or `dir`) name. */
+	const workspace = (base: string, ws: string): string | undefined => {
+		if (json(join(base, ws, "package.json"))) return resolve(base, ws);
+		const raw = json(join(base, "package.json"))?.workspaces;
+		const patterns = (Array.isArray(raw) ? raw : Array.isArray((raw as { packages?: unknown })?.packages) ? (raw as { packages: unknown[] }).packages : []).filter((x): x is string => typeof x === "string");
+		for (const pattern of patterns) {
+			const dirs = pattern.endsWith("/*") ? (readdirSync(resolve(base, pattern.slice(0, -2)), { withFileTypes: true }).slice(0, 200).filter((d) => d.isDirectory()).map((d) => join(base, pattern.slice(0, -2), d.name))) : [resolve(base, pattern)];
+			for (const dir of dirs) if (json(join(dir, "package.json"))?.name === ws) return dir;
+		}
+		return undefined;
+	};
+	const at = (words: string[]) => {
+		const { index } = walkWrappers(words);
+		return { name: programKey(words[index] ?? ""), word: words[index] ?? "", args: words.slice(index + 1) };
+	};
+	const bases = [cwd, ...lists.flatMap((w) => (at(w).name === "cd" ? at(w).args.filter((a) => !a.startsWith("-")).slice(0, 1).map((a) => resolve(cwd, a)) : []))];
+	const out: string[] = [];
+	let unresolved = false;
+	for (const words of lists) {
+		const { name, word, args } = at(words);
+		if (SCRIPT_PACKAGE_MANAGERS.has(name) || (name === "node" && args.some((a) => a === "--run" || a.startsWith("--run=")))) {
+			const cfg = PM_FLAGS[name] ?? { valued: [], dir: [], workspace: [], unresolved: [] };
+			let operands: string[] = [];
+			const dirs: string[] = [];
+			const workspaces: string[] = [];
+			let script: string | undefined;
+			// npm reads its options from `npm_config_*` variables too (`npm_config_workspace=a npm run x`): cannot be resolved.
+			if (words.slice(0, words.indexOf(word)).some((w) => /^npm_config_[^=]*=/i.test(w))) unresolved = true;
+			for (let i = 0; i < args.length; i++) {
+				const a = args[i];
+				if (a === "--") break;
+				const eq = a.indexOf("=");
+				const flag = a.startsWith("-") && eq > 0 ? a.slice(0, eq) : a;
+				if (name === "node" && (flag === "--run")) script = eq > 0 ? a.slice(eq + 1) : args[++i];
+				else if (!a.startsWith("-")) operands.push(a);
+				else {
+					if (cfg.unresolved.includes(flag)) unresolved = true;
+					if (cfg.valued.includes(flag)) {
+						const v = eq > 0 ? a.slice(eq + 1) : args[++i];
+						if (v === undefined) unresolved = true;
+						else if (cfg.dir.includes(flag)) dirs.push(v);
+						else if (cfg.workspace.includes(flag)) workspaces.push(v);
+					}
+				}
+			}
+			if (name === "yarn" && operands[0] === "workspaces") unresolved = true;
+			if (name === "yarn" && operands[0] === "workspace") {
+				workspaces.push(operands[1] ?? "");
+				operands = operands.slice(2);
+			}
+			if (name !== "node") script = /^(run|run-script|rum|urn)$/.test(operands[0] ?? "") ? operands[1] : name === "npm" && /^(test|t|tst)$/.test(operands[0] ?? "") ? "test" : operands[0];
+			if (script === undefined) continue;
+			const selected = dirs.length + workspaces.length > 0;
+			const targets: string[] = [];
+			for (const base of bases) {
+				if (!selected) targets.push(base);
+				for (const d of dirs) targets.push(resolve(base, d));
+				for (const w of workspaces) {
+					let found: string | undefined;
+					try {
+						found = workspace(base, w);
+					} catch {
+						found = undefined;
+					}
+					if (found) targets.push(found);
+					else unresolved = true;
+				}
+			}
+			for (const dir of targets) {
+				if (selected && !inProject(dir)) {
+					unresolved = true;
+					continue;
+				}
+				const scripts = json(join(dir, "package.json"))?.scripts;
+				if (scripts === undefined && selected) unresolved = true;
+				if (isRecord(scripts)) for (const s of [`pre${script}`, script, `post${script}`]) if (typeof scripts[s] === "string") out.push(scripts[s] as string);
+			}
+		} else if ((SHELL_RUNNERS.has(name) && !args.includes("-c") && args.find((a) => !a.startsWith("-"))) || /\.(sh|bash)$/i.test(word)) {
+			const file = /\.(sh|bash)$/i.test(word) ? word : args.find((a) => !a.startsWith("-"))!;
+			for (const dir of bases) out.push(...(read(resolve(dir, file), 256 * 1024)?.split(/\r?\n/) ?? []));
+		}
+	}
+	return { texts: out, unresolved };
+}
+
+/** The first of `rows` (block or ask rows) that matches the command: a part, a script it runs, or a script text in a file it names. When unsure, a row matches. */
+function commandRowHit(command: string, cwd: string, rows: CommandRow[], depth = 0): CommandRow | undefined {
+	if (!rows.length) return undefined;
+	const { lists, loose, anywhere } = commandWordLists(command);
+	const hit = rows.find((row) => lists.some((words) => rowMatches(row, words, loose)) || anywhere.some((words) => rowMatches(row, words, true)));
+	if (hit) return hit;
+	const { texts, unresolved } = scriptTexts([...lists, ...anywhere], cwd);
+	if (unresolved) return rows[0];
+	if (!texts.length) return undefined;
+	// Scripts that call scripts: past 3 levels the rest cannot be read, so a row matches.
+	if (depth >= 3) return rows[0];
+	for (const text of texts) {
+		const inner = commandRowHit(text, cwd, rows, depth + 1);
+		if (inner) return inner;
+	}
+	return undefined;
+}
+
+/** `commandRowHit`, where a throw is a match: a row that might match does (nothing escapes the gate). */
+const rowHit = (command: string, cwd: string, rows: CommandRow[]): CommandRow | undefined => {
+	try {
+		return commandRowHit(command, cwd, rows);
+	} catch {
+		return rows[0];
+	}
+};
+
+/**
+ * The owner's exact allow row for a command (step 7): one part with no shell syntax whose words are the row's words (an allow row takes no `*`).
+ * While a block or ask row exists, a `make` row does not allow (`make <target>` runs a Makefile the rows cannot read: it goes to Jev).
+ */
+function ownerAllowHit(command: string, rules: CommandRules): CommandRow | undefined {
+	const parts = readOnlyParts(command.trim());
+	if (parts?.length !== 1) return undefined;
+	const words = shellWords(parts[0]);
+	const guarded = rules.rows.some((r) => r.do !== "allow");
+	return rules.rows.find(
+		(r) =>
+			r.do === "allow" && !(guarded && programKey(r.words[0]) === "make") && r.words.every((w, i) => words[i] === w) &&
+			words.length === r.words.length,
+	);
+}
+
+/**
+ * Outside rows (ADR 0008 4.3) for a plainly read-only command: an outside path under an `allow` row no longer counts (`left` drops it); `block` and `ask` give the verdict.
+ * Row and path are both resolved through links first; a row that resolves into the protected folders matches nothing; a path that only some row reaches in one of its spellings stays outside.
+ */
+function outsideRowsFor(outside: string[], details: Map<string, string[]>, rows: OutsideRow[], env: Readonly<Record<string, string | undefined>>, fsr: RealPaths): { left: string[]; verdict?: GateVerdict } {
+	const prot = protectedFolders(env);
+	const live = rows.flatMap((row) => {
+		const star = row.path.endsWith("*");
+		const stem = star ? row.path.slice(0, -1) : row.path;
+		const dir = fsr.real(resolve(stem));
+		const real = flatPath(star && /[\\/]$/.test(stem) && !dir.endsWith(sep) ? dir + sep : dir);
+		// Only an allow row is dropped (the parser already refuses one that reaches there, so this is a link now): a block or ask row on any path stays, and wins.
+		if (row.do === "allow" && rowReachesProtected(real, star, prot)) return [];
+		return [{ row, covers: (p: string) => (star ? flatPath(p).startsWith(real) : underPath(flatPath(p), real)) }];
+	});
+	const left: string[] = [];
+	const used: OutsideRow[] = [];
+	for (const hit of outside) {
+		const where = [...new Set((details.get(hit) ?? []).map((p) => fsr.real(p)))];
+		const matched = where.map((p) => live.filter((l) => l.covers(p)).map((l) => l.row));
+		if (!where.length || matched.some((m) => !m.length)) left.push(hit);
+		else used.push(...matched.flat());
+	}
+	const row = used.find((r) => r.do === "block") ?? used.find((r) => r.do === "ask");
+	return { left, verdict: row && outsideVerdict(row, outside) };
+}
+
+const outsideVerdict = (row: OutsideRow, outside: string[]): GateVerdict => {
+	const rule = `outside:${row.id}`;
+	const ask = row.do === "ask" ? { ask: { title: `Your setting asks first: ${row.id}${row.note ? ` (${row.note})` : ""}`, detail: outside.join(", ") } } : {};
+	return { verdict: "refuse", rule, note: ruleNote(settingText(row), rule), ...ask };
+};
+
+/** `outsideRowsFor`, where a throw fails closed: the first block or ask row refuses, and with none the outside paths stay refused. */
+function outsideRowsSafe(outside: string[], details: Map<string, string[]>, rows: OutsideRow[], env: Readonly<Record<string, string | undefined>>, fsr: RealPaths): { left: string[]; verdict?: GateVerdict } {
+	try {
+		return outsideRowsFor(outside, details, rows, env, fsr);
+	} catch {
+		const row = rows.find((r) => r.do === "block") ?? rows.find((r) => r.do === "ask");
+		return { left: outside, verdict: row && outsideVerdict(row, outside) };
+	}
+}
+
+/** RUNS_CODE (ADR 0008 decision 2), closed: interpreters and shells given anything to run, `source`, `.`, `eval`, and the class X programs (`subs`: only these subcommands). */
+const RUNS_CODE_INTERPRETERS = new Set(["python", "node", "perl", "ruby", "php", "lua", "deno", "bun", "tsx", "awk", "gawk", "mawk", "expect", "bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"]);
+const RUNS_CODE_ALWAYS = new Set(["source", ".", "eval"]);
+const RUNS_CODE_CLASS_X: Record<string, readonly string[] | true> = {
+	npm: ["test", "t", "tst", "run", "run-script"], pnpm: true, yarn: true, npx: true, make: true, pytest: true, go: ["test", "vet", "build"], cargo: ["test", "check", "clippy", "build", "fmt"],
+	rustfmt: true, tsc: true, flutter: ["test", "analyze"], dart: ["test", "analyze"], eslint: true, prettier: true, mypy: true, ruff: true,
+};
+
+/** Whether a part of the command matches `RUNS_CODE`, matched as a block row is (wrappers walked, nested scripts read). */
+export function runsCode(command: string): boolean {
+	return commandWordLists(command).lists.some((words) => {
+		const { index } = walkWrappers(words);
+		const name = programKey(words[index] ?? "");
+		const args = words.slice(index + 1);
+		const sub = RUNS_CODE_CLASS_X[name];
+		return RUNS_CODE_ALWAYS.has(name) || (RUNS_CODE_INTERPRETERS.has(name) && args.some((a) => !/^(--version|--help|-V|-h|-v)$/.test(a))) || sub === true || (Array.isArray(sub) && sub.includes(args.find((a) => !a.startsWith("-")) ?? ""));
+	});
+}

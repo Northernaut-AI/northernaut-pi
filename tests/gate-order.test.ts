@@ -116,7 +116,7 @@ describe("GATE_ROWS", () => {
 		assert.equal(verdict("find . -delete -exec ls {} ;", null).rule, "danger:find-exec");
 		assert.equal(verdict("rm -rf x && git clean -fd", null).rule, "danger:rm-rf");
 	});
-	test("the schema moved to 2", () => assert.equal(GATE_RULES_SCHEMA, 2));
+	test("the schema moved to 3", () => assert.equal(GATE_RULES_SCHEMA, 3));
 });
 
 /** The real gate with a fake Pi. `jev`: Jev's rating, or undefined for no Jev. */

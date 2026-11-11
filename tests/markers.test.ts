@@ -133,14 +133,16 @@ describe("sandbox-bash marker", () => {
 });
 
 describe("gate marker", () => {
-	test("version, schema, and the ADR fields it does not read yet", () => {
+	test("version, schema, and the ADR fields with no rules sent", () => {
 		const m = gateMarker({});
 		assert.match(m.version, /^\d+\.\d+\.\d+/);
 		assert.equal(m.schema, GATE_RULES_SCHEMA);
 		assert.deepEqual([m.rules, m.list, m.run, m.exposes, m.runsCode, m.path, m.offIgnored], ["absent", null, null, null, null, null, []]);
 	});
-	test("CREW_COMMAND_RULES is reported unreadable, never silently ignored", () => {
-		assert.equal(gateMarker({ CREW_COMMAND_RULES: '{"v":1}' }).rules, "unreadable");
+	test("CREW_COMMAND_RULES is reported ok or unreadable, never silently ignored (the echo itself: tests/command-rules.test.ts)", () => {
+		assert.equal(gateMarker({ CREW_COMMAND_RULES: '{"v":1}' }).rules, "ok");
+		assert.equal(gateMarker({ CREW_COMMAND_RULES: '{"v":2}' }).rules, "unreadable");
+		assert.equal(gateMarker({ CREW_COMMAND_RULES: "x" }).rules, "unreadable");
 	});
 	test("each variable it reads: set, entries sent, entries accepted; never a value", () => {
 		const m = gateMarker({ CREW_ROLE: "worker", CREW_TIER2_GLOBS: '["a/**", 5, "b/**"]', CREW_ALLOWED_COMMANDS: "not json", CREW_GRANTED_COMMANDS: '["npm test"]', CREW_SANDBOX: "c", CREW_HOME: "/h/SECRET" });
