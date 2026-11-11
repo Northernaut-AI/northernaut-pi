@@ -85,6 +85,10 @@ const CORPUS = [
 	// wrapped and compound, as crew's steps write them
 	`cd ${sh(d)} && ls && cat package.json`, `cd ${sh(d)} && git status`, `cd ${sh(d)} && npm test`, "timeout 60 npm test", "nice -n 5 npm test", "bash -c 'git status'", "sh -c 'ls -a'", "timeout 5 rg foo src",
 	"cd src && ls", "git log --oneline | head -5", "npm test 2>&1", "npm test 2>&1 | tail -20",
+	// the fixes of the security review: tools with a recursive or archive option that read no tree, quoted text given to a program, and a shell word that is only printed
+	"ls -R", "ls -R src", "sort -r src/a.ts", "sed -r 's/a/b/' src/a.ts", "tar -xzf x.tgz", "tar -tf x.tgz", "tar czf x.tgz src", "diff -rq src tests", "git diff --no-index --stat src tests", "pnpm -r run build", "pip install -r requirements.txt", "chmod -R u+r src",
+	"node -r ts-node/register src/a.ts", "npm test -- -t 'reads the env file'", "docker run --rm node:20 echo 'hello world'", "gh issue list --search 'is:open label:bug'", "ps aux | grep bash", "cat README.md | grep sh", "rg -n 'env:' src", "rg -n \"env:\" .github",
+	"npm exec -- tsc --noEmit", "npx -y prettier --check src", "chronic ls", "setsid npm test", "time npm test", "npx vitest run",
 ];
 
 describe("regression corpus (#46): common commands in a normal repository pass the gate unasked", () => {
