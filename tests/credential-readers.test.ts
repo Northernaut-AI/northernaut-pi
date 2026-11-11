@@ -525,7 +525,7 @@ describe("remote URLs that hold a token (#53, ruling 1)", () => {
 	}
 	test("plain URLs, scp-style and `ssh://git@` (a user name, no secret): no listing counts, and `git remote -v` stays read-only", () => {
 		for (const c of LISTINGS) assert.equal(printsRemoteUrl(plain, c), false, c);
-		for (const c of ["git remote -v", "git remote show origin", "git remote get-url origin", `cd ${sh(plain)} && git remote -v`]) assert.equal(isReadOnly(c, plain, true), true, c);
+		for (const c of ["git remote -v", "git remote show -n origin", "git remote get-url origin", `cd ${sh(plain)} && git remote -v`]) assert.equal(isReadOnly(c, plain, true), true, c);
 	});
 	test("`-C` is read from its folder; `--git-dir`, `--work-tree` and `GIT_*=` count; without `cwd` a listing is not read-only", () => {
 		assert.equal(printsRemoteUrl(plain, "git -C . remote -v"), false);

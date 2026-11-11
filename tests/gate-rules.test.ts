@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, globMayExpandToOption, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 import { sh } from "./sh.ts";
 
 describe("isDangerous", () => {
@@ -638,4 +638,59 @@ describe("Tier 2 scan reads a writer's target in every form (#49 review 2)", () 
 		test(`not Tier 2: ${cmd}`, () => assert.deepEqual(scan(cmd), []));
 	}
 	test("the edit tool: a Tier 2 folder itself is Tier 2", () => assert.equal(isTier2Path(dir, ".github"), ".github"));
+});
+
+describe("a glob that may expand to an option, and git remote show (#95)", () => {
+	const root = mkdtempSync(join(tmpdir(), "gate-95-"));
+	after(() => rmSync(root, { recursive: true, force: true }));
+	const planted = join(root, "planted");
+	const clean = join(root, "clean");
+	for (const d of [planted, clean]) {
+		mkdirSync(join(d, "src"), { recursive: true });
+		writeFileSync(join(d, "a.ts"), "x\n");
+		writeFileSync(join(d, "src", "b.ts"), "x\n");
+	}
+	writeFileSync(join(planted, "--pre=sh"), "");
+	mkdirSync(join(planted, "sub"));
+	writeFileSync(join(planted, "sub", "-f"), "");
+	const GLOBS = ["rg x *", "grep foo *", "cat *", "rg x src/*", "ls *", "ls -la ?.ts", "cat [a].ts", "wc -l *.ts && ls"];
+	test("a name that starts with `-` in the folder of an unquoted glob: not read-only for any role", () => {
+		for (const c of ["rg x *", "grep foo *", "cat *", "ls *", "ls -la ?.ts", "cat [a].ts"]) {
+			assert.equal(isReadOnly(c, planted, true, process.platform, undefined, true), false, `crew: ${c}`);
+			assert.equal(isReadOnly(c, planted, true), false, c);
+		}
+		assert.equal(isReadOnly("cat *", planted), false, "no bash tool form");
+		assert.equal(isReadOnly("rg x src/*", planted, true, process.platform, undefined, true), true, "src/ holds no such name");
+		writeFileSync(join(planted, "src", "--files-from=x"), "");
+		assert.equal(isReadOnly("rg x src/*", planted, true, process.platform, undefined, true), false, "planted in src/");
+		assert.equal(isReadOnly("cat */*", planted, true), false, "a dash name in the first folder");
+		assert.equal(isReadOnly("cat s*/*", planted, true), false, "a dash name below a folder glob");
+	});
+	test("the dash name only in the first folder of a glob path counts", () => {
+		const only = join(root, "only");
+		mkdirSync(join(only, "d"), { recursive: true });
+		writeFileSync(join(only, "d", "x"), "");
+		assert.equal(isReadOnly("cat */x", only, true), true);
+		writeFileSync(join(only, "-d"), "");
+		assert.equal(isReadOnly("cat */x", only, true), false);
+	});
+	test("no such name, a quoted glob, a missing folder: unchanged", () => {
+		for (const c of GLOBS) assert.equal(isReadOnly(c, clean, true, process.platform, undefined, true), true, c);
+		for (const c of ["cat '*'", 'grep foo "*.ts"', "cat missing/*", "cat a.ts"]) assert.equal(isReadOnly(c, planted, true), true, c);
+	});
+	test("a folder that cannot be listed counts", () => {
+		assert.equal(isReadOnly("cat a.ts && cat ~nobody-here/*", clean, true), false);
+		assert.equal(isReadOnly("cat a.ts/*", clean, true), true, "a file is no folder: bash expands nothing");
+		symlinkSync("loop", join(clean, "loop"));
+		assert.equal(globMayExpandToOption(clean, "cat loop/*", new RealPaths()), true, "a link loop cannot be listed");
+		mkdirSync(join(clean, "big"));
+		for (let i = 0; i < 5001; i++) writeFileSync(join(clean, "big", `f${i}`), "");
+		assert.equal(globMayExpandToOption(clean, "cat big/*/*/x", new RealPaths()), true, "too many matches to check");
+		rmSync(join(clean, "loop"));
+		rmSync(join(clean, "big"), { recursive: true });
+	});
+	test("git remote show contacts the remote: not read-only; -n, -v and get-url stay", () => {
+		for (const c of ["git remote show origin", "git remote show", "git remote -v show origin", "git remote show -n"]) assert.equal(isReadOnly(c, clean, true), false, c);
+		for (const c of ["git remote", "git remote -v", "git remote show -n origin", "git remote get-url origin"]) assert.equal(isReadOnly(c, clean, true), true, c);
+	});
 });
