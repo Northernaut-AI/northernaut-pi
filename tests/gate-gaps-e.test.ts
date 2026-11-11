@@ -67,10 +67,10 @@ async function stops(command: string, cwd: string, tool = "bash") {
 	assert.ok(person.verdict?.block === true && !person.asked.length, `a person was not asked: ${command}`);
 }
 /** A credential file in the project itself: crew is refused, a person who reads their own project is not asked (#48). */
-async function crewStops(command: string, cwd: string) {
-	const crew = await run(command, cwd, true);
+async function crewStops(command: string, cwd: string, tool = "bash") {
+	const crew = await run(command, cwd, true, tool);
 	assert.ok(crew.verdict?.block === true && !crew.asked.length, `crew was not refused: ${command}`);
-	assert.equal((await run(command, cwd, false)).verdict, undefined, `a person was asked: ${command}`);
+	assert.equal((await run(command, cwd, false, tool)).verdict, undefined, `a person was asked: ${command}`);
 }
 async function runs(command: string, cwd: string, tool = "bash") {
 	for (const role of [true, false]) assert.equal((await run(command, cwd, role, tool)).verdict, undefined, `${role ? "crew" : "a person"} was stopped: ${command}`);
@@ -131,5 +131,52 @@ describe("#87: interpreter one-liners, process substitution, backup copiers, dee
 		for (const c of ["$x = 'gc'; & $x .env", "& $x .env", "$n = '.env'; gc $n", "$a='.e'; $b='nv'; gc \"$a$b\"", "gc (\"{0}nv\" -f '.e')", "Invoke-Command { gc .env }", "icm { gc .env }", "& (\"g\"+\"c\") .env", "& (\"g\"+\"c\") src/a.ts", "Invoke-Command -ScriptBlock { Get-Date }", "icm { Get-Date }", ". $x"]) await ps(c, clean);
 		for (const c of ["pwsh -c '& $x .env'", "pwsh -Command 'gc (\"{0}nv\" -f \".e\")'", "powershell -c 'Invoke-Command { gc .env }'"]) await stops(c, clean);
 		for (const c of ["Get-ChildItem src | Select-String foo", "Write-Host \"a\" -ForegroundColor Red", "& ./build.ps1", "gci 'src' -f '*.ts'", "pwsh -c 'Get-ChildItem src'"]) await runs(c, clean, c.startsWith("pwsh") ? "bash" : "powershell");
+	});
+});
+
+describe("#88: quoted shell text, xargs and pax lists, option clusters, PowerShell, git options and cd", () => {
+	const deep = repo({ ...common, "node_modules/pkg/index.js": "x\n", "node_modules/pkg/sub/.env": "FAKE=1\n" });
+	const scoped = repo({ ...common, "node_modules/@s/p/.env": "FAKE=1\n" });
+	const below = repo({ ...common, "sub/x.ts": "x\n", "sub/.env": "FAKE=1\n" });
+	test("an environment reader in quoted text, in --opt=value, or as a later word of an unknown program is stopped; quoted text that reads nothing runs", async () => {
+		for (const c of ["npx --call='env | cat'", "tmux new -d 'env > o'", "sg grp 'env > o'", "expect -c 'spawn env'", "screen -dm 'env > o'", "concurrently 'env|cat'", "mytool 'env|cat'", "mytool --run='printenv | sort'", "dbus-run-session env", "xvfb-run printenv", "sg grp env", "tmux new -d env", "proot env",
+			"mytool 'set | cat'", "mytool 'export -p'", "mytool 'declare -x'", "mytool 'cat /proc/self/environ'", "mytool 'echo $(env)'"]) await stops(c, clean);
+		for (const c of ["tmux new -d 'npm run dev > dev.log 2>&1'", "npx -c 'tsc --noEmit && npm test'", "concurrently 'npm:dev' 'tsc -w'", "nodemon -x 'npm test'", "watch -n 5 'git status'", "xvfb-run -a 'npm test'", "psql -c 'select 1; select 2'", "yq '.a | .b' f.yml", "python3 -m venv env", "mkdir env"]) await runs(c, clean);
+	});
+	test("xargs gives the names it is fed to any program: a credential file in what the producer lists stops it", async () => {
+		for (const c of ["find . -maxdepth 1 -type f | xargs rev", "find . -maxdepth 1 -type f | xargs fold", "find . -maxdepth 1 -type f | xargs pr", "find . -maxdepth 1 -type f | xargs iconv -f utf-8", "find . -maxdepth 1 -type f | xargs -n1 basenc --base64", "find . | xargs expand",
+			"find . -type f | sort | xargs column", "ls -a | xargs fmt", "ls -a | xargs mytool", "find . -maxdepth 1 -type f | xargs uuencode x", "cat list.txt | xargs mytool", "cd src && find .. -maxdepth 1 | xargs rev"]) await stops(c, root);
+		for (const c of ["find src -name '*.ts' | xargs prettier --check", "find . -name '*.ts' -not -path './node_modules/*' | xargs prettier --check", "ls src | xargs mytool", "find src -maxdepth 1 | xargs mytool", "echo a b | xargs rev", "ls | xargs echo", "find . -name '*.ts' | xargs mytool"]) await runs(c, root);
+		for (const c of ["find . -maxdepth 1 -type f | xargs rev", "ls -a | xargs mytool", "ls | xargs mytool", "find . -maxdepth 1 | xargs mytool"]) await runs(c, below); // the credential file is a level below the listing
+		for (const c of ["find . | xargs mytool", "find . -type f | xargs mytool", "ls -R | xargs mytool", "ls sub -a | xargs mytool"]) await stops(c, below);
+		for (const c of ["find . -maxdepth 1 -type f | xargs rev", "ls -a | xargs mytool", "git ls-files | xargs prettier --check", "rg --files | xargs prettier --check", "find . -type f | xargs mytool", "cat list.txt | xargs mytool"]) await runs(c, clean);
+	});
+	test("pax in write or copy mode with its names on stdin is stopped; option values are no operands; pax of a named folder is read as a copier", async () => {
+		for (const c of ["ls -a | pax -w -f x", "ls -a | pax -wf x", "ls -a | pax -w -x ustar -f x", "ls -a | pax -rw out", "find . | pax -rw -l out", "ls -a | pax -w"]) await stops(c, clean);
+		for (const c of ["pax -w .", "pax -rw . out", "pax -w -f x.tar ."]) await crewStops(c, root);
+		for (const c of ["pax -w src", "pax -rw src out", "pax -w -f x.tar src", "pax -r -f x.tar", "pax -rw src out"]) await runs(c, clean);
+	});
+	test("a short option cluster of any length is a recursive flag on a program that is not on the safe list; a word such as -verbose or -Force is not", async () => {
+		for (const c of ["gzip -rcv9 .", "pigz -rcv9 .", "lz4 -rcv9 .", "bzip2 -rcvk .", "gzip -Rnv .", "mytool -rvzq .", "mytool -rcvk"]) {
+			await crewStops(c, root);
+			await stops(c, deep);
+		}
+		for (const c of ["gzip -rcv9 src", "mytool -verbose .", "mytool -Force .", "mytool -classpath ."]) await runs(c, root);
+		await runs("gzip -rcv9 .", clean);
+	});
+	test("PowerShell: -Depth counts as recursive and Compress-Archive packs a folder", async () => {
+		for (const c of ["Get-ChildItem -Depth 9 | sls FAKE", "gci -dep 3 | sls FAKE", "gci -Depth 1 -Force | gc", "Compress-Archive -Path . -DestinationPath x.zip", "Compress-Archive . x.zip", "Compress-Archive -LiteralPath . -DestinationPath x.zip", "Compress-Archive -Path src,. -DestinationPath x.zip"]) {
+			await crewStops(c, root, "powershell");
+			await runs(c, clean, "powershell");
+		}
+		for (const c of ["Get-ChildItem -Depth 2", "Get-ChildItem -Recurse src | Select-String foo", "Compress-Archive -Path src -DestinationPath x.zip", "Get-ChildItem -Depth 3 src | Select-String foo"]) await runs(c, root, "powershell");
+	});
+	test("git global options before grep do not hide it; a folder after cd is where the package check looks", async () => {
+		for (const c of ["git --no-pager grep --no-index FAKE", "git -C . grep --no-index FAKE", "git -c color.ui=never grep --no-index FAKE", "git -C node_modules/pkg grep --no-index FAKE"]) await stops(c, deep);
+		for (const c of ["cd node_modules && grep -r FAKE pkg", "cd node_modules; grep -r FAKE pkg", "pushd node_modules && grep -r FAKE pkg", "(cd node_modules && grep -r FAKE pkg)"]) await stops(c, deep);
+		assert.equal((await run("git -C src grep --no-index FAKE", deep, false)).verdict, undefined, "-C moves the start: src holds no node_modules"); // crew: a -C folder is unchecked
+		await stops("cd node_modules && rg -uu FAKE @s", scoped);
+		for (const c of ["git --no-pager log --oneline -3", "git -C . status", "git --no-pager diff --stat", "git -C src log --oneline -3", "cd src && grep -r foo .", "cd node_modules && ls"]) await runs(c, clean);
+		await runs("cd node_modules && grep -r FAKE pkg", clean);
 	});
 });

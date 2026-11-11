@@ -93,6 +93,10 @@ const CORPUS = [
 	"jq . package.json", "cat package.json | jq .name", "jq -r .name package.json", "jq --arg a b .name package.json", "env CI=1 npm test", "env NODE_ENV=test npm run build", "env -u FOO npm test",
 	// #87: one-liners that name no credential file and read no environment, process substitution of plain commands, and recursive reads of a clean tree with a clean node_modules
 	"python3 -c 'print(1+1)'", "node -e 'console.log(1)'", "node -p '1+1'", "perl -e 'print 1'", "ruby -e 'puts 1'", "diff <(ls) <(ls src)", "cat <(echo hi)", "rclone ls .", "grep -rn foo .", "grep -r foo node_modules", "rg -uu foo", "cp -r src out",
+	// #88: git global options, xargs and pax lists over a clean tree, quoted text and later words that are no environment reader, a folder after cd, option words with an r in them
+	"git --no-pager log --oneline -3", "git -C . status", "git --no-pager diff --stat", "git -C src log --oneline -3", "find src -name '*.ts' | xargs prettier --check", "git ls-files | xargs prettier --check", "rg --files | xargs prettier --check",
+	"find . -name '*.ts' -not -path './node_modules/*' | xargs prettier --check", "ls src | xargs mytool", "python3 -m venv env", "mkdir env", "go env", "concurrently 'npm:dev' 'tsc -w'", "nodemon -x 'npm test'", "yq '.a | .b' f.yml", "cd node_modules && ls", "cd src && grep -rn foo .",
+	"gzip -rc src", "pax -w src", "mytool -verbose .",
 ];
 
 describe("regression corpus (#46): common commands in a normal repository pass the gate unasked", () => {

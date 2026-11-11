@@ -229,8 +229,9 @@ const GIT_GREP_FILES = ["--no-index", "--untracked", "--no-exclude-standard"];
  */
 function recursiveStarts(words: string[]): { starts: string[]; follow: boolean } | undefined {
 	const name = searchName(words[0] ?? "");
-	const git = name === "git" && words[1] === "grep" && GIT_GREP_FILES.some((f) => hasLong("git", words.slice(2), f));
-	const rest = words.slice(git ? 2 : 1);
+	const gi = name === "git" ? subcommand(words, 1, GIT_VALUE_OPTS) : 1; // `git --no-pager grep`, `git -C dir grep` (#88)
+	const git = name === "git" && words[gi] === "grep" && GIT_GREP_FILES.some((f) => hasLong("git", words.slice(gi + 1), f));
+	const rest = words.slice(git ? gi + 1 : 1);
 	// Every word after `--` is an operand (`rg x -- -d/../../proc`, review 3 R3-1).
 	const dd = name === "find" ? -1 : rest.indexOf("--");
 	const pre = dd < 0 ? rest : rest.slice(0, dd);
@@ -255,7 +256,9 @@ function recursiveStarts(words: string[]): { starts: string[]; follow: boolean }
 	const starts = [...operands, ...(name === "ag" || name === "ack" ? [] : args.opts.filter(([n]) => n === "-f" || n === "--file").map(([, v]) => v))];
 	const follow = (name === "grep" && (short(/R/) || hasLong("grep", opts, "--dereference-recursive"))) || (name === "rg" && (short(/L/) || hasLong("rg", opts, "--follow")))
 		|| (name === "ag" && (short(/f/) || hasLong("ag", opts, "--follow"))) || (name === "ack" && hasLong("ack", opts, "--follow"));
-	return { starts: starts.length ? starts : ["."], follow };
+	// `git -C dir grep`: the starts are read from `dir` (each `-C` moves on from the one before).
+	const from = name === "git" ? words.slice(1, gi).reduce((dir, w, k, a) => (a[k - 1] === "-C" ? (isAbsolute(w) ? w : join(dir, w)) : dir), "") : "";
+	return { starts: (starts.length ? starts : ["."]).map((v) => (from && !isAbsolute(v) ? join(from, v) : v)), follow };
 }
 
 /**
@@ -845,8 +848,9 @@ function copySources(words: string[]): { paths: string[]; follow: boolean; unche
 	if (name === "ln") return found(butLast, true);
 	if (name === "zip") return short(/r/) || long("--recurse-paths") ? found(operands) : undefined;
 	if (TARS.has(name)) return short(/[cru]/) || long("--create") || long("--append") || long("--update") || /^[a-zA-Z]*[cru]/.test(rest[0] ?? "") ? found(operands, short(/h/) || long("--dereference")) : undefined;
+	if (name === "compress-archive") return found(operands.flatMap((w) => w.split(","))); // packs a folder recursively; `-Path a,b`: a list (#88)
 	if (name === "copy-item" || name === "cpi") return opts.some((o) => /^-r(e(c(u(r(s(e)?)?)?)?)?)?$/i.test(o)) ? found(operands, true) : undefined;
-	if (name === "pax") return short(/w/) ? found(operands) : undefined;
+	if (name === "pax") return short(/w/) ? found(short(/r/) ? paxOperands(rest).slice(0, -1) : paxOperands(rest)) : undefined;
 	if (/^(7z|7za|7zr|7zz|rar)$/.test(name)) return /^(a|u|add|update)$/.test(operands[0] ?? "") ? found(operands) : undefined;
 	if (TREE_COPIERS.has(name)) return found(operands);
 	// Backup and sync tools (#87): `rclone copy|sync|move|copyto|moveto|bisync SRC DEST`, `restic backup PATH...`, `duplicity [full|incr] SRC URL`. A list file (`--files-from`) cannot be read.
@@ -866,8 +870,8 @@ function copySources(words: string[]): { paths: string[]; follow: boolean; unche
 		if (words[gi] !== "diff" || !hasLong("git", args, "--no-index") || !gitPrintsContent("diff", args)) return undefined;
 		return gi === 1 ? found(args.filter((w) => !w.startsWith("-"))) : { paths: [], follow: false, unchecked: true };
 	}
-	// A short cluster of at most three characters (`-r`, `-rc`, `-fR`, `-r5`), not a PowerShell or Java style option that holds an `r` (`-Force`, `-verbose`).
-	const cluster = (re: RegExp) => opts.some((o) => /^-[A-Za-z0-9]{1,3}$/.test(o) && re.test(o.slice(1)));
+	// A short cluster of any length (`-r`, `-rc`, `-rcv9`, `-Rnv`), not a word: PowerShell's `-Force` and Java's `-verbose` or `-classpath` hold an `r` too (#88).
+	const cluster = (re: RegExp) => opts.some((o) => /^-[A-Za-z0-9]+$/.test(o) && !/^-([A-Z][a-z]{4,}|[a-z]{6,})$/.test(o) && re.test(o.slice(1)));
 	if (SAFE_RECURSIVE.has(name) || !(cluster(/[rR]/) || long("--recursive"))) return undefined;
 	return { paths: operands.length ? operands : ["."], follow: cluster(/R/) };
 }
@@ -2364,7 +2368,7 @@ export function stringScripts(words: string[], only = false): { text: string; co
 	for (let i = ci + 1; i < words.length; i++) {
 		const w = words[i];
 		if (/^(-[A-Za-z]*c|--call|--command)$/.test(w) && i + 1 < words.length) out.push({ text: words[++i], code: true });
-		else if (!only && /\s|[;&|<>`]|\$\(/.test(w) && !patterns.includes(w)) out.push({ text: w.replace(/^(--call=|--command=|-c)(?=\S)/, ""), code: false });
+		else if (!only && /\s|[;&|<>`]|\$\(/.test(w) && !patterns.includes(w)) out.push({ text: w.replace(/^(--[\w-]+=|-c)(?=\S)/, ""), code: false });
 	}
 	return out;
 }
@@ -2381,6 +2385,18 @@ export function feedsContentReader(words: string[]): boolean {
 	return listsFromStdin(name, words.slice(index + 1));
 }
 
+/** pax's operands: the words that are no option and no option's value (`-f x`, `-x ustar`, `-s ,a,b,`; an attached value ends its cluster). */
+function paxOperands(args: string[]): string[] {
+	const out: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const w = args[i];
+		if (w === "--") out.push(...args.slice(i + 1)), (i = args.length);
+		else if (w === "-" || !w.startsWith("-")) out.push(w);
+		else if ([...w.slice(1)].findIndex((c) => "bfGopsTUx".includes(c)) === w.length - 2) i++;
+	}
+	return out;
+}
+
 /**
  * Whether archiver `name` with `args` gets the names of the files it packs from a list, usually stdin (`ls -a | tar -cf - -T -`, `find . | cpio -o`, `ls | zip -@ -`,
  * `pax -w` with no operand, `rsync --files-from=-`, `7z a x @list`): the files are not in the command, so the read is unchecked (#46, review C6).
@@ -2392,7 +2408,7 @@ function listsFromStdin(name: string, args: string[]): boolean {
 	if (TARS.has(name)) return (short(/[cru]/) || long("--create") || long("--append") || long("--update") || /^[a-zA-Z]*[cru]/.test(args[0] ?? "")) && (short(/T/) || long("--files-from") || long("--files0-from"));
 	if (name === "cpio") return short(/[op]/) || long("--create") || long("--pass-through");
 	if (name === "zip") return opts.some((o) => /^-@/.test(o));
-	if (name === "pax") return short(/w/) && !args.some((w) => !w.startsWith("-") || w === "-");
+	if (name === "pax") return short(/w/) && (short(/r/) ? paxOperands(args).length <= 1 : paxOperands(args).length === 0); // `pax -rw dest` copies: its last operand is the destination (#88)
 	if (name === "rsync") return long("--files-from");
 	return /^(7z|7za|7zr|7zz|rar)$/.test(name) && args.some((w) => w.startsWith("@"));
 }
@@ -2673,8 +2689,9 @@ function powershellTreeReads(segments: string[][]): string[][] {
 	return segments.flatMap((words) => {
 		const ci = commandIndex(words);
 		const rest = words.slice(ci + 1);
-		if (!PS_LISTERS.has(commandName(words[ci] ?? "")) || !rest.some((w) => /^-(r(e(c(u(r(se?)?)?)?)?)?|s)$/i.test(w))) return [];
-		const paths = rest.filter((w) => !w.startsWith("-")).flatMap((w) => w.split(","));
+		if (!PS_LISTERS.has(commandName(words[ci] ?? "")) || !rest.some((w) => /^-(r(e(c(u(r(se?)?)?)?)?)?|s|de(p(th?)?)?)$/i.test(w))) return [];
+		// The value of `-Depth`, `-Filter`, `-Include`, `-Exclude` or `-Attributes` is no path (`-Depth 9`).
+		const paths = rest.filter((w, k) => !w.startsWith("-") && !/^-(de(p(th?)?)?|fil(t(er?)?)?|i(n(c(l(u(de?)?)?)?)?)?|e(x(c(l(u(de?)?)?)?)?)?|att(r(i(b(u(t(es?)?)?)?)?)?)?)$/i.test(rest[k - 1] ?? "")).flatMap((w) => w.split(","));
 		return [["grep", "-r", "-e", "x", "--", ...(paths.length ? paths : ["."])]];
 	});
 }
@@ -3112,6 +3129,91 @@ export function credentialReadIn(cwd: string, segments: string[][], n: number, f
 	return undefined;
 }
 
+/** `xargs` programs that print or change the names they are fed and read no file (`xargs rm`, `xargs echo`). */
+const XARGS_NO_READ = new Set(["echo", "printf", "rm", "rmdir", "mkdir", "touch", "chmod", "chown", "chgrp", "mv", "ls", "stat", "du", "wc", "file", "basename", "dirname", "realpath", "readlink", "true", "false", "test"]);
+/** Commands that pass on a subset of the names they are given: the producer of a list is the command before them. */
+const LIST_FILTERS = new Set(["sort", "uniq", "head", "tail", "sed", "awk", "tr", "cut", "tee", "grep", "egrep", "fgrep"]);
+const CREDENTIAL_SAMPLES = [".env", ".ENV", ".envrc", ".npmrc", ".env.local"];
+
+/**
+ * #88: `xargs <program>` (segment `n`) reads the files it is fed on stdin, whatever the program is (`find . -maxdepth 1 -type f | xargs rev` prints `.env`): the
+ * first credential file in what the command before it lists, or undefined. That producer (past `sort`, `head`, a `grep` with no `-r`...) gives the folders: `find DIR`
+ * (the top level only with `-maxdepth 1`, and none when a `-name` leaves every credential name out), `ls DIR`, `git ls-files` (tracked files), a search tool (read as itself: `rg --files`),
+ * and for anything else `.` (a walk as `grep -r .` makes). A program that reads no file (`XARGS_NO_READ`) and `echo`/`printf` producers (their words are in the command) are left alone;
+ * `xargs grep` and the other content readers stay unchecked (`feedsContentReader`). After a `cd` the folders move with it.
+ */
+export function xargsFeedCredential(cwd: string, segments: string[][], n: number, fsr: RealPaths, budget = { left: WALK_ENTRIES }): string | undefined {
+	const words = segments[n];
+	const { index, wrappers } = walkWrappers(words);
+	if (!wrappers.includes("xargs") || XARGS_NO_READ.has(commandName(words[index] ?? ""))) return undefined;
+	let m = n - 1;
+	const readsTree = (w: string[]) => /^-[^-]*[rR]|^--recursive/.test(w.slice(1).find((x) => x.startsWith("-")) ?? "");
+	while (m >= 0 && (LIST_FILTERS.has(searchName(segments[m][commandIndex(segments[m])] ?? "")) && !readsTree(segments[m].slice(commandIndex(segments[m]))))) m--;
+	const prod = m >= 0 ? segments[m].slice(commandIndex(segments[m])) : [];
+	const pname = searchName(prod[0] ?? "");
+	if (/^(echo|printf)$/.test(pname)) return undefined;
+	const rest = prod.slice(1);
+	let tree: string[][] = [["grep", "-r", "-e", "x", "--", "."]]; // read as `grep -r`
+	let top: string[] = []; // folders whose own entries are listed
+	if (pname === "find") {
+		let k = 0;
+		while (k < rest.length && /^-([HLP]|D|O\d*)$/.test(rest[k])) k += rest[k] === "-D" ? 2 : 1;
+		const starts: string[] = [];
+		for (; k < rest.length && !/^[-(!]/.test(rest[k]); k++) starts.push(rest[k]);
+		const only = (rest[rest.indexOf("-maxdepth") + 1] ?? "9") <= "1" && rest.includes("-maxdepth");
+		const names = rest.filter((w, i) => /^-i?name$/.test(rest[i - 1] ?? "") && !/^(!|-not)$/.test(rest[i - 2] ?? ""));
+		if (names.some((g) => !CREDENTIAL_SAMPLES.some((c) => fnmatch(g, c))) && !rest.some((w) => /^(-o|-or|\(|,)$/.test(w))) return undefined; // `-name '*.ts'`: no credential file passes
+		[tree, top] = only ? [[], starts.length ? starts : ["."]] : [[["grep", "-r", "-e", "x", "--", ...(starts.length ? starts : ["."])]], []];
+	} else if (pname === "ls" || pname === "dir") {
+		const starts = rest.filter((w) => !w.startsWith("-"));
+		[tree, top] = rest.some((w) => /^-[^-]*R|^--recursive/.test(w)) ? [[["grep", "-r", "-e", "x", "--", ...(starts.length ? starts : ["."])]], []] : [[], starts.length ? starts : ["."]];
+	} else if (pname === "git" && prod[subcommand(prod, 1, GIT_VALUE_OPTS)] === "ls-files" && prod.slice(subcommand(prod, 1, GIT_VALUE_OPTS) + 1).every((w) => !w.startsWith("-"))) {
+		tree = [["git", "grep", "-e", "x", "--", ...prod.slice(subcommand(prod, 1, GIT_VALUE_OPTS) + 1)]]; // tracked files only
+	} else if (["rg", "ag", "ack", "grep", "git"].includes(pname)) tree = [prod];
+	const dirs = foldersAfterCds(cwd, segments, n, fsr);
+	if (dirs === null) return "unchecked";
+	try {
+		for (const dir of [cwd, ...(dirs ?? [])]) {
+			for (const w of tree) {
+				const hit = recursiveCredentialRead(dir, w, fsr, budget, dir !== cwd);
+				if (hit !== undefined) return hit;
+			}
+			for (const v of top) {
+				for (const p of wordPaths(dir, v, fsr)) {
+					const at = physicalTarget(dir, p, fsr);
+					const ents = fsr.entries(at);
+					if (!ents) {
+						if (isCredentialName(p)) return p;
+						continue;
+					}
+					const e = ents.find((x) => isCredentialName(x.name) && !isEnvTemplate(at, x.name, true));
+					if (e) return reportedName(dir, join(at, e.name), fsr);
+				}
+			}
+		}
+	} catch {
+		return "unchecked";
+	}
+	return undefined;
+}
+
+/** `gitConfigReads` for segment `n` of `segments`, and for each folder the `cd`s before it lead to (`cd node_modules && grep -r x pkg`): a `cd` that cannot be followed makes a tree reader unchecked (#88). */
+export function gitConfigReadsIn(cwd: string, segments: string[][], n: number, fsr: RealPaths): string | undefined {
+	const words = segments[n];
+	const here = gitConfigReads(cwd, words, fsr);
+	if (here !== undefined) return here;
+	const dirs = foldersAfterCds(cwd, segments, n, fsr);
+	if (dirs === null) {
+		const reader = words.slice(commandIndex(words));
+		return recursiveStarts(reader) || copySources(reader) ? "unchecked (a cd that cannot be followed)" : undefined;
+	}
+	for (const dir of dirs ?? []) {
+		const hit = gitConfigReads(dir, words, fsr);
+		if (hit !== undefined) return hit;
+	}
+	return undefined;
+}
+
 /** Whether simple command `words` is a git history reader (`GIT_HISTORY`, plain `grep` included) or an alias or script that may be one. */
 function gitReadsHistory(words: string[]): boolean {
 	const ci = commandIndex(words);
@@ -3223,6 +3325,9 @@ const ENV_REDIRECT = /^(<|>|<<|<<<|>>|>&|&>)$/;
 /** A program's name: its last path part, in lower case, with no `.exe`, from the word and from the raw word. */
 const envProgramOf = (t: { word: string; raw: string }) => [t.word, t.raw].map((w) => w.replace(/^.*[\\/]/, "").toLowerCase().replace(/\.exe$/, ""));
 
+/** Programs where a later `env` is a name or Go's own settings (`mkdir env`, `rm -r env`, `go env`), not a command. */
+const NAMES_ONLY = new Set(["mkdir", "rmdir", "rm", "touch", "mv", "chmod", "chown", "chgrp", "stat", "file", "du", "tree", "source", ".", "go"]);
+
 /** Whether `env`'s words (after `env`) name a command to run: past its options (`-u`/`-C` take a value) and `NAME=value` words; `-S` runs text, so it is not one. */
 function envRunsCommand(args: string[]): boolean {
 	for (let i = 0; i < args.length; i++) {
@@ -3303,6 +3408,8 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 		// A content reader or `echo` only prints the word (`ps | grep bash`, `cat <<EOF | grep sh`); `at` and `batch` run what they are fed themselves.
 		const fed = piped || ops.some((o) => o === "<<" || o === "<<<");
 		if (fed && (is(/^(at|batch)$/) || (!names.some((n) => NOT_WRAPPERS.has(n)) && args.some((a) => STDIN_SHELLS.test(envProgramOf({ word: a, raw: a })[0]))))) return true;
+		// `env` or `printenv` as a later word of a program the gate does not read (`dbus-run-session env`, `expect -c 'spawn env'`, `proot env`): it probably runs it (#88).
+		if (!names.some((n) => NOT_WRAPPERS.has(n) || NAMES_ONLY.has(n) || ENV_WRAPPERS.has(n)) && args.some((a, k) => /^(env|printenv)$/.test(envProgramOf({ word: a, raw: a })[0]) && args[k - 1] !== "venv")) return true;
 		if (names.some((n) => ENV_WRAPPERS.has(n))) wrapped = true; // fails closed: `timeout -s KILL 5 env`, `exec -a x env`
 		if (!wrapped) (start = false), (piped = false);
 	}
@@ -3347,7 +3454,7 @@ const buildsEnvName = (c: string) => /['"]\s*\+\s*['"]|\[char\]|-join\b|\[string
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		return readsEnvironmentFile(command) || printsCredentials(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || (processSubstitutionScripts(form) ?? ["env"]).some(readsEnvironment) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment) || stringScripts(w, true).some((x) => readsEnvironment(x.text))) || POWERSHELL_CODE.test(patternsLeftOut(form))
+		return readsEnvironmentFile(command) || printsCredentials(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || (processSubstitutionScripts(form) ?? ["env"]).some(readsEnvironment) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment) || stringScripts(w).some((x) => readsEnvironment(x.text))) || POWERSHELL_CODE.test(patternsLeftOut(form))
 			|| [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, ""), f.replace(/[`'"\\]/g, "")]).some((c) => /\benv:|\benvironment::/i.test(c) || buildsEnvName(c)
 			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env|Bun\s*\.\s*env|import\s*\.\s*meta\s*\.\s*env|expandenvironmentvariables|\.environmentvariables\b|\b(hkcu|hklm|hkey_current_user|hkey_local_machine)[:\\\/]+(.*[\\\/])?environment\b/i.test(c)
 			|| /\bENV\b/.test(c)));
