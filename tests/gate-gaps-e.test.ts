@@ -199,13 +199,27 @@ describe("#88 review round 1: over-refusals run, in a clean repository and besid
 	const real = repo({ ...common, ".gitignore": "node_modules\n.env\n", "list.txt": "src/a.ts\n", ".env": "FAKE=1\n" }, ["src/a.ts", "src/b.ts", "package.json", ".gitignore", "list.txt"]);
 	const top = repo({ ...common, "node_modules/pkg/.env": "FAKE=1\n" });
 
-	test("I1, I2: a list that names no file, or a program that takes names and not content, runs, in a clean repository and beside a git-ignored .env", async () => {
-		for (const c of ["docker ps -q | xargs docker stop", "pgrep node | xargs kill", "lsof -ti :3000 | xargs kill", "cat list.txt | xargs eslint", "find . -name node_modules -prune -o -name '*.ts' -print | xargs eslint", "git ls-files | xargs wc -l",
-			"find . -name '*.ts' | xargs grep -l foo", "find . -name '*.ts' | xargs grep -c foo", "docker images -q | xargs docker rmi", "kubectl get pods -o name | xargs kubectl delete", "pgrep x | xargs cat", "cat pids.txt | xargs kill -9", "find . -name '*.pid' | xargs kill"]) for (const d of [clean, real]) await runs(c, d);
+	test("I1, I2: a list that names no file, to a program that takes names and not content, runs, in a clean repository and beside a git-ignored .env", async () => {
+		for (const c of ["docker ps -q | xargs docker stop", "docker ps -aq | xargs docker restart", "docker ps --quiet | xargs docker kill", "pgrep node | xargs kill", "pgrep -f node | xargs kill -9", "lsof -ti :3000 | xargs kill", "lsof -t -i :3000 | xargs kill", "ps -o pid= -p 1 | xargs kill",
+			"git ls-files | xargs wc -l", "git ls-files -z | xargs -0 wc -c", "find . -name '*.ts' | xargs grep -l foo", "find . -name '*.ts' | xargs grep -c foo", "find . -name '*.ts' | xargs grep -lL foo", "find . -name '*.ts' | xargs eslint", "find . -iname '*.ts' -type f | xargs tsc",
+			"find . -name '*.pid' | xargs kill", "find src -name '*.ts' -print0 | xargs -0 wc -w", "find . -path './src/a.ts' | xargs wc -l"]) for (const d of [clean, real]) await runs(c, d);
+	});
+	test("N1 to N7, V2: every other list or program is refused for crew and asked of a person, as on main", async () => {
+		for (const c of ["ls -a | xargs git interpret-trailers", "ls -a | xargs git -c 'alias.r=!cat' r", "ls -a | xargs git merge-file -p", "ls -a | xargs grep -e. -el", "ls -a | xargs grep -h -e -lx -e .", "ls -a | xargs grep -lf x", "ls -a | xargs grep --reg=. -l", "ls -a | xargs rg -L .", "ls -a | xargs rg -L FAKE",
+			"ls -a | xargs prettier --parser markdown", "find . -maxdepth 1 -type f | xargs prettier --parser yaml", "ls -a | xargs kubectl create configmap x --from-file", "du -a | cut -f2 | xargs gzip -c", "du -a | cut -f2 | xargs pax -w", "du -a | cut -f2 | xargs -I{} cp {} out.txt",
+			"du -a | cut -f2 | parallel --tagstring x cat", "du -a | cut -f2 | parallel --env X cat", "ls -a | parallel rev :::: -", "parallel rev :::: <(ls -a)", "ls -a | parallel -j4 --tagstring x rev", "ls -a | xargs eslint", "ls -a | xargs tsc", "ls -a | xargs wc -l", "ls -a | xargs wc --files0-from=-",
+			"cat list.txt | xargs eslint", "find . -name node_modules -prune -o -name '*.ts' -print | xargs eslint", "docker images -q | xargs docker rmi", "kubectl get pods -o name | xargs kubectl delete", "pgrep x | xargs cat", "cat pids.txt | xargs kill -9", "mytool list | xargs mytool2", "docker ps -q | xargs mytool",
+			"docker ps -q | xargs -a list.txt kill", "docker ps -q | xargs -a list.txt -r kill", "docker ps -q | xargs --arg-file=list.txt kill", "docker images -q | xargs docker stop", "docker ps -q -a | xargs docker stop", "docker ps | xargs docker stop", "lsof -n | xargs kill", "lsof -t -Fn | xargs kill", "ps -ef | xargs kill", "ps -o pid= -o args= | xargs kill",
+			"docker ps -q | xargs rev", "docker ps -q | xargs docker run --env-file x img", "docker ps -q | xargs wc --files0-from=x", "docker ps -q | xargs wc -L", "docker ps -q | xargs grep -f x", "docker ps -q | xargs grep -el foo", "docker ps -q | xargs grep foo", "docker ps -q | xargs tsc @r", "docker ps -q | xargs prettier", "docker ps -q | xargs git show",
+			"ls -a | parallel --tagstring echo rev", "ls -a | parallel --env rm rev", "find . -type f | xargs wc -l", "find . -name '*.ts' -o -name '.env' | xargs wc -l", "find . -name '.*' | xargs wc -l", "find . -name '*rc' | xargs wc -l", "find . -iname '*.LOCAL' | xargs wc -l", "find . -iname '.ENV' | xargs wc -l", "find . -path '*src*' | xargs wc -l", "find . -path '*.local' | xargs wc -l", "docker ps -q | xargs grep --reg=. -l", "docker ps -q | xargs grep --regexp=x -l", "docker ps -q | xargs grep --file=x -l", "find . -path './src/*' | xargs wc -l", "find . -name '*.ts' -exec cat {} + | xargs wc -l", "git ls-files -o | xargs wc -l", "git status --ignored | xargs wc -l"]) await stops(c, real);
+	});
+	test("N6, V2: a reader, a copier or an archiver fed a list, and `::::`, ask in a clean repository too, as on main", async () => {
+		for (const c of ["du -a | cut -f2 | xargs gzip -c", "du -a | cut -f2 | xargs pax -w", "du -a | cut -f2 | xargs -I{} cp {} out.txt", "ls src | xargs gzip -c", "docker ps -q | xargs wc -L", "git ls-files | xargs cat", "du -a | cut -f2 | parallel --tagstring x cat",
+			"docker ps -q | parallel docker stop :::: list.txt", "docker ps -q | parallel docker stop :::: -", "parallel docker stop :::: list.txt", "ls src | parallel --tagstring x docker stop", "ls src | parallel --tagstring x echo"]) await stops(c, clean);
 	});
 	test("I1: a program that prints file content, or runs code, still reads the names it is fed", async () => {
-		for (const c of ["ls -a | xargs rev", "find . -type f | xargs cat", "find . -maxdepth 1 | xargs head", "ls -a | xargs sh -c 'cat \"$@\"' _", "cat list.txt | xargs mytool", "ls -a | xargs mytool", "ls -a | xargs grep foo", "git ls-files -o | xargs cat", "echo -e '.\\x65nv' | xargs cat", "printf '.\\145nv' | xargs rev", "git status --ignored | xargs cat"]) await stops(c, real);
-		for (const c of ["ls src | xargs cat", "git ls-files | xargs cat", "find . -name '*.ts' | xargs cat", "docker ps -q | xargs cat", "docker ps -q | xargs mytool", "mytool list | xargs mytool2", "echo a b | xargs cat", "git ls-files -z | xargs -0 cat"]) await runs(c, real);
+		for (const c of ["ls -a | xargs rev", "find . -type f | xargs cat", "find . -maxdepth 1 | xargs head", "ls -a | xargs sh -c 'cat \"$@\"' _", "cat list.txt | xargs mytool", "ls -a | xargs mytool", "ls -a | xargs grep foo", "git ls-files -o | xargs cat", "echo -e '.\\x65nv' | xargs cat", "printf '.\\145nv' | xargs rev", "git status --ignored | xargs cat",
+			"ls src | xargs cat", "git ls-files | xargs cat", "find . -name '*.ts' | xargs cat", "docker ps -q | xargs cat", "echo a b | xargs cat", "git ls-files -z | xargs -0 cat"]) await stops(c, real);
 	});
 	test("I3: a big git-ignored node_modules does not make a recursive read ask; a package that ships a credential file still does", async () => {
 		const huge = repo({ ...common }); // 52 000 entries, over WALK_ENTRIES
@@ -238,8 +252,8 @@ describe("#88 review round 1: cheap bypasses in the new rules stop", () => {
 		await runs("git ls-files | xargs wc -l", root);
 	});
 	test("C3: parallel and rush read the list as xargs does", async () => {
-		for (const c of ["ls -a | parallel rev", "find . -maxdepth 1 | parallel fold", "ls -a | rush rev", "ls -a | parallel -j4 'cat {}'", "ls -a | rush -k 'rev {}'", "ls -a | parallel mytool"]) await stops(c, real);
-		for (const c of ["ls src | parallel rev", "git ls-files | parallel cat", "docker ps -q | parallel docker stop", "ls -a | parallel -j4 wc -l"]) await runs(c, real);
+		for (const c of ["ls -a | parallel rev", "find . -maxdepth 1 | parallel fold", "ls -a | rush rev", "ls -a | parallel -j4 'cat {}'", "ls -a | rush -k 'rev {}'", "ls -a | parallel mytool", "git ls-files | parallel cat", "ls -a | parallel -j4 wc -l"]) await stops(c, real);
+		for (const c of ["ls src | parallel rev", "docker ps -q | parallel docker stop", "docker ps -q | parallel -j4 docker stop", "pgrep node | parallel -j2 kill"]) await runs(c, real);
 		await stops("parallel cat ::: .e*", real); // the files are in the command: unchanged
 	});
 	test("C1: a short cluster of any length or case, or with an attached value, is recursive on a compressor or an unknown program; a named option is not", async () => {
@@ -249,6 +263,8 @@ describe("#88 review round 1: cheap bypasses in the new rules stop", () => {
 	});
 	test("C4: a one-word --call value is code, and Tcl code that reads the environment is read", async () => {
 		for (const c of ["npx --call=env", "npx --call=printenv", "npx --call='printenv'", "npm exec --call=env", "npx --command=env", "expect -c 'puts [exec env]'", "expect -c 'puts [array get env]'", "expect -c 'puts $env(HOME)'", "expect -c 'puts [exec /usr/bin/env]'", "expect -c 'parray env'", "tclsh <<< 'puts [exec printenv]'"]) await stops(c, clean);
+		for (const c of ["npx -yc=env", "npx -yc env", "npx -c=env", "npx -yc='printenv SECRETVAR'", "npm exec -yc=env", "npm exec -yc env", "npx -y --call=env"]) await stops(c, real); // V1: `-c` in every spelling
+		for (const c of ["npx -yc=tsc", "npx -y tsc"]) await runs(c, real);
 		for (const c of ["npx --call=tsc", "npx --call='tsc --noEmit'", "expect -c 'spawn ls; expect eof'", "docker exec -it app ls"]) await runs(c, clean);
 	});
 	test("C7: a name or glob after cd is read from the folder cd leads to", async () => {

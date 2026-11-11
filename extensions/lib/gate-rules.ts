@@ -2387,7 +2387,7 @@ export function stringScripts(words: string[], only = false): { text: string; co
 	const out: { text: string; code: boolean }[] = [];
 	for (let i = ci + 1; i < words.length; i++) {
 		const w = words[i];
-		const attached = /^(--call|--command|-c)=(.+)$/s.exec(w); // `npx --call=env`: one word, still code (#88 review C4)
+		const attached = /^(--call|--command|-[A-Za-z]*c)=(.+)$/s.exec(w); // `npx --call=env`, `npx -yc=env`: one word, still code (#88 review C4, V1)
 		if (attached) out.push({ text: attached[2], code: true });
 		else if (/^(-[A-Za-z]*c|--call|--command)$/.test(w) && i + 1 < words.length) out.push({ text: words[++i], code: true });
 		else if (!only && /\s|[;&|<>`]|\$\(/.test(w) && !patterns.includes(w)) out.push({ text: w.replace(/^(--[\w-]+=|-c)(?=\S)/, ""), code: false });
@@ -2399,11 +2399,12 @@ export function stringScripts(words: string[], only = false): { text: string; co
  * Whether a simple command is `xargs` or `parallel` running a program that reads the files it is given (`ls -a | xargs grep FAKE`, `parallel rg
  * --hidden ::: FAKE`): the files come from stdin or after `:::`, which is not read here, so the command is unchecked (#79 review I3, I4).
  */
-export function feedsContentReader(words: string[]): boolean {
-	const name = commandName(words[commandIndex(words)] ?? "");
-	const index = commandIndex(words);
-	if (feederProgram(words)) return false; // fed on stdin: `xargsFeedCredential` reads the list
-	if (name === "parallel") return words.slice(index + 1).some((w) => SUFFIX_STARTS.has(commandName(w)));
+export function feedsContentReader(words: string[], segments: string[][] = [words], n = 0): boolean {
+	const { index, wrappers } = walkWrappers(words);
+	const name = commandName(words[index] ?? "");
+	// The one exemption (#91 direction): a producer that names no credential feeding a program that prints no content (`docker ps -q | xargs docker stop`, `git ls-files | xargs wc -l`).
+	if (wrappers.includes("xargs")) return SUFFIX_STARTS.has(name) && !feedsNamesOnly(segments, n);
+	if (name === "parallel") return words.slice(index + 1).some((w) => SUFFIX_STARTS.has(commandName(w))) && !feedsNamesOnly(segments, n);
 	return listsFromStdin(name, words.slice(index + 1));
 }
 
@@ -3225,16 +3226,8 @@ export function tier2PathsAfterCds(cwd: string, segments: string[][], extra: Tie
 	return hits;
 }
 
-/** `xargs` programs that print or change the names they are fed and read no file (`xargs rm`, `xargs echo`), and programs that take names or ids and print no file content (`xargs kill`, `xargs docker stop`, `xargs eslint`, `xargs wc`): never a read of a credential. */
-const XARGS_NO_READ = new Set(["echo", "printf", "rm", "rmdir", "mkdir", "touch", "chmod", "chown", "chgrp", "mv", "ls", "stat", "du", "wc", "file", "basename", "dirname", "realpath", "readlink", "true", "false", "test", "kill", "pkill", "killall", "docker", "podman", "kubectl", "helm", "eslint", "prettier", "tsc"]);
-/** Programs that print a file's content, and the shells and interpreters that may run one (`xargs sh -c 'cat "$@"'`): the only `xargs` programs whose files can leak a secret. Every other program is read only when the list may name files (`XARGS_NAME_PRODUCERS`). */
-const XARGS_READERS = new Set([...CONTENT_READERS].filter((c) => !["wc", "node", "python", "python3", "git"].includes(c)).concat(["rev", "fold", "pr", "iconv", "basenc", "uniq", "busybox", "make", "env", "bash", "zsh", "dash", "ksh", "fish", "sh", "perl", "ruby", "php", "lua", "deno", "bun", "gawk"]));
-/** git subcommands that print file content or history; the others (`git add`, `git rm`) print names. */
-const GIT_PRINTS = new Set(["show", "diff", "grep", "log", "cat-file", "blame", "annotate", "archive", "difftool", "format-patch", "show-ref"]);
-/** Producers of a list that name no file (`docker ps -q`, `pgrep node`, `lsof -t`, `ps`): `xargs` over them reads no credential. */
-const NO_NAME_PRODUCERS = /^(docker|podman|kubectl|helm|crictl|pgrep|pidof|ps|pstree|systemctl|journalctl)$/;
-/** Producers that can print file names: an unknown program fed by one of them is read as a reader. `""`: the list comes from a file (`xargs -a list`, `< list`). */
-const XARGS_NAME_PRODUCERS = /^(find|fd|fdfind|ls|dir|git|cat|locate|plocate|tree|rg|ag|ack|grep|egrep|fgrep|echo|printf|)$/;
+/** `xargs` programs that print or change the names they are fed and read no file (`xargs rm`, `xargs echo`). */
+const XARGS_NO_READ = new Set(["echo", "printf", "rm", "rmdir", "mkdir", "touch", "chmod", "chown", "chgrp", "mv", "ls", "stat", "du", "wc", "file", "basename", "dirname", "realpath", "readlink", "true", "false", "test"]);
 /** Commands that pass on a subset of the names they are given: the producer of a list is the command before them. */
 const LIST_FILTERS = new Set(["sort", "uniq", "head", "tail", "sed", "awk", "tr", "cut", "tee", "grep", "egrep", "fgrep"]);
 const CREDENTIAL_SAMPLES = [".env", ".ENV", ".envrc", ".npmrc", ".env.local", ".env.production", ".env.development", ".env.test", ".env.staging"];
@@ -3256,22 +3249,101 @@ function topCredential(dir: string, starts: string[], fsr: RealPaths): string | 
 	return undefined;
 }
 
-/** Whether `prog args` prints no file content: a program of `XARGS_NO_READ`, `git add`, a search that lists or counts (`grep -l`, `rg -c`). */
-function namesOnly(prog: string, args: string[]): boolean {
-	const name = commandName(prog);
-	if (XARGS_NO_READ.has(name)) return true;
-	if (name === "git") return !GIT_PRINTS.has(args[subcommand(args, 0, GIT_VALUE_OPTS)] ?? "");
-	return /^(grep|egrep|fgrep|rgrep|ugrep|rg|ag|ack)$/.test(name) && args.some((a) => /^(--files-with(out)?-match(es)?|--count)$/.test(a) || /^-[A-Za-z]*[lLc]/.test(a));
+/**
+ * The command whose output segment `n` reads: the one before it, past the commands that pass on a subset of names (`sort`, `head`, a `grep` with no `-r`...) and past the suffixes of
+ * a command the gate adds to the segments (`pgrep node` has the segment `node` after it: `readerSuffixes`), which are no command of the pipe.
+ */
+function listProducer(segments: string[][], n: number): string[] {
+	const derived = (k: number) => k > 0 && segments[k].length < segments[k - 1].length && segments[k].every((w, i) => w === segments[k - 1][segments[k - 1].length - segments[k].length + i]);
+	const readsTree = (w: string[]) => /^-[^-]*[rR]|^--recursive/.test(w.slice(1).find((x) => x.startsWith("-")) ?? "");
+	let m = n - 1;
+	for (;;) {
+		while (derived(m)) m--;
+		if (m < 0 || !LIST_FILTERS.has(searchName(segments[m][commandIndex(segments[m])] ?? "")) || readsTree(segments[m].slice(commandIndex(segments[m])))) break;
+		m--;
+	}
+	return m >= 0 ? segments[m].slice(commandIndex(segments[m])) : [];
 }
-/** Whether `prog` prints file content or runs code that may (`XARGS_READERS`; a `git` that prints). */
-const feederReads = (prog: string, args: string[]): boolean => XARGS_READERS.has(commandName(prog)) || (commandName(prog) === "git" && !namesOnly(prog, args)) || ENV_INTERPRETERS.test(commandName(prog)) || STDIN_SHELLS.test(commandName(prog));
-/** The program an `xargs`, `parallel` or `rush` command (fed on stdin) runs, and its words; undefined for another command, and for `parallel ... ::: args` (the files are in the command: `feedsContentReader`). */
-function feederProgram(words: string[]): { prog: string; args: string[] } | undefined {
+
+/** A `-name`/`-iname` glob that cannot match a credential name (names compared in lower case, as `isCredentialName` reads them). */
+const globMissesCredentials = (glob: string) => !CREDENTIAL_SAMPLES.some((c) => fnmatch(glob.toLowerCase(), c.toLowerCase()));
+/** A `-path` glob matches a whole path, so only its literal end tells the name: that end is no end of a credential name (`./src/a.ts`, `*.ts`; not `./src/*`, `*src*`). */
+const pathGlobMissesCredentials = (glob: string) => {
+	const tail = glob.slice(Math.max(glob.lastIndexOf("*"), glob.lastIndexOf("?"), glob.lastIndexOf("]")) + 1).toLowerCase();
+	return !CREDENTIAL_SAMPLES.some((c) => c.toLowerCase().endsWith(tail)); // an empty tail ends every name: a glob that ends in a wildcard is never safe
+};
+
+/**
+ * Whether a list producer emits no file name that can be a credential (#91 direction, tight list): `docker ps -q`, `pgrep`, `lsof -t`, `ps -o pid=` (ids), `git ls-files` (never
+ * a git-ignored file), or `find` whose only tests are `-name`/`-iname`/`-path`/`-type` (at least one name test, every pattern missing the credential names). Nothing else.
+ */
+function producerNamesNoCredential(prod: string[]): boolean {
+	const name = searchName(prod[0] ?? "");
+	const rest = prod.slice(1);
+	if (name === "docker") return rest.length === 2 && rest[0] === "ps" && /^(-q|-aq|--quiet)$/.test(rest[1]);
+	if (name === "pgrep") return true;
+	if (name === "lsof") return /^-(t|ti)$/.test(rest[0] ?? "") && !rest.some((w) => /^-[A-Za-z]*F/.test(w));
+	if (name === "ps") {
+		const after = rest[0] === "-opid=" ? rest.slice(1) : rest[0] === "-o" && rest[1] === "pid=" ? rest.slice(2) : undefined;
+		return after !== undefined && !after.some((w) => /^-[A-Za-z]*[oOF]|^--(format|sort)/.test(w));
+	}
+	if (name === "git") return rest[0] === "ls-files" && rest.slice(1).every((w) => !w.startsWith("-") || /^(-z|-c|--cached|--full-name)$/.test(w));
+	if (name !== "find") return false;
+	let k = 0;
+	while (k < rest.length && !/^[-(!]/.test(rest[k])) k++; // the start paths
+	let named = false;
+	for (; k < rest.length; k++) {
+		const [test, value] = [rest[k], rest[k + 1]];
+		if (/^-print0?$/.test(test)) continue;
+		if (value === undefined) return false;
+		if (/^-(maxdepth|mindepth)$/.test(test) && /^\d+$/.test(value)) k++;
+		else if (test === "-type") k++;
+		else if ((test === "-name" || test === "-iname") && globMissesCredentials(value)) (named = true), k++;
+		else if (test === "-path" && pathGlobMissesCredentials(value)) (named = true), k++;
+		else return false;
+	}
+	return named;
+}
+
+/** Whether `prog args` takes file names and prints no file content (#91 direction, tight list): `kill`, `docker stop|rm|kill|restart`, `wc -l|-c|-w`, `grep` that lists or counts (no pattern from a file), `eslint`, `tsc`. */
+function programPrintsNoContent(prog: string, args: string[]): boolean {
+	const name = commandName(prog);
+	if (name === "kill") return true;
+	if (name === "docker") return /^(stop|rm|kill|restart)$/.test(args[0] ?? "");
+	if (name === "eslint" || name === "tsc") return !args.some((a) => a.startsWith("@")); // `tsc @.env`: a response file, its lines are printed as unknown options
+	const flags = args.filter((a) => a.startsWith("-") && a !== "-");
+	if (name === "wc") return flags.length > 0 && flags.every((a) => /^-[lcw]+$/.test(a)); // `--files0-from=.env` prints the lines
+	if (name !== "grep") return false;
+	// a short cluster has no `e`/`f` (a pattern or a pattern file hides in its value: `-el`, `-hf`); the long options are listed, as `--reg=` and `--fil=` are abbreviations
+	const ok = flags.every((a) => (a.startsWith("--") ? /^--(files-with-matches|files-without-match|count|ignore-case|fixed-strings|no-messages)$/.test(a) : !/[ef]/.test(a)));
+	return ok && flags.some((a) => (a.startsWith("--") ? /^--(files-with(out)?-match(es)?|count)$/.test(a) : /[lLc]/.test(a)));
+}
+
+/** Whether `xargs`/`parallel` (segment `n`) is fed by a producer that names no credential and runs a program that prints no content: nothing to check (#91 direction, the only exemption). */
+function feedsNamesOnly(segments: string[][], n: number): boolean {
+	const words = segments[n];
+	const feeder = feederProgram(words);
+	if (!feeder || feeder.unreadable) return false;
+	const at = words.indexOf(feeder.prog, commandIndex(words));
+	if ((at >= 0 ? words.slice(0, at) : words).some((w) => /^-[A-Za-z0-9]*a|^--arg/.test(w))) return false; // `-a FILE`: the names come from a file
+	return producerNamesNoCredential(listProducer(segments, n)) && programPrintsNoContent(feeder.prog, feeder.args);
+}
+/** Options `parallel` and `rush` take a value for, and flags they take none for: any other option may swallow the program (`--tagstring x cat`), so the command is unreadable. */
+const FEEDER_VALUE_OPTS = /^(-[jnNPSadICcLs]|--(jobs|colsep|arg-file|delimiter|max-args|sshlogin|results|joblog|workdir))$/;
+const FEEDER_FLAGS = /^(-[kXmxvtuqr0g]+|-[jnNPL]\d+|--(keep-order|null|dry-run|bar|progress|eta|tag|ungroup|group|quote|no-run-if-empty|will-cite|silent|verbose)|--(jobs|max-args|colsep|delimiter)=.*)$/;
+/** The program an `xargs`, `parallel` or `rush` command (fed on stdin) runs, and its words; undefined for another command, and for `parallel ... ::: args` (the files are in the command: `feedsContentReader`). `unreadable`: `::::` or an option it does not know (fail closed). */
+function feederProgram(words: string[]): { prog: string; args: string[]; unreadable?: true } | undefined {
 	const { index, wrappers } = walkWrappers(words);
 	if (wrappers.includes("xargs")) return { prog: words[index] ?? "", args: words.slice(index + 1) };
-	if (!/^(parallel|rush)$/.test(commandName(words[index] ?? "")) || words.some((w) => /^::::?\+?$/.test(w))) return undefined;
+	if (!/^(parallel|rush)$/.test(commandName(words[index] ?? ""))) return undefined;
+	if (words.some((w) => /^::::\+?$/.test(w))) return { prog: "", args: [], unreadable: true };
+	if (words.some((w) => /^:::\+?$/.test(w))) return undefined;
 	let i = index + 1;
-	while (i < words.length && (/^-/.test(words[i]) || /^\d+$/.test(words[i]))) i += /^(-[jnNPSadICcLsk]|--(jobs|colsep|arg-file|delimiter|max-args|sshlogin|results|joblog|workdir))$/.test(words[i]) ? 2 : 1;
+	while (i < words.length && (/^-/.test(words[i]) || /^\d+$/.test(words[i]))) {
+		if (FEEDER_VALUE_OPTS.test(words[i])) i += 2;
+		else if (FEEDER_FLAGS.test(words[i]) || /^\d+$/.test(words[i])) i++;
+		else return { prog: "", args: [], unreadable: true };
+	}
 	const [prog = "", ...first] = (words[i] ?? "").split(/\s+/);
 	return { prog, args: [...first, ...words.slice(i + 1)] };
 }
@@ -3286,17 +3358,14 @@ function feederProgram(words: string[]): { prog: string; args: string[] } | unde
 export function xargsFeedCredential(cwd: string, segments: string[][], n: number, fsr: RealPaths, budget = { left: WALK_ENTRIES }): string | undefined {
 	const words = segments[n];
 	const feeder = feederProgram(words);
-	if (!feeder || namesOnly(feeder.prog, feeder.args)) return undefined;
-	let m = n - 1;
-	const readsTree = (w: string[]) => /^-[^-]*[rR]|^--recursive/.test(w.slice(1).find((x) => x.startsWith("-")) ?? "");
-	while (m >= 0 && (LIST_FILTERS.has(searchName(segments[m][commandIndex(segments[m])] ?? "")) && !readsTree(segments[m].slice(commandIndex(segments[m]))))) m--;
-	const prod = m >= 0 ? segments[m].slice(commandIndex(segments[m])) : [];
+	if (!feeder) return undefined;
+	if (feeder.unreadable) return "unchecked"; // `parallel :::: -`, an option `parallel` does not know: the program cannot be read
+	if (feedsNamesOnly(segments, n) || XARGS_NO_READ.has(commandName(feeder.prog))) return undefined;
+	const prod = listProducer(segments, n);
 	const pname = searchName(prod[0] ?? "");
 	// `echo`/`printf` name only the files the command spells (the path scan reads them), but `-e`, a backslash or a `%` build names when the shell runs: those walk `.` (review C2a).
 	if (/^(echo|printf)$/.test(pname) && !prod.slice(1).some((w) => /[\\%]|^-[A-Za-z]*e/.test(w))) return undefined;
 	const rest = prod.slice(1);
-	if (NO_NAME_PRODUCERS.test(pname) || (pname === "lsof" && rest.some((w) => /^-[A-Za-z]*t/.test(w)))) return undefined; // the list holds ids, not file names
-	if (!feederReads(feeder.prog, feeder.args) && !XARGS_NAME_PRODUCERS.test(pname)) return undefined; // an unknown program reads a file only if the list can name one
 	let tree: string[][] = [["grep", "-r", "-e", "x", "--", "."]]; // read as `grep -r`
 	let top: string[] = []; // folders whose own entries are listed
 	if (pname === "find") {

@@ -98,8 +98,8 @@ const CORPUS = [
 	"find . -name '*.ts' -not -path './node_modules/*' | xargs prettier --check", "ls src | xargs mytool", "python3 -m venv env", "mkdir env", "go env", "concurrently 'npm:dev' 'tsc -w'", "nodemon -x 'npm test'", "yq '.a | .b' f.yml", "cd node_modules && ls", "cd src && grep -rn foo .",
 	"gzip -rc src", "pax -w src", "mytool -verbose .",
 	// #88 review: lists that name no file, programs that take names and not content, jq field names, PowerShell name filters
-	"docker ps -q | xargs docker stop", "pgrep node | xargs kill", "lsof -ti :3000 | xargs kill", "cat list.txt | xargs eslint", "find . -name node_modules -prune -o -name '*.ts' -print | xargs eslint", "git ls-files | xargs wc -l",
-	"find . -name '*.ts' | xargs grep -l foo", "find src -name '*.ts' | xargs wc -l", "rg -l foo | xargs sed -i 's/foo/bar/g'", "docker images -q | xargs docker rmi", "kubectl get pods -o name | xargs kubectl delete", "xargs eslint < list.txt",
+	"docker ps -q | xargs docker stop", "pgrep node | xargs kill", "lsof -ti :3000 | xargs kill", "git ls-files | xargs wc -l",
+	"find . -name '*.ts' | xargs grep -l foo", "find . -name '*.ts' | xargs eslint", "find src -name '*.ts' | xargs wc -l",
 	"jq '.env' package.json", "jq -r '.scripts.env' package.json", "jq 'has(\"env\")' package.json", "jq '.env.NODE_ENV' package.json", "pytest -rfEsx",
 ];
 /** #88 review: the same commands for PowerShell, in a repository that holds a git-ignored `.env` at its root as well. */
@@ -130,6 +130,16 @@ describe("regression corpus (#88 review): the lists, jq and PowerShell commands 
 			for (const role of [true, false]) {
 				for (const cwd of [d, real]) assert.equal(await verdict(command, cwd, role, "powershell"), undefined, `${role ? "crew" : "a person"} stopped: ${command}`);
 			}
+		});
+	}
+});
+
+/** #88 review round 2: these ran after round 1 and ask again, as on main (the tight list holds only the producers and programs of the ruling). */
+const ASKS_AS_ON_MAIN = ["cat list.txt | xargs eslint", "find . -name node_modules -prune -o -name '*.ts' -print | xargs eslint", "rg -l foo | xargs sed -i 's/foo/bar/g'", "docker images -q | xargs docker rmi", "kubectl get pods -o name | xargs kubectl delete", "xargs eslint < list.txt"];
+describe("regression corpus (#88 review round 2): lists outside the tight list ask beside a git-ignored .env, as on main", () => {
+	for (const command of ASKS_AS_ON_MAIN) {
+		test(command, async () => {
+			assert.notEqual(await verdict(command, real, true), undefined, `crew ran: ${command}`);
 		});
 	}
 });
