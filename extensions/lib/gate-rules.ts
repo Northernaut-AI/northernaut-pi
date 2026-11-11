@@ -4997,15 +4997,23 @@ function commandWordLists(command: string): { lists: string[][]; loose: boolean;
 		frontier = more.flatMap((m) => m.lists);
 		lists.push(...frontier);
 		anywhere.push(...more.flatMap((m) => m.anywhere));
+		// Launchers nested past the last level cannot be read: what is left matches at any position.
+		if (depth === 2) anywhere.push(...frontier);
+	}
+	// A package manager or launcher also runs a binary from `node_modules/.bin` (`yarn prisma ...`, `pnpm run x ...`, `corepack pnpm ...`): its words match at any position.
+	for (const words of lists) {
+		const { index } = walkWrappers(words);
+		if (PACKAGE_PROGRAMS.has(programKey(words[index] ?? ""))) anywhere.push(words.slice(index + 1));
 	}
 	return { lists, loose, anywhere };
 }
 
 const SCRIPT_PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PACKAGE_PROGRAMS = new Set(["npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "corepack"]);
 const SHELL_RUNNERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "source", "."]);
 /** Per package manager: the options that take a value, which of those name a folder or a workspace, and the ones that select more than one (or that cannot be resolved). */
 const PM_FLAGS: Record<string, { valued: string[]; dir: string[]; workspace: string[]; unresolved: string[] }> = {
-	npm: { valued: ["-w", "--workspace", "--prefix", "--cache", "--registry", "--userconfig", "--loglevel"], dir: ["--prefix"], workspace: ["-w", "--workspace"], unresolved: ["-ws", "--workspaces"] },
+	npm: { valued: ["-w", "--workspace", "--prefix", "-C", "--cache", "--registry", "--userconfig", "--loglevel"], dir: ["--prefix", "-C"], workspace: ["-w", "--workspace"], unresolved: ["-ws", "--ws", "--workspaces"] },
 	pnpm: { valued: ["-C", "--dir", "--filter", "-F", "--filter-prod", "--reporter", "--workspace-concurrency"], dir: ["-C", "--dir"], workspace: [], unresolved: ["--filter", "-F", "--filter-prod", "-r", "--recursive"] },
 	yarn: { valued: ["--cwd", "--cache-folder", "--registry"], dir: ["--cwd"], workspace: [], unresolved: [] },
 	bun: { valued: ["--cwd", "--filter", "-F"], dir: ["--cwd"], workspace: [], unresolved: ["--filter", "-F"] },
@@ -5061,6 +5069,8 @@ function scriptTexts(lists: string[][], cwd: string): { texts: string[]; unresol
 			const dirs: string[] = [];
 			const workspaces: string[] = [];
 			let script: string | undefined;
+			// npm reads its options from `npm_config_*` variables too (`npm_config_workspace=a npm run x`): cannot be resolved.
+			if (words.slice(0, words.indexOf(word)).some((w) => /^npm_config_[^=]*=/i.test(w))) unresolved = true;
 			for (let i = 0; i < args.length; i++) {
 				const a = args[i];
 				if (a === "--") break;

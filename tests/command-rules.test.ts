@@ -618,3 +618,25 @@ describe("round 2: parser minors", () => {
 		ok('{"v":1,"rows":[{"id":"a","do":"block","cmd":"v\\"v\\\\"}]}');
 	});
 });
+
+describe("round 3: a package manager or launcher part matches rows at any word position", () => {
+	const both = rules({ rows: [row("pm", "prisma migrate*", "block"), row("tf", "terraform apply*", "block")] });
+	test("the bin fallback of yarn, pnpm, bun and pnpx, and corepack", () => {
+		for (const c of [
+			"yarn prisma migrate reset", "pnpm prisma migrate reset", "yarn run prisma migrate reset", "pnpm run prisma migrate reset", "bun run prisma migrate reset", "bun prisma migrate reset", "bun x prisma migrate reset", "pnpx terraform apply",
+			"corepack pnpm prisma migrate reset", "corepack yarn dlx prisma migrate reset", "corepack pnpm dlx terraform apply", "env FOO=1 yarn prisma migrate reset", "timeout 5 pnpm prisma migrate reset", "ls && yarn terraform apply",
+		]) assert.equal(verdict(c, both).rule?.startsWith("row:"), true, c);
+		for (const c of ["npm test", "yarn install", "pnpm lint", "pnpm run lint", "bun run dev", "npx tsc", "corepack enable", "yarn prisma generate"]) assert.equal(verdict(c, both).rule?.startsWith("row:") ?? false, false, c);
+		for (const c of ["yarn prisma migrate reset", "pnpx terraform apply", "corepack pnpm prisma migrate reset"]) assert.equal(verdict(c, rules()).rule?.startsWith("row:") ?? false, false, `${c}: no row, no change`);
+	});
+	test("launchers nested past three levels match", () => {
+		for (const c of ["npx npx npx npx terraform apply", "npx -y npx -y npx -y npx -y terraform apply", "bunx bunx bunx bunx terraform apply", "npx npx npx npx npx npx npx prisma migrate reset"]) assert.equal(verdict(c, both).rule?.startsWith("row:"), true, c);
+		assert.equal(verdict("npx npx npx npx tsc", both).rule?.startsWith("row:") ?? false, false);
+	});
+	test("npm -C is --prefix, --ws is --workspaces, an npm_config_ assignment makes the selection unreadable", () => {
+		const tf = rules({ rows: [row("td", "terraform destroy", "block")] });
+		for (const c of ["npm -C packages/sub run deploy", "npm run deploy -C packages/sub", "npm run ok --ws", "npm run ok -C ../outside", "npm_config_workspace=sub-pkg npm run ok", "env npm_config_workspace=a npm run ok", "NPM_CONFIG_PREFIX=x npm run ok", "FOO=1 npm_config_x=1 npm run ok"]) assert.deepEqual(outcome(c, tf), ["refuse", "row:td"], c);
+		for (const c of ["npm -C packages/web run ok", "FOO=1 npm run ok", "npm run ok"]) assert.notEqual(outcome(c, tf)[1], "row:td", c);
+		for (const c of ["npm run ok --ws", "npm_config_workspace=a npm run ok"]) assert.notEqual(outcome(c, rules())[1], "row:td", `${c}: no row, no change`);
+	});
+});
