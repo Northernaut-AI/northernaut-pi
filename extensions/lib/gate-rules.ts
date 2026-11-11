@@ -3212,7 +3212,8 @@ export function tier2PathsAfterCds(cwd: string, segments: string[][], extra: Tie
 			return;
 		}
 		for (const dir of dirs) {
-			const rel = relative(cwd, dir);
+			// Both sides real: `dir` is (physicalTarget), and the session folder may be a short (8.3) or linked spelling of the same folder.
+			const rel = relative(fsr.real(cwd), dir);
 			if (!rel) continue;
 			const from = rel.startsWith("..") || isAbsolute(rel) ? dir : rel;
 			const moved = args.map((w) => {

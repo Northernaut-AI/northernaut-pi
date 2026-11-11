@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -239,6 +239,17 @@ describe("#88 review round 1: over-refusals run, in a clean repository and besid
 		for (const c of ["Get-ChildItem -Recurse -Filter *.ts | Select-String foo", "Get-ChildItem -Recurse -Include *.ts,*.tsx | Select-String foo", "gci -r -Filter:*.ts | sls foo"]) await runs(c, real, "powershell");
 		for (const c of ["Get-ChildItem -Recurse -Include *.ts,.env | Select-String foo", "Get-ChildItem -Recurse | Select-String foo"]) await crewStops(c, real, "powershell");
 		await stops("Get-ChildItem -Recurse -Filter .env* | Select-String foo", real, "powershell");
+	});
+});
+
+describe("a folder after cd, when the session folder is another spelling of the project (a link here; an 8.3 short name on Windows)", () => {
+	// A recursive read from a linked folder is checked by other rules (fail closed); the path words after `cd` are what this pins.
+	test("`cd src && cat a.ts` runs; `cd config && cat .e*` still stops", async () => {
+		const real = repo({ "src/a.ts": "x\n", "config/.env": "FAKE=1\n", ".gitignore": ".env\n" }, ["src/a.ts", ".gitignore"]);
+		const linked = join(base, `link-${Date.now()}`);
+		symlinkSync(real, linked, "dir");
+		await runs("cd src && cat a.ts", linked);
+		await stops("cd config && cat .e*", linked);
 	});
 });
 
