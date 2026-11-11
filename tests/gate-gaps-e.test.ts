@@ -227,3 +227,49 @@ describe("#88 review round 1: over-refusals run, in a clean repository and besid
 		await stops("Get-ChildItem -Recurse -Filter .env* | Select-String foo", real, "powershell");
 	});
 });
+
+describe("#88 review round 1: cheap bypasses in the new rules stop", () => {
+	const real = repo({ ...common, ".gitignore": "node_modules\n.env\n", "list.txt": "src/a.ts\n", ".env": "FAKE=1\n" }, ["src/a.ts", "src/b.ts", "package.json", ".gitignore", "list.txt"]);
+	const sub = repo({ ...common, "config/.env": "FAKE=1\n" });
+	const deep = repo({ ...common, "node_modules/pkg/index.js": "x\n", "node_modules/pkg/lib/sub/.env": "FAKE=1\n" });
+	const top = repo({ ...common, "node_modules/pkg/.env": "FAKE=1\n" });
+	test("git ls-files lists a tracked credential file: xargs of a reader over it stops, of wc does not", async () => {
+		for (const c of ["git ls-files | xargs cat", "git ls-files -z | xargs -0 cat"]) await stops(c, root);
+		await runs("git ls-files | xargs wc -l", root);
+	});
+	test("C3: parallel and rush read the list as xargs does", async () => {
+		for (const c of ["ls -a | parallel rev", "find . -maxdepth 1 | parallel fold", "ls -a | rush rev", "ls -a | parallel -j4 'cat {}'", "ls -a | rush -k 'rev {}'", "ls -a | parallel mytool"]) await stops(c, real);
+		for (const c of ["ls src | parallel rev", "git ls-files | parallel cat", "docker ps -q | parallel docker stop", "ls -a | parallel -j4 wc -l"]) await runs(c, real);
+		await stops("parallel cat ::: .e*", real); // the files are in the command: unchanged
+	});
+	test("C1: a short cluster of any length or case, or with an attached value, is recursive on a compressor or an unknown program; a named option is not", async () => {
+		for (const c of ["gzip -rcfkqv .", "gzip -rcvvvvvv . | gunzip", "pigz -rckfqv .", "bzip2 -rckfqv .", "xz -rckfqv .", "lz4 -rcfqmv .", "zstd -rcfqv .", "mytool -Rlnpq .", "gzip -rcfS.x .", "gzip -verbose .", "zstd -force -c ."]) await crewStops(c, real);
+		for (const c of ["gzip -rcfkqv src", "mytool -verbose .", "mytool -Force .", "mytool -classpath .", "pytest -rfEsx", "Write-Host a -ForegroundColor Red"]) await runs(c, real);
+		await runs("gzip -rcfkqv .", clean);
+	});
+	test("C4: a one-word --call value is code, and Tcl code that reads the environment is read", async () => {
+		for (const c of ["npx --call=env", "npx --call=printenv", "npx --call='printenv'", "npm exec --call=env", "npx --command=env", "expect -c 'puts [exec env]'", "expect -c 'puts [array get env]'", "expect -c 'puts $env(HOME)'", "expect -c 'puts [exec /usr/bin/env]'", "expect -c 'parray env'", "tclsh <<< 'puts [exec printenv]'"]) await stops(c, clean);
+		for (const c of ["npx --call=tsc", "npx --call='tsc --noEmit'", "expect -c 'spawn ls; expect eof'", "docker exec -it app ls"]) await runs(c, clean);
+	});
+	test("C7: a name or glob after cd is read from the folder cd leads to", async () => {
+		for (const c of ["cd config && cat .e*", "cd config && cat .e?v", "cd config; rev .[e]nv", "cd config && grep . .e*", "pushd config && cat .e*", "(cd config && cat .e*)", "cd - && cat .e*", "popd; cat .e?v", "sh -c \"cd config && cat .e*\""]) await stops(c, sub);
+		for (const c of ["cd config; gc .e*", "Set-Location config; Get-Content .e*"]) await stops(c, sub, "powershell");
+		await stops("cd node_modules/pkg && cat .e*", top);
+		await stops("cd node_modules && rev pkg/.e?v", top);
+		await stops("cd node_modules/pkg/lib/sub && cat .e*", deep);
+		for (const c of ["cd config && ls", "cd src && cat *.ts", "cd src && cat a.ts", "cd config && git status"]) await runs(c, sub);
+	});
+	test("C8, C9: a PowerShell listing that feeds a reader, and a folder packed through .NET, read the folder", async () => {
+		for (const c of ["gci -Depth:3 | sls FAKE", "gci -dep:3 | sls FAKE", "gci -Recurse:1 | sls FAKE"]) await crewStops(c, real, "powershell");
+		for (const c of ["gci | gc", "gci | sls .", "ls | gc", "dir | type", "Get-ChildItem | Get-Content", "Get-ChildItem -File | Select-String -Pattern '.'", "gci -Force | gc", "sls . (ls)", "sls . (gci -Force)", "gc (ls)", "gc (gci -File)",
+			"Get-Content (Get-ChildItem -Force -File)", "gc (gci).FullName", "gci | % FullName | gc", "gci | Compress-Archive -DestinationPath x.zip", "Get-ChildItem -Path . | Compress-Archive -DestinationPath x.zip", "[IO.Compression.ZipFile]::CreateFromDirectory('.', 'x.zip')"]) await stops(c, real, "powershell");
+		await stops("gci config | gc", sub, "powershell");
+		for (const c of ["gci | gc", "gci src | gc", "Get-ChildItem | Select-Object Name; gc README.md", "[IO.Compression.ZipFile]::CreateFromDirectory('src', 'x.zip')"]) await runs(c, clean, "powershell");
+		for (const c of ["gci src | gc", "Get-ChildItem | Select-Object Name; gc list.txt"]) await runs(c, real, "powershell");
+	});
+	test("I6: a search that starts deeper than a package's top level reads the credential file below it", async () => {
+		for (const c of ["grep -r FAKE node_modules/pkg/lib", "grep -r FAKE node_modules/pkg/lib/sub"]) await stops(c, deep);
+		await runs("grep -r FAKE node_modules/pkg", clean);
+		await runs("grep -r foo node_modules/pkg/lib", clean);
+	});
+});
