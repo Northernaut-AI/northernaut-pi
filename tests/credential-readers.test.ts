@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand, withNested } from "../extensions/lib/gate-rules.ts";
+import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand, readerSuffixes, withNested } from "../extensions/lib/gate-rules.ts";
 import { bareNativePath, sh } from "./sh.ts";
 
 /** A path as a git config value spells it: `/` for `\`, which git reads as an escape. */
@@ -2790,5 +2790,60 @@ describe("#73: a credential file a package ships in node_modules is refused for 
 		for (let i = 0; i < WALK_ENTRIES + 10; i++) writeFileSync(join(d, "node_modules", `f${i}`), "");
 		assert.ok(await crewRefused("grep -r FAKE .", d));
 		assert.ok(await ranNoCheck("grep -rn FAKE src", crew, d));
+	});
+});
+
+describe("#80: a program the gate does not know as a wrapper no longer hides a reader", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-80-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	const d = fixRepo(base, "r", { "src/a.ts": "FAKE\n", "package.json": "{}\n", ".env": "FAKE=1\n" }, ["src/a.ts", "package.json", ".env"]).d;
+	const WRAPPERS = ["chronic", "unbuffer", "setsid", "taskset -c 0", "chrt -f 1", "doas", "nsenter -t 1", "unshare -n", "ltrace", "valgrind", "firejail", "faketime '2020-01-01'", "fakeroot", "systemd-run --user --wait", "npx -y", "npm exec --",
+		"busybox", "docker run --rm img", "./run.sh", "/usr/bin/chronic", "timeout 5 chronic", "chronic setsid"];
+	test("each wrapper of the issue before a recursive reader or a history reader is refused for crew", async () => {
+		for (const w of WRAPPERS) for (const inner of ["rg --hidden FAKE", "git log -p", "git show HEAD", "grep -r FAKE .", "rg -uu FAKE"]) assert.ok(await crewRefused(`${w} ${inner}`, d), `${w} ${inner}`);
+	});
+	test("each is asked for a person when it names a credential file", async () => {
+		for (const w of WRAPPERS) for (const inner of ["cat .env", "head -n 1 .env", "grep FAKE .env", "tail .env"]) {
+			assert.ok(await asPerson(`${w} ${inner}`, d, undefined, ".env"), `${w} ${inner}`);
+			assert.ok(await crewRefused(`${w} ${inner}`, d, undefined, ".env"), `${w} ${inner}`);
+		}
+	});
+	test("a link to a credential file or to a process's environment is read through a wrapper too", { skip: process.platform === "win32" && "symlinks" }, async () => {
+		symlinkSync(".env", join(d, "lnk"));
+		symlinkSync("/proc/self/environ", join(d, "envlnk"));
+		try {
+			for (const w of ["chronic", "setsid", "npx -y", "docker run --rm img"]) for (const c of [`${w} cat lnk`, `${w} head -n 1 lnk`, `${w} cat envlnk`, `${w} grep FAKE envlnk`]) {
+				assert.ok(await crewRefused(c, d), c);
+				assert.ok(await asPerson(c, d), c);
+			}
+			for (const c of ["chronic cat src/a.ts", "setsid grep FAKE src/a.ts"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
+		} finally {
+			rmSync(join(d, "lnk"));
+			rmSync(join(d, "envlnk"));
+		}
+	});
+	test("xargs that feeds base64, tar, zip, jq or node is unchecked: refused for crew, asked for a person", async () => {
+		for (const c of ["ls -a | xargs base64", "ls | xargs tar cf x.tar", "ls | xargs zip x.zip", "ls | xargs jq .", "ls | xargs node -e 1", "ls | xargs unzip", "ls | xargs python3 -c 1", "ls | chronic xargs base64"]) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block, true, c);
+		}
+	});
+	test("readerSuffixes: the suffixes at readers, none for a reader, a shell, echo, npm test, make, docker ps", () => {
+		const s = (c: string) => readerSuffixes(shellWords(c)).map((w) => w.join(" "));
+		assert.deepEqual(s("chronic rg --hidden FAKE"), ["rg --hidden FAKE"]);
+		assert.deepEqual(s("npx -y rg --hidden FAKE"), ["rg --hidden FAKE"]);
+		assert.deepEqual(s("npm exec -- git log -p"), ["git log -p"]);
+		assert.deepEqual(s("setsid chrt -f 1 cat a"), ["cat a"]);
+		for (const c of ["rg git src", "cat rg", "echo cat .env", "bash -c 'ls'", "npm test", "npx tsc --noEmit", "make", "docker ps", "git status", "ls cat"]) assert.deepEqual(s(c), [], c);
+	});
+	test("npm test, npx tsc, make, docker ps and other tools still go to Jev; wrapped plain reads too", async () => {
+		for (const c of ["npm test", "npx tsc --noEmit", "make", "docker ps", "npm run build", "chronic ls", "setsid npm test", "faketime now date", "npx -y prettier --check src", "npm exec -- tsc --noEmit", "chronic rg FAKE src", "chronic git status"]) {
+			assert.deepEqual(await gateWith(c, crew, { rating: 0 }, d), { verdict: undefined, asked: [c] }, c);
+		}
+	});
+	test("an environment reader behind these wrappers is refused too", async () => {
+		for (const c of ["chronic env", "unbuffer printenv", "faketime now printenv", "systemd-run --wait env", "chronic bash <<<'ls'", "nsenter -t 1 compgen -e"]) assert.equal(readsEnvironment(c), true, c);
+		assert.equal(readsEnvironment("chronic ls"), false);
 	});
 });

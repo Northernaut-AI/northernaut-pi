@@ -2168,7 +2168,23 @@ function commandIndex(words: string[]): number {
 	return walkWrappers(words).index;
 }
 
-const CONTENT_READERS = new Set(["cat", "type", "head", "tail", "od", "hexdump", "xxd", "sort", "grep", "egrep", "fgrep", "rg", "ag", "ack", "wc", "git", "less", "more", "nl", "tac", "strings", "sed", "awk", "cut", "paste", "diff", "cmp", "bat"]);
+const CONTENT_READERS = new Set(["cat", "type", "head", "tail", "od", "hexdump", "xxd", "sort", "grep", "egrep", "fgrep", "rg", "ag", "ack", "wc", "git", "less", "more", "nl", "tac", "strings", "sed", "awk", "cut", "paste", "diff", "cmp", "bat", "jq", "base64", "tar", "zip", "unzip", "node", "python", "python3"]);
+
+/** Words where a command the gate checks starts, after a program it does not know (#80): a content reader, `find`, `xargs`, `parallel`. */
+const SUFFIX_STARTS = new Set([...CONTENT_READERS, "find", "xargs", "parallel"]);
+/** Command words that hide no reader behind them: those, and `echo cat` (printed), a shell or `eval` (`shellScripts` reads its code), `ls`, `cd`. */
+const NOT_WRAPPERS = new Set([...SUFFIX_STARTS, "ls", "dir", "pwd", "echo", "printf", "which", "where", "cd", "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "eval", "watch", "rush", "ssh"]);
+
+/**
+ * The commands a program the gate does not know may be running (#80): after a command word that is no reader, shell or known wrapper (`chronic`,
+ * `setsid`, `doas`, `faketime`, `npx -y`, `npm exec --`, `docker run x`...), each suffix of its words that starts at a reader or `xargs` or
+ * `parallel`. The credential checks run on these as on a command of their own; one that reads nothing changes nothing (`npm test`, `make`, `docker ps` have none).
+ */
+export function readerSuffixes(words: string[]): string[][] {
+	const ci = commandIndex(words);
+	if (ci >= words.length || NOT_WRAPPERS.has(commandName(words[ci]))) return [];
+	return words.slice(ci + 1).flatMap((w, k) => (SUFFIX_STARTS.has(commandName(w)) ? [words.slice(ci + 1 + k)] : []));
+}
 
 /**
  * Whether a simple command is `xargs` or `parallel` running a program that reads the files it is given (`ls -a | xargs grep FAKE`, `parallel rg
@@ -2371,7 +2387,7 @@ function shellScripts(words: string[]): string[] | undefined {
 export function withNested(segments: string[][], depth = 0, texts: string[] = []): string[][] | undefined {
 	const out: string[][] = [];
 	for (const words of segments) {
-		out.push(words);
+		out.push(words, ...readerSuffixes(words));
 		const scripts = shellScripts(words);
 		if (!scripts || (scripts.length && depth >= MAX_OUTBOUND_DEPTH)) return undefined;
 		for (const script of scripts) {
@@ -2823,7 +2839,7 @@ function gitReadsHistory(words: string[]): boolean {
 	return commandName(words[ci] ?? "") === "git" && (GIT_HISTORY.has(words[subcommand(words, ci + 1, GIT_VALUE_OPTS)]) || (shellScripts(words.slice(ci)) ?? ["?"]).length > 0);
 }
 /** Programs that run a later word as a command: every word after one counts as a program, whatever its options (`sudo -u x env`). */
-const ENV_WRAPPERS = new Set(["sudo", "exec", "command", "nohup", "xargs", "time", "nice", "timeout", "stdbuf", "busybox", "builtin", "doas", "chrt", "ionice", "taskset", "setsid", "flock", "watch", "strace", "ltrace", "eval", "coproc", "runuser", "su"]);
+const ENV_WRAPPERS = new Set(["sudo", "exec", "command", "nohup", "xargs", "time", "nice", "timeout", "stdbuf", "busybox", "builtin", "doas", "chrt", "ionice", "taskset", "setsid", "flock", "watch", "strace", "ltrace", "eval", "coproc", "runuser", "su", "chronic", "unbuffer", "nsenter", "unshare", "valgrind", "firejail", "faketime", "fakeroot", "systemd-run", "torsocks", "proxychains", "gdb"]);
 /** Longer commands are refused without being read (the reader's work grows with the command). */
 export const MAX_READ_CHARS = 20_000;
 /** Shell words after which a command starts. */
