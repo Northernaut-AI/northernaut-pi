@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -681,13 +681,27 @@ describe("a glob that may expand to an option, and git remote show (#95)", () =>
 	test("a folder that cannot be listed counts", () => {
 		assert.equal(isReadOnly("cat a.ts && cat ~nobody-here/*", clean, true), false);
 		assert.equal(isReadOnly("cat a.ts/*", clean, true), true, "a file is no folder: bash expands nothing");
-		symlinkSync("loop", join(clean, "loop"));
+		symlinkSync(process.platform === "win32" ? join(clean, "loop") : "loop", join(clean, "loop"), process.platform === "win32" ? "junction" : undefined); // a junction needs no admin right
 		assert.equal(globMayExpandToOption(clean, "cat loop/*", new RealPaths()), true, "a link loop cannot be listed");
 		mkdirSync(join(clean, "big"));
 		for (let i = 0; i < 5001; i++) writeFileSync(join(clean, "big", `f${i}`), "");
 		assert.equal(globMayExpandToOption(clean, "cat big/*/*/x", new RealPaths()), true, "too many matches to check");
 		rmSync(join(clean, "loop"));
 		rmSync(join(clean, "big"), { recursive: true });
+	});
+	test("a folder this user cannot list: bash expands nothing in it either", () => {
+		const locked = join(clean, "locked");
+		mkdirSync(locked);
+		writeFileSync(join(locked, "-f"), "");
+		chmodSync(locked, 0o000);
+		try {
+			// root reads any folder: then the dash name is seen and the part stops, which is also safe.
+			const canList = (() => { try { readdirSync(locked); return true; } catch { return false; } })();
+			assert.equal(isReadOnly("ls locked/*", clean, true), !canList);
+		} finally {
+			chmodSync(locked, 0o755);
+			rmSync(locked, { recursive: true });
+		}
 	});
 	test("a glob where the word's place gives it a role (jq's program, xxd's output, git's revision): not read-only even in a clean folder", () => {
 		for (const c of ["jq *", "jq -r *", "jq . *.json", "xxd *.ts", "git show *", "git diff *", "git log *"]) assert.equal(isReadOnly(c, clean, true, process.platform, undefined, true), false, c);

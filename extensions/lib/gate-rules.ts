@@ -138,7 +138,9 @@ export function globMayExpandToOption(cwd: string | undefined, part: string, fsr
 				try {
 					if (readdirSync(dir).some((n) => n.startsWith("-"))) return true;
 				} catch (e) {
-					if (!["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) return true; // a folder bash expands nothing in
+					// Not a folder, or one this user cannot list (Windows' `System Volume Information`, a locked `pagefile.sys`): bash expands
+					// nothing there either. Anything else (a link loop) counts.
+					if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EBUSY"].includes((e as NodeJS.ErrnoException).code ?? "")) return true;
 				}
 			}
 		}
