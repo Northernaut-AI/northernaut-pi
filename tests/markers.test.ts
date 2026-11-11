@@ -3,10 +3,9 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { after, afterEach, describe, test } from "node:test";
+import { after, afterEach, describe, test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import gate, { gateMarker, gateMarkerFailed } from "../extensions/permission-gate.ts";
-import sandboxBash from "../extensions/sandbox-bash.ts";
 import { GATE_MARKER, SANDBOX_MARKER, markOncePerSession, sandboxVerdict } from "../extensions/lib/markers.ts";
 import { GATE_RULES_SCHEMA } from "../extensions/lib/gate-rules.ts";
 import { GATE_BLOCK } from "./e2e/run-pi.ts";
@@ -84,13 +83,28 @@ describe("sandboxVerdict", () => {
 	});
 });
 
+/** sandbox-bash imports Pi's runtime, and the Windows job installs no packages (ADR 0005): skip there, as tool-paths.test.ts does. */
+async function sandboxBashOrSkip(t: TestContext): Promise<typeof import("../extensions/sandbox-bash.ts").default | undefined> {
+	try {
+		return (await import("../extensions/sandbox-bash.ts")).default;
+	} catch (e) {
+		if (process.env.CREW_E2E_REQUIRED === "1") throw e;
+		t.skip("Pi 1.5.2 is not installed (npm install --no-save, as ci.yml does)");
+		return undefined;
+	}
+}
+
 describe("sandbox-bash marker", () => {
-	test("without CREW_SANDBOX it registers nothing and sends nothing", () => {
+	test("without CREW_SANDBOX it registers nothing and sends nothing", async (t) => {
+		const sandboxBash = await sandboxBashOrSkip(t);
+		if (!sandboxBash) return;
 		const { pi, handlers, registered } = fakePi();
 		sandboxBash(pi);
 		assert.deepEqual([registered, [...handlers.keys()]], [[], []]);
 	});
-	test("with CREW_SANDBOX it registers bash and sends one marker with the container", () => {
+	test("with CREW_SANDBOX it registers bash and sends one marker with the container", async (t) => {
+		const sandboxBash = await sandboxBashOrSkip(t);
+		if (!sandboxBash) return;
 		process.env.CREW_SANDBOX = "crew-c1";
 		process.env.CREW_SANDBOX_ROOT = tmp;
 		const { pi, handlers, registered } = fakePi([["bash", fileURLToPath(new URL("../extensions/sandbox-bash.ts", import.meta.url))]]);
@@ -101,7 +115,9 @@ describe("sandbox-bash marker", () => {
 		assert.equal(message.details.active, true);
 		assert.equal(message.details.container, "crew-c1");
 	});
-	test("a foreign bash makes the marker say so; a tool list that throws is inactive, not silent", () => {
+	test("a foreign bash makes the marker say so; a tool list that throws is inactive, not silent", async (t) => {
+		const sandboxBash = await sandboxBashOrSkip(t);
+		if (!sandboxBash) return;
 		process.env.CREW_SANDBOX = "crew-c1";
 		process.env.CREW_SANDBOX_ROOT = tmp;
 		const foreign = fakePi([["bash", "/x/other.ts"]]);
