@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
+import { DEEP_WALK_ENTRIES } from "../extensions/lib/gate-rules.ts";
 import gate from "../extensions/permission-gate.ts";
 import { sh } from "./sh.ts";
 
@@ -141,7 +142,19 @@ describe("#88: quoted shell text, xargs and pax lists, option clusters, PowerShe
 	test("an environment reader in quoted text, in --opt=value, or as a later word of an unknown program is stopped; quoted text that reads nothing runs", async () => {
 		for (const c of ["npx --call='env | cat'", "tmux new -d 'env > o'", "sg grp 'env > o'", "expect -c 'spawn env'", "screen -dm 'env > o'", "concurrently 'env|cat'", "mytool 'env|cat'", "mytool --run='printenv | sort'", "dbus-run-session env", "xvfb-run printenv", "sg grp env", "tmux new -d env", "proot env",
 			"mytool 'set | cat'", "mytool 'export -p'", "mytool 'declare -x'", "mytool 'cat /proc/self/environ'", "mytool 'echo $(env)'"]) await stops(c, clean);
-		for (const c of ["tmux new -d 'npm run dev > dev.log 2>&1'", "npx -c 'tsc --noEmit && npm test'", "concurrently 'npm:dev' 'tsc -w'", "nodemon -x 'npm test'", "watch -n 5 'git status'", "xvfb-run -a 'npm test'", "psql -c 'select 1; select 2'", "yq '.a | .b' f.yml", "python3 -m venv env", "mkdir env"]) await runs(c, clean);
+		for (const c of ["tmux new -d 'npm run dev > dev.log 2>&1'", "npx -c 'tsc --noEmit && npm test'", "concurrently 'npm:dev' 'tsc -w'", "nodemon -x 'npm test'", "watch -n 5 'git status'", "xvfb-run -a 'npm test'", "psql -c 'select 1; select 2'", "yq '.a | .b' f.yml", "python3 -m venv env", "mkdir env",
+			"mytool 'set the timeout'", "git commit -m \"export the env list\"", "echo \"printenv is a command\""]) await runs(c, clean);
+	});
+	test("a deep package walk over its own budget is left out: no ask because of it; a deep file within the budget is still found", async () => {
+		const big = repo({ ...common, "node_modules/a/index.js": "x\n" });
+		for (let p = 0; p < 5; p++) {
+			const dir = join(big, "node_modules", `p${p}`, "sub");
+			mkdirSync(dir, { recursive: true });
+			for (let f = 0; f < 4500; f++) writeFileSync(join(dir, `f${f}`), "");
+		}
+		assert.ok(5 * 4500 > DEEP_WALK_ENTRIES);
+		for (const c of ["grep -r foo .", "rg -uu foo", "cp -r . out"]) await runs(c, big);
+		for (const c of ["grep -r FAKE .", "rg -uu FAKE"]) await stops(c, deep);
 	});
 	test("xargs gives the names it is fed to any program: a credential file in what the producer lists stops it", async () => {
 		for (const c of ["find . -maxdepth 1 -type f | xargs rev", "find . -maxdepth 1 -type f | xargs fold", "find . -maxdepth 1 -type f | xargs pr", "find . -maxdepth 1 -type f | xargs iconv -f utf-8", "find . -maxdepth 1 -type f | xargs -n1 basenc --base64", "find . | xargs expand",

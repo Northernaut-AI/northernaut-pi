@@ -961,20 +961,33 @@ function packagesAt(top: string, budget: { left: number }): string[] {
 	return rel.length === 1 ? [top] : [];
 }
 
+/** Entries the walk deeper than a package's top level may list, all packages together (#87): best effort, over it that part is not checked (ADR 0007 "Not covered"). */
+export const DEEP_WALK_ENTRIES = 20_000;
+
 /**
- * #73, #87: the first credential file (not a template) in one of `pkgs` at any depth (`node_modules/pkg/sub/.env`; the `.pnpm` store is a folder of packages, `.pnpm/x@1/node_modules/x/.env`), as a path
- * from `cwd`. A package that is a link has its top level read only: the real folder is walked where it stands. Throws over `budget`.
+ * #73, #87: the first credential file (not a template) in one of `pkgs`: at a package's top level (`node_modules/pkg/.env`; the `.pnpm` store is a folder of packages,
+ * `.pnpm/x@1/node_modules/x/.env`), within `budget`, over which it throws (fails closed); then below the top level (`node_modules/pkg/sub/.env`), within the
+ * smaller `deep` budget, over which the deep part is left unchecked. A path from `cwd`. A package that is a link has its top level read only: the real folder is walked where it stands.
  */
-function packageCredential(cwd: string, pkgs: string[], fsr: RealPaths, budget: { left: number }): string | undefined {
+function packageCredential(cwd: string, pkgs: string[], fsr: RealPaths, budget: { left: number }, deep: { left: number }): string | undefined {
+	const below: string[] = [];
 	for (const pkg of pkgs) {
-		const stack = [pkg];
-		const deep = !lstatSafe(pkg)?.isSymbolicLink();
-		for (let dir = stack.pop(); dir !== undefined; dir = stack.pop()) {
-			for (const f of listFolder(dir, budget)) {
-				if (f.isDirectory()) deep && stack.push(join(dir, f.name));
+		const walks = !lstatSafe(pkg)?.isSymbolicLink();
+		for (const f of listFolder(pkg, budget)) {
+			if (f.isDirectory()) walks && below.push(join(pkg, f.name));
+			else if (isCredentialName(f.name) && !isEnvTemplate(pkg, f.name, true)) return reportedName(cwd, join(pkg, f.name), fsr);
+		}
+	}
+	if (deep.left < 0) return undefined;
+	try {
+		for (let dir = below.pop(); dir !== undefined; dir = below.pop()) {
+			for (const f of listFolder(dir, deep)) {
+				if (f.isDirectory()) below.push(join(dir, f.name));
 				else if (isCredentialName(f.name) && !isEnvTemplate(dir, f.name, true)) return reportedName(cwd, join(dir, f.name), fsr);
 			}
 		}
+	} catch {
+		// over the deep budget: the part below the top level is not checked
 	}
 	return undefined;
 }
@@ -985,7 +998,7 @@ function packageCredential(cwd: string, pkgs: string[], fsr: RealPaths, budget: 
  * ignored files (`grep -r`, `ack`, `git grep --no-index`, `find -exec`, `rg -u`/`--no-ignore*`, `ag -u`), or reads hidden ones and the folder is not
  * git-ignored or git's ignore is not rg's (`rg --hidden`, `-.`, a positive glob, `ag --hidden`, `git grep --untracked`); plain `rg` and `ag` read no dotfile.
  * A start inside `node_modules` checks the package it names, or the packages of the scope it names (`packagesAt`, review I1). Not when
- * `--exclude-dir` or an rg glob names the folder at every depth. Over the walk budget, a hit (`unchecked`, fails closed).
+ * `--exclude-dir` or an rg glob names the folder at every depth. Over the walk budget, a hit (`unchecked`, fails closed); the check below a package's top level has a smaller budget (`DEEP_WALK_ENTRIES`) and, over it, is left out.
  */
 function packageCredentialRead(cwd: string, words: string[], fsr: RealPaths): string | undefined {
 	const reader = words.slice(commandIndex(words));
@@ -1010,17 +1023,18 @@ function packageCredentialRead(cwd: string, words: string[], fsr: RealPaths): st
 	if (walk && name === "git") hidden = !hasLong("git", raw, "--no-index") && !hasLong("git", raw, "--no-exclude-standard");
 	if (args?.opts.some(([n, v]) => n === "--exclude-dir" && fnmatch(v, "node_modules")) || rgGlob.some((g) => /^!(\*\*\/node_modules(\/\*\*)?|node_modules\/?)$/.test(g.glob))) return undefined;
 	const budget = { left: WALK_ENTRIES };
+	const deep = { left: DEEP_WALK_ENTRIES };
 	try {
 		for (const v of found.starts) {
 			for (const p of wordPaths(cwd, v, fsr)) {
 				const top = physicalTarget(cwd, p, fsr);
 				if (!fsr.entries(top)) continue;
-				const inside = packageCredential(cwd, packagesAt(top, budget), fsr, budget);
+				const inside = packageCredential(cwd, packagesAt(top, budget), fsr, budget, deep);
 				if (inside) return `${inside} (a credential file a package ships)`;
 				for (const nm of basename(top) === "node_modules" ? [top] : nodeModulesBelow(top, fsr, budget, hidden && name !== "git")) {
 					if (hidden && nodeModulesIgnored(nm, fsr, name !== "git")) continue;
 					const key = `${nm}\0packages`;
-					if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, [packageCredential(cwd, packagesIn(nm, budget), fsr, budget) ?? ""]);
+					if (!fsr.gitLists.has(key)) fsr.gitLists.set(key, [packageCredential(cwd, packagesIn(nm, budget), fsr, budget, deep) ?? ""]);
 					const hit = fsr.gitLists.get(key)?.[0];
 					if (hit) return `${hit} (a credential file a package ships)`;
 				}
@@ -3220,7 +3234,7 @@ function gitReadsHistory(words: string[]): boolean {
 	return commandName(words[ci] ?? "") === "git" && (GIT_HISTORY.has(words[subcommand(words, ci + 1, GIT_VALUE_OPTS)]) || (shellScripts(words.slice(ci)) ?? ["?"]).length > 0);
 }
 /** Programs that run a later word as a command: every word after one counts as a program, whatever its options (`sudo -u x env`). */
-const ENV_WRAPPERS = new Set(["sudo", "exec", "command", "nohup", "xargs", "time", "nice", "timeout", "stdbuf", "busybox", "builtin", "doas", "chrt", "ionice", "taskset", "setsid", "flock", "watch", "strace", "ltrace", "eval", "coproc", "runuser", "su", "chronic", "unbuffer", "nsenter", "unshare", "valgrind", "firejail", "faketime", "fakeroot", "systemd-run", "torsocks", "proxychains", "gdb"]);
+const ENV_WRAPPERS = new Set(["spawn", "sudo", "exec", "command", "nohup", "xargs", "time", "nice", "timeout", "stdbuf", "busybox", "builtin", "doas", "chrt", "ionice", "taskset", "setsid", "flock", "watch", "strace", "ltrace", "eval", "coproc", "runuser", "su", "chronic", "unbuffer", "nsenter", "unshare", "valgrind", "firejail", "faketime", "fakeroot", "systemd-run", "torsocks", "proxychains", "gdb"]);
 /** Longer commands are refused without being read (the reader's work grows with the command). */
 export const MAX_READ_CHARS = 20_000;
 /** Shell words after which a command starts. */
@@ -3342,7 +3356,7 @@ function envRunsCommand(args: string[]): boolean {
 }
 
 /** Whether one command line, as tokens, starts a program that reads the environment (`readsEnvironment`'s word rules). */
-function readsEnvironmentWords(tokens: ShellToken[]): boolean {
+function readsEnvironmentWords(tokens: ShellToken[], quoted = false): boolean {
 	let start = true; // a command may start at this word
 	let piped = false; // the command that starts here reads a pipe
 	let wrapped = false; // after a wrapper, every word of the simple command counts as a program
@@ -3385,7 +3399,7 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 			wrapped = true;
 			continue;
 		}
-		if (is("set") && (!next || !/^[-+]/.test(next))) return true;
+		if (is("set") && (!next || (!quoted && !/^[-+]/.test(next)))) return true; // quoted text is probably prose: only a bare `set` prints the variables
 		if (is(/^(export|declare|typeset)$/) && !(next && /^[A-Za-z_]\w*(=|$)/.test(next))) return true;
 		if (is("ps") && args.some((a) => /e/i.test(a))) return true;
 		if (is("jq") && args.some((a) => JQ_RUNS.test(a) || /^-[^-]*[fL]/.test(a))) return true; // its program reads the environment, or is a file or module the gate cannot read (#86)
@@ -3435,6 +3449,14 @@ export function powershellOpaque(code: string): boolean {
 const buildsEnvName = (c: string) => /['"]\s*\+\s*['"]|\[char\]|-join\b|\[string\]\s*::\s*(join|concat)/i.test(c) && /env/i.test(c.replace(/['"\s+,]/g, ""));
 
 /**
+ * #88, ruling: quoted text an unknown program may run as shell code (`stringScripts`) counts only for what it runs: a word in command position (`readsEnvironmentWords`), and a
+ * process's environment file anywhere (a bare `set` only: `set the timeout` sets parameters). `mytool 'set the timeout'` and `git commit -m "export the env list"` run; `tmux new -d 'env > o'` does not.
+ */
+function readsEnvironmentAsCode(text: string): boolean {
+	return readsEnvironmentFile(text) || printsCredentials(text) || scannedForms(text).some((form) => readsEnvironmentWords(lexShell(form), true));
+}
+
+/**
  * Whether a command reads the process environment (#41, crew #205): Jev's question is about damage only, so it rates printing a secret
  * as safe. A built name (`'e'+'nv'`) passes this check (crew ADR 0022 says why only a sandbox closes that). The words are read as the
  * shell reads them (`lexShell`), and count only where a command starts: at the line's start, after `|`, `|&`, `;`, `&&`, `||`, `&`, `(`, `{`, `then`, `do`, `else`, a newline, a backtick or `$(`,
@@ -3454,7 +3476,7 @@ const buildsEnvName = (c: string) => /['"]\s*\+\s*['"]|\[char\]|-join\b|\[string
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		return readsEnvironmentFile(command) || printsCredentials(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || (processSubstitutionScripts(form) ?? ["env"]).some(readsEnvironment) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment) || stringScripts(w).some((x) => readsEnvironment(x.text))) || POWERSHELL_CODE.test(patternsLeftOut(form))
+		return readsEnvironmentFile(command) || printsCredentials(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || (processSubstitutionScripts(form) ?? ["env"]).some(readsEnvironment) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment) || stringScripts(w).some((x) => readsEnvironmentAsCode(x.text))) || POWERSHELL_CODE.test(patternsLeftOut(form))
 			|| [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, ""), f.replace(/[`'"\\]/g, "")]).some((c) => /\benv:|\benvironment::/i.test(c) || buildsEnvName(c)
 			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env|Bun\s*\.\s*env|import\s*\.\s*meta\s*\.\s*env|expandenvironmentvariables|\.environmentvariables\b|\b(hkcu|hklm|hkey_current_user|hkey_local_machine)[:\\\/]+(.*[\\\/])?environment\b/i.test(c)
 			|| /\bENV\b/.test(c)));
