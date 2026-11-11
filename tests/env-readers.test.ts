@@ -11,7 +11,7 @@ const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
 const noProc = process.platform === "win32" && "no /proc on Windows";
 after(() => rmSync(proj, { recursive: true, force: true }));
 
-const ENV_READERS = ["env", "env FOO=1 node x.js", "/usr/bin/env", "printenv TYPESAFE_API_KEY", "printenv", "npm test && env", "set", "npm test; set", "declare -x", "declare -p", "typeset -x", "export -p", "export", "compgen -e", "cat /proc/self/environ", "cat /proc/1/environ",
+const ENV_READERS = ["env", "env FOO=1", "env -i", "env CI=1 env", "/usr/bin/env", "printenv TYPESAFE_API_KEY", "printenv", "npm test && env", "set", "npm test; set", "declare -x", "declare -p", "typeset -x", "export -p", "export", "compgen -e", "cat /proc/self/environ", "cat /proc/1/environ",
 	"node -p process.env", "node -p 'process.env.X'", "node -e \"console.log(process.env)\"", "python -c 'import os; print(os.environ)'", "python3 -c \"import os;print(os.getenv('K'))\"", "perl -e 'print %ENV'", "ruby -e 'p ENV[\"K\"]'", "e'nv'", "pr\\intenv", "C:\\bin\\env.exe",
 	// Fix round 2: a word anywhere, ps, a shell on stdin, jq, PowerShell, /proc globs.
 	"set > f", "set>f", "{ set; }", "(set)", "set | grep KEY", "set -o posix; set", "bash -c set", "bash -c \"set\"", "sh -c 'export'", "bash -c export", "bash -lc 'declare -px'", "zsh -c 'typeset -x'", "declare", "typeset", "cmd /c set", "bash -c 'compgen -v'",
@@ -28,7 +28,7 @@ const ENV_READERS = ["env", "env FOO=1 node x.js", "/usr/bin/env", "printenv TYP
 	"sudo -u x env", "timeout -s KILL 5 env", "exec -a x env", "chrt 1 env", "eval env", "eval 'echo; set'", "su -c env root", "setsid -f env", "watch -n 1 env", "nohup nice -n 5 printenv", "x | sudo -E sh", "$'set'", "2>&1 env", "2>/dev/null set", ">/dev/null env", "sh -c -e env", "echo `env`", "find . -exec env \\;", "env -0", "cmake -E environment", "Rscript -e 'Sys.getenv()'"];
 
 // The real Windows run's commands (Jev allowed them through crew's broker) and others that are no environment reader.
-const NOT_READERS = ["npm test", "node --test 2>&1 | tail -15", "node --test 2>&1 | tail -15 ; git status --short", "node --env-file=.env x.js", "set -e; npm test", "export FOO=1", "declare FOO=1", "cd venv && pytest", "git diff a...b", "cat environment.md", "echo $HOME", "echo `date`", "ps", "ps -p 1", "node x.js", "bash x.sh",
+const NOT_READERS = ["npm test", "env FOO=1 node x.js", "env CI=1 npm test", "env -u X npm test", "node --test 2>&1 | tail -15", "node --test 2>&1 | tail -15 ; git status --short", "node --env-file=.env x.js", "set -e; npm test", "export FOO=1", "declare FOO=1", "cd venv && pytest", "git diff a...b", "cat environment.md", "echo $HOME", "echo `date`", "ps", "ps -p 1", "node x.js", "bash x.sh",
 	// Round 3: a reader word that is no command is no reader.
 	"git commit -m \"Set the timeout\"", "npm test -- --grep \"env check\"", "cat README.md | grep -i set", "go env", "grep -rn env src", "echo set", "git log --grep=printenv", "cat x | node script.js", "timeout 60 npm test", "sudo -n true"];
 
@@ -85,17 +85,17 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 		}
 		assert.equal((await gateWith("env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env");
 	});
-	test("crew role: a true reader is refused even when granted; a wider reader such as `env VAR=x cmd` runs when granted or listed", async () => {
+	test("crew role: a true reader is refused even when granted; a wider reader such as `npm run env` runs when granted or listed", async () => {
 		for (const c of ["printenv", "printenv HOME", "env", "env -0", "set", "export", "export -p", "declare -x", "cat /proc/self/environ", "npm test && printenv"]) {
 			const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify([c]) });
 			assert.equal(verdict?.block, true, c);
 			assert.deepEqual(asked, [], c);
 		}
-		for (const c of ["env CI=1 npm test", "env NODE_ENV=test node --test", "npm run env"]) {
+		for (const c of ["npm run env"]) {
 			assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify([c]) }), { verdict: undefined, asked: [] }, `granted: ${c}`);
 		}
 		assert.deepEqual(await gateWith("npm run env", { CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["npm run env"]' }), { verdict: undefined, asked: [] });
-		assert.equal((await gateWith("env CI=1 npm test", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env CI=1 npm test", "not granted: still a reader");
+		assert.equal((await gateWith("npm run env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): npm run env", "not granted: still a reader");
 	});
 	test("crew's allow cases are no reader: they go to Jev as before", async () => {
 		for (const c of ['git commit -m "Set the timeout"', 'npm test -- --grep "env check"', "cat README.md | grep -i set", "node --test 2>&1 | tail -15"]) {

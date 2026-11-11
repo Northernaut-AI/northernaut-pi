@@ -91,6 +91,8 @@ const CORPUS = [
 	"npm exec -- tsc --noEmit", "npx -y prettier --check src", "chronic ls", "setsid npm test", "time npm test", "npx vitest run",
 	// #86: jq of a plain file is read-only, and `env VAR=x cmd` runs cmd
 	"jq . package.json", "cat package.json | jq .name", "jq -r .name package.json", "jq --arg a b .name package.json", "env CI=1 npm test", "env NODE_ENV=test npm run build", "env -u FOO npm test",
+	// #87: one-liners that name no credential file and read no environment, process substitution of plain commands, and recursive reads of a clean tree with a clean node_modules
+	"python3 -c 'print(1+1)'", "node -e 'console.log(1)'", "node -p '1+1'", "perl -e 'print 1'", "ruby -e 'puts 1'", "diff <(ls) <(ls src)", "cat <(echo hi)", "rclone ls .", "grep -rn foo .", "grep -r foo node_modules", "rg -uu foo", "cp -r src out",
 ];
 
 describe("regression corpus (#46): common commands in a normal repository pass the gate unasked", () => {

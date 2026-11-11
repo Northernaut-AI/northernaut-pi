@@ -231,12 +231,11 @@ describe("the credential walk skips node_modules and .git (#48)", () => {
 	for (let i = 0; i < 700; i++) mkdirSync(join(w, "node_modules", `p${i}`, "lib"), { recursive: true });
 	for (const f of [".git/objects/aa", "dist/x", "coverage/lcov", ".cache/y", "src/b"]) mkdirSync(join(w, f), { recursive: true });
 	for (const f of ["package.json", "src/a.ts", "src/b/c.ts"]) writeFileSync(join(w, f), "foo\n");
-	// Below a package's top level (`node_modules/p1/lib/.env`) is not read: a package's own `.env` is #73's rule.
-	for (const f of ["node_modules/p1/lib/.env", ".git/objects/aa/.npmrc"]) writeFileSync(join(w, f), "FAKE=1\n");
+	// A package's own `.env`, at any depth, is #73's and #87's rule: only `.git` is skipped here.
+	for (const f of [".git/objects/aa/.npmrc"]) writeFileSync(join(w, f), "FAKE=1\n");
 	test("crew role: `grep -r foo .` stays read-only (no Jev); a .env only below a skipped folder does not count", async () => {
 		assert.deepEqual(await gateWith("grep -r foo .", { CREW_ROLE: "worker" }, {}, w), { verdict: undefined, asked: [] });
 		assert.equal(recursiveCredentialRead(w, shellWords("grep -r foo ."), new RealPaths(500)), undefined);
-		assert.notEqual(recursiveCredentialRead(w, shellWords("grep -r foo node_modules"), new RealPaths(500)), undefined, "a start that names one is walked");
 	});
 	test("crew role: a .env at the root still counts", async () => {
 		writeFileSync(join(w, ".env"), "FAKE=1\n");
@@ -369,7 +368,6 @@ describe("in a git repository the credential search uses git's listings (#48 rev
 		writeFileSync(join(g, "src", `m${i}`, "a.ts"), "foo\n");
 	}
 	mkdirSync(join(g, "node_modules", "p", "lib"), { recursive: true });
-	writeFileSync(join(g, "node_modules", "p", "lib", ".env"), "FAKE=1\n"); // not at a package's top level: #73's rule does not read it
 	writeFileSync(join(g, ".gitignore"), "node_modules/\ndist/\n.env\n");
 	const reach = (c: string) => recursiveCredentialRead(g, shellWords(c), new RealPaths(500));
 	const withFile = (f: string, fn: () => void | Promise<void>) => async () => {
@@ -398,7 +396,12 @@ describe("in a git repository the credential search uses git's listings (#48 rev
 	}));
 	test("an ignored root .env counts for grep -r; node_modules is left out", withFile(".env", () => {
 		assert.equal(reach("grep -r KEY ."), ".env");
-		assert.equal(reach("grep -r KEY node_modules"), "node_modules/p/lib/.env", "a start that names it is searched");
+		writeFileSync(join(g, "node_modules", "p", "lib", ".env"), "FAKE=1\n");
+		try {
+			assert.equal(reach("grep -r KEY node_modules"), "node_modules/p/lib/.env", "a start that names it is searched");
+		} finally {
+			rmSync(join(g, "node_modules", "p", "lib", ".env"));
+		}
 		assert.equal(reach("rg KEY ."), undefined);
 	}));
 });
@@ -2745,8 +2748,8 @@ describe("#73: a credential file a package ships in node_modules is refused for 
 			for (const c of ["rg -uu FAKE", "grep -r FAKE ."]) assert.ok(await crewRefused(c, d), `${file}: ${c}`);
 		}
 	});
-	test("a clean node_modules keeps them running; a template, a deeper .env and a plain rg are not refused", async () => {
-		const d = fx({ "node_modules/pkg/.env.example": "F=\n", "node_modules/@scope/pkg/index.js": "x\n", "node_modules/pkg/lib/.env": "FAKE=1\n" });
+	test("a clean node_modules keeps them running; a template and a plain rg are not refused", async () => {
+		const d = fx({ "node_modules/pkg/.env.example": "F=\n", "node_modules/pkg/lib/.env.example": "F=\n", "node_modules/@scope/pkg/index.js": "x\n" });
 		for (const c of NO_IGNORE.filter((x) => !/\bfind\b/.test(x))) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
 		for (const c of ["rg FAKE", "rg -n FAKE src", "grep -rn FAKE src"]) assert.ok(await ranNoCheck(c, crew, d), c);
 		const dirty = fx({ "node_modules/pkg/.env": "FAKE=1\n" });
@@ -2957,7 +2960,7 @@ describe("security review round 1 of #73, #80 and #46: the exact commands of the
 	let n = 0;
 	const fx = (extra: Record<string, string>, track = [".gitignore", "package.json", "src/a.ts", "src/b.ts"], ignore?: string) => fixRepo(base, `r${n++}`, { ...common, ...(ignore ? { ".gitignore": ignore } : {}), ...extra }, track).d;
 	const pkg = fx({ "node_modules/pkg/index.js": "x\n", "node_modules/pkg/.env": "FAKE=1\n", "node_modules/@s/p/.env": "FAKE=2\n" });
-	const clean = fx({ "node_modules/pkg/.env.example": "F=\n", "node_modules/pkg/lib/.env": "FAKE=1\n", "node_modules/@s/p/index.js": "x\n" });
+	const clean = fx({ "node_modules/pkg/.env.example": "F=\n", "node_modules/pkg/lib/.env.example": "F=\n", "node_modules/@s/p/index.js": "x\n" });
 	const root = fx({ ".env": "FAKE=1\n" }, [".gitignore", "package.json", "src/a.ts", "src/b.ts", ".env"]);
 	/** Refused for crew with no Jev question and no grant (an environment reader a person may grant is refused after the grants, so a grant is not tried here). */
 	const refused = async (c: string, cwd = root, tool?: { toolName: string; input: Record<string, unknown> }) => {

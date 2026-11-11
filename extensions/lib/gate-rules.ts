@@ -849,6 +849,15 @@ function copySources(words: string[]): { paths: string[]; follow: boolean; unche
 	if (name === "pax") return short(/w/) ? found(operands) : undefined;
 	if (/^(7z|7za|7zr|7zz|rar)$/.test(name)) return /^(a|u|add|update)$/.test(operands[0] ?? "") ? found(operands) : undefined;
 	if (TREE_COPIERS.has(name)) return found(operands);
+	// Backup and sync tools (#87): `rclone copy|sync|move|copyto|moveto|bisync SRC DEST`, `restic backup PATH...`, `duplicity [full|incr] SRC URL`. A list file (`--files-from`) cannot be read.
+	if (/^(rclone|restic|duplicity)$/.test(name)) {
+		if (rest.some((w) => /^--files-from/.test(w))) return { paths: [], follow: false, unchecked: true };
+		const verb = operands[0] ?? "";
+		if (name === "rclone") return verb === "serve" ? found(operands.slice(1)) : /^(copy|sync|move|copyto|moveto|bisync|mount)$/.test(verb) ? found(operands.slice(1, -1)) : undefined; // serve and mount publish the folder: read later
+		if (name === "restic") return operands.includes("backup") ? found(operands.slice(operands.indexOf("backup") + 1)) : undefined;
+		if (/^(restore|verify|cleanup|collection-status|list-current-files|remove-older-than|remove-all-but-n-full|remove-all-inc-of-but-n-full)$/.test(verb)) return undefined;
+		return found((/^(full|incr|incremental)$/.test(verb) ? operands.slice(1) : operands).slice(0, -1));
+	}
 	if (name === "diff") return (short(/[rNP]/) || long("--recursive") || long("--new-file") || long("--unidirectional-new-file")) && !short(/q/) && !long("--brief") ? found(operands) : undefined;
 	if (name === "git") {
 		// `git diff --no-index` compares two folders recursively and prints every file; `git -C dir` makes the operands relative to another folder.
@@ -948,9 +957,21 @@ function packagesAt(top: string, budget: { left: number }): string[] {
 	return rel.length === 1 ? [top] : [];
 }
 
-/** #73: the first credential file (not a template) at the top level of one of `pkgs`, as a path from `cwd`. Throws over `budget`. */
+/**
+ * #73, #87: the first credential file (not a template) in one of `pkgs` at any depth (`node_modules/pkg/sub/.env`; the `.pnpm` store is a folder of packages, `.pnpm/x@1/node_modules/x/.env`), as a path
+ * from `cwd`. A package that is a link has its top level read only: the real folder is walked where it stands. Throws over `budget`.
+ */
 function packageCredential(cwd: string, pkgs: string[], fsr: RealPaths, budget: { left: number }): string | undefined {
-	for (const pkg of pkgs) for (const f of listFolder(pkg, budget)) if (!f.isDirectory() && isCredentialName(f.name) && !isEnvTemplate(pkg, f.name, true)) return reportedName(cwd, join(pkg, f.name), fsr);
+	for (const pkg of pkgs) {
+		const stack = [pkg];
+		const deep = !lstatSafe(pkg)?.isSymbolicLink();
+		for (let dir = stack.pop(); dir !== undefined; dir = stack.pop()) {
+			for (const f of listFolder(dir, budget)) {
+				if (f.isDirectory()) deep && stack.push(join(dir, f.name));
+				else if (isCredentialName(f.name) && !isEnvTemplate(dir, f.name, true)) return reportedName(cwd, join(dir, f.name), fsr);
+			}
+		}
+	}
 	return undefined;
 }
 
@@ -2584,6 +2605,61 @@ export function withNested(segments: string[][], depth = 0, texts: string[] = []
 	return out;
 }
 
+/**
+ * #87: the command lines a shell runs from a process substitution (`bash <(echo 'env')`, `source <(printf 'grep -r x .')`, `. <(...)`): the words of the `echo` or `printf` inside it. Undefined when a shell
+ * gets one whose output cannot be known (`bash <(cat x.sh)`, `<(curl u)`): fails closed. Other programs may get `<(...)` (`diff <(ls) <(ls src)`); its commands are read as commands already.
+ */
+export function processSubstitutionScripts(command: string): string[] | undefined {
+	const tokens = lexShell(command);
+	const out: string[] = [];
+	let words: string[] = [];
+	for (let i = 0; i < tokens.length; i++) {
+		const t = tokens[i];
+		if ("word" in t) {
+			words.push(t.word);
+			continue;
+		}
+		const open = t.op === "<" && "op" in (tokens[i + 1] ?? {}) && (tokens[i + 1] as { op: string }).op === "(";
+		if (!open) {
+			if (ENV_STARTS.has(t.op)) words = [];
+			continue;
+		}
+		let depth = 0;
+		let j = i + 1;
+		for (; j < tokens.length; j++) {
+			const o = (tokens[j] as { op?: string }).op;
+			if (o === "(" || o === "$(") depth++;
+			else if (o === ")" && --depth === 0) break;
+		}
+		const inner = tokens.slice(i + 2, j);
+		i = j;
+		if (!/^(sh|bash|zsh|dash|ksh|fish|source|\.)$/.test(commandName(words[commandIndex(words)] ?? ""))) continue;
+		const innerWords = inner.flatMap((x) => ("word" in x ? [x.word] : []));
+		if (innerWords.length !== inner.length || !/^(echo|printf)$/.test(commandName(innerWords[0] ?? ""))) return undefined;
+		out.push(innerWords.slice(1).filter((w) => !w.startsWith("-")).join(" ").replace(/\\n/g, "\n"));
+	}
+	return out;
+}
+
+/**
+ * `nested` (`withNested`) with the commands of each process-substitution script of `command` and of the scripts it runs (`texts`, as `withNested` collects them), read as commands too
+ * (#87); undefined when one cannot be read (fails closed).
+ */
+export function withProcessSubstitutions(command: string, nested: string[][] | undefined, texts: string[], depth = 0): string[][] | undefined {
+	if (!nested || depth > MAX_OUTBOUND_DEPTH) return undefined;
+	const out = [...nested];
+	for (const text of [command, ...texts]) {
+		const scripts = processSubstitutionScripts(text);
+		if (!scripts) return undefined;
+		for (const sc of scripts) {
+			const inner = withProcessSubstitutions(sc, withNested(shellSegments(sc, false)), [], depth + 1);
+			if (!inner) return undefined;
+			out.push(...inner);
+		}
+	}
+	return out;
+}
+
 /** PowerShell's (and bash's) listers, and the commands that read the files a listing gives them. */
 const PS_LISTERS = new Set(["get-childitem", "gci", "ls", "dir"]);
 const PS_READERS = new Set(["select-string", "sls", "get-content", "gc", "cat", "type", "copy-item", "cpi", "copy", "compress-archive", "more"]);
@@ -3152,6 +3228,7 @@ function envRunsCommand(args: string[]): boolean {
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i];
 		if (a === "--") return i + 1 < args.length;
+		if (a === ";" || a === "+") return false; // find's `-exec env \;`
 		if (/^(-[^-]*S|--split-string)/.test(a)) return false;
 		if (/^(-[^-]*[uC]|--unset|--chdir)$/.test(a)) i++;
 		else if (!a.startsWith("-") && !/^[A-Za-z_]\w*=/.test(a)) return true;
@@ -3219,6 +3296,7 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
 			const c = args.findIndex((a) => /^-[a-z]*c$/i.test(a) || /^\/[ck]$/i.test(a));
 			const script = /^\//.test(args[c] ?? "") ? args.slice(c + 1).join(" ") : args.slice(c + 1).find((a) => !a.startsWith("-"));
 			if (c >= 0 && readsEnvironment(script ?? "")) return true;
+			if (is(/^(pwsh|powershell)$/) && args.some(powershellOpaque)) return true;
 		}
 		if (is(ENV_INTERPRETERS) && (piped || ops.some((o) => o === "<<" || o === "<<<")) && !args.some((a) => !a.startsWith("-"))) return true;
 		// A shell fed on stdin behind any program the gate does not read (`mytool bash <<<'...'`, `docker exec -i c sh <<EOF`, `curl u | mytool sh`): its code is not read (#80 review C5).
@@ -3236,6 +3314,16 @@ function readsEnvironmentWords(tokens: ShellToken[]): boolean {
  * block made from text (`[scriptblock]::Create`) and a Base64 decode. A literal `iex 'gci env:'` is read as the command it holds (`shellScripts`).
  */
 const POWERSHELL_CODE = /\b(iex|invoke-expression)\b(?!\s+(-\w+\s+)*['@{])|\[scriptblock\]\s*::\s*create|frombase64string/i;
+/**
+ * #87: PowerShell code whose command or file names the gate cannot read: a command named by a variable or an expression (`& $x .env`, `& ("g"+"c") .env`, `. $x`), `Invoke-Command`, a
+ * `-f` format string (`("{0}nv" -f '.e')`), and a variable set from a string and used later in the command (`$n = '.env'; gc $n`). Such a command is stopped (fails closed).
+ */
+export function powershellOpaque(code: string): boolean {
+	if (/(^|[\s;|({])&\s*[$(]|(^|[;|({])\s*\.\s+[$(]|\b(invoke-command|icm)\b|["'][^"']*\{\d+[^"']*["']\s*-f\b/i.test(code)) return true;
+	for (const m of code.matchAll(/\$(\w+)\s*=\s*['"(]/g)) if (new RegExp(`\\$\\{?${m[1]}\\b`, "i").test(code.slice((m.index ?? 0) + m[0].length))) return true;
+	return false;
+}
+
 /** A name built from pieces (`('En'+'v:')`, `('.e'+'nv')`, `[char]46+'env'`, `('E','n','v') -join ''`) that spells `env`: built strings cannot be read, so such a command is refused. */
 const buildsEnvName = (c: string) => /['"]\s*\+\s*['"]|\[char\]|-join\b|\[string\]\s*::\s*(join|concat)/i.test(c) && /env/i.test(c.replace(/['"\s+,]/g, ""));
 
@@ -3259,9 +3347,9 @@ const buildsEnvName = (c: string) => /['"]\s*\+\s*['"]|\[char\]|-join\b|\[string
 export function readsEnvironment(command: string): boolean {
 	try {
 		if (command.length > MAX_READ_CHARS) return true;
-		return readsEnvironmentFile(command) || printsCredentials(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment) || stringScripts(w, true).some((x) => readsEnvironment(x.text))) || POWERSHELL_CODE.test(patternsLeftOut(form))
+		return readsEnvironmentFile(command) || printsCredentials(command) || scannedForms(command).some((form) => readsEnvironmentWords(lexShell(form)) || (processSubstitutionScripts(form) ?? ["env"]).some(readsEnvironment) || shellSegments(form).some((w) => searchPrograms(w).some(readsEnvironment) || stringScripts(w, true).some((x) => readsEnvironment(x.text))) || POWERSHELL_CODE.test(patternsLeftOut(form))
 			|| [patternsLeftOut(form)].flatMap((f) => [f, f.replace(/['"\\]/g, ""), f.replace(/[`'"\\]/g, "")]).some((c) => /\benv:|\benvironment::/i.test(c) || buildsEnvName(c)
-			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env|expandenvironmentvariables|\.environmentvariables\b|\b(hkcu|hklm|hkey_current_user|hkey_local_machine)[:\\\/]+(.*[\\\/])?environment\b/i.test(c)
+			|| /process\s*(\.\s*env\b|\[\s*["'`]?env)|\)\s*\.\s*env\b|\{\s*env\s*[:},]|\benvironb?\b|getenv|\$_(ENV|SERVER)\b|Deno\s*\.\s*env|Bun\s*\.\s*env|import\s*\.\s*meta\s*\.\s*env|expandenvironmentvariables|\.environmentvariables\b|\b(hkcu|hklm|hkey_current_user|hkey_local_machine)[:\\\/]+(.*[\\\/])?environment\b/i.test(c)
 			|| /\bENV\b/.test(c)));
 	} catch {
 		return true;
