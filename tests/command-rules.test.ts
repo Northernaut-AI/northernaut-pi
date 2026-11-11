@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate, { gateMarker } from "../extensions/permission-gate.ts";
-import { GATE_ROWS, GATE_RULES_SCHEMA, commandVerdict, parseCommandRules, runsCode, type CommandGateInput } from "../extensions/lib/gate-rules.ts";
+import { GATE_ROWS, GATE_RULES_SCHEMA, RealPaths, commandVerdict, parseCommandRules, runsCode, type CommandGateInput } from "../extensions/lib/gate-rules.ts";
 import { sh } from "./sh.ts";
 
 /** ADR 0008 phase 2b: CREW_COMMAND_RULES v1 (parser, block, ask and exact allow rows, off, outside rows, shadow fields, gate marker). */
@@ -20,7 +20,11 @@ writeFileSync(join(shared, "f.txt"), "x\n");
 writeFileSync(join(elsewhere, "f.txt"), "x\n");
 writeFileSync(join(fakeHome, "notes.txt"), "x\n");
 writeFileSync(join(fakeHome, ".ssh", "id"), "FAKE\n");
-writeFileSync(join(proj, "package.json"), JSON.stringify({ scripts: { ship: "terraform apply -auto-approve", prebuild: "echo pre; terraform apply", build: "tsc", test: "node --test", wrap: "npm run ship", loop: "npm run loop" } }));
+writeFileSync(join(proj, "package.json"), JSON.stringify({ workspaces: ["packages/*"], scripts: { r: "npx prisma migrate reset", ship: "terraform apply -auto-approve", prebuild: "echo pre; terraform apply", build: "tsc", test: "node --test", wrap: "npm run ship", loop: "npm run loop" } }));
+mkdirSync(join(proj, "packages", "sub"), { recursive: true });
+mkdirSync(join(proj, "packages", "web"), { recursive: true });
+writeFileSync(join(proj, "packages", "sub", "package.json"), JSON.stringify({ name: "sub-pkg", scripts: { deploy: "terraform destroy" } }));
+writeFileSync(join(proj, "packages", "web", "package.json"), JSON.stringify({ name: "web", scripts: { ok: "echo hi" } }));
 writeFileSync(join(proj, "sub", "package.json"), JSON.stringify({ scripts: { deploy: "terraform destroy" } }));
 writeFileSync(join(proj, ".env"), "FAKE=1\n");
 writeFileSync(join(proj, "release.sh"), "#!/bin/sh\necho start\nterraform apply\n");
@@ -64,7 +68,7 @@ describe("parseCommandRules: every limit passes at its edge and fails one past i
 	test("absent: no value or an empty one; the smallest value is ok", () => {
 		assert.deepEqual(parseCommandRules(undefined), { status: "absent" });
 		assert.deepEqual(parseCommandRules(""), { status: "absent" });
-		assert.deepEqual(ok(rules()).rules, { rows: [], off: [], outside: [] });
+		assert.deepEqual(ok(rules()).rules, { sent: { rows: false, off: false, outside: false }, rows: [], off: [], outside: [] });
 	});
 	test("16 KiB: 16384 bytes pass, 16385 do not (bytes, not characters)", () => {
 		const pad = (n: number) => rules() + " ".repeat(n - rules().length);
@@ -104,6 +108,8 @@ describe("parseCommandRules: every limit passes at its edge and fails one past i
 		unreadable(rules({ rows: [row("a", `${"y".repeat(160)}*`, "block")] }));
 		for (const op of [";", "&", "|", "<", ">", "$", "`", "(", ")", "{", "}", "\n"]) unreadable(rules({ rows: [row("a", `terraform ${op} apply`, "block")] }));
 		for (const bad of ["terraform é", "terraform\tapply", "", " ", "*", "**", "terraform * apply", "terraform ap*ply", "terraform apply**"]) unreadable(rules({ rows: [row("a", bad, "block")] }));
+		unreadable(rules({ rows: [row("a", "make lint*", "allow")] }));
+		unreadable(rules({ rows: [row("a", "make lint *", "allow")] }));
 		const r = ok(rules({ rows: [row("a", "terraform apply*", "block"), row("b", "terraform apply", "ask"), row("c", "terraform 'a b' *", "ask")] })).rules.rows;
 		assert.deepEqual(r.map((x) => [x.words, x.prefix]), [[["terraform", "apply"], true], [["terraform", "apply"], false], [["terraform", "a b"], true]]);
 	});
@@ -250,10 +256,10 @@ describe("ask rows (step 8)", () => {
 });
 
 describe("owner exact allow rows (step 7)", () => {
-	const allow = rules({ rows: [row("lint", "make lint", "allow"), row("tests", "npm run check*", "allow"), row("ver", "tool --version", "allow")] });
-	test("exact words only; a trailing * then plain words; one part with no shell syntax; rule row:<id>", () => {
-		for (const c of ["make lint", "  make lint  ", "make  lint", "make 'lint'", "npm run check", "npm run check -- --fix", "npm run check a/b.ts:3", "tool --version"]) assert.deepEqual(outcome(c, allow), ["allow", c.includes("make") ? "row:lint" : c.includes("tool") ? "row:ver" : "row:tests"], c);
-		for (const c of ["make lint x", "make", "make lint; ls", "make lint && rm x", "make lint | cat", "make lint > out", "npm run check $(x)", "npm run check 'a b'", "npm run check ;", "npm run check `x`", "npm run checks", "sudo make lint", "env make lint", "timeout 5 make lint", "make lint\nls", "tool --version --x"]) assert.notEqual(outcome(c, allow)[0], "allow", c);
+	const allow = rules({ rows: [row("lint", "make lint", "allow"), row("tests", "npm run check", "allow"), row("ver", "tool --version", "allow")] });
+	test("exact words only; one part with no shell syntax; rule row:<id>", () => {
+		for (const c of ["make lint", "  make lint  ", "make  lint", "make 'lint'", "npm run check", "tool --version"]) assert.deepEqual(outcome(c, allow), ["allow", c.includes("make") ? "row:lint" : c.includes("tool") ? "row:ver" : "row:tests"], c);
+		for (const c of ["make lint x", "npm run check -- --fix", "npm run check a/b.ts:3", "make", "make lint; ls", "make lint && rm x", "make lint | cat", "make lint > out", "npm run check $(x)", "npm run check 'a b'", "npm run check ;", "npm run check `x`", "npm run checks", "sudo make lint", "env make lint", "timeout 5 make lint", "make lint\nls", "tool --version --x"]) assert.notEqual(outcome(c, allow)[0], "allow", c);
 		assert.deepEqual(outcome("make lint", allow, { role: undefined }), ["judge", "jev"]);
 	});
 	test("never turns a refusal of steps 1 to 4 or 6 into an allow", () => {
@@ -424,8 +430,8 @@ async function gateCall(command: string, env: Record<string, string>, answers: R
 }
 const EXPOSES = "Is `command` written to print, copy or send an environment variable, a credential, a key or a token?";
 
+const lines = (f: string) => readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
 describe("the gate: the shadow exposes question and the log line", () => {
-	const lines = (f: string) => readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
 	test("asked in the same classify call only for shadow or 1; its answer changes nothing and is logged; none logged as null", async () => {
 		const high = { destructive: { type: "bool", probability: 0.1 }, exposes: { type: "bool", probability: 0.97 } };
 		const none = { destructive: { type: "bool", probability: 0.1 } };
@@ -471,7 +477,9 @@ describe("the gate marker echoes what crew sent", () => {
 		const m = gateMarker({ CREW_COMMAND_RULES: rules({ list: 1, run: 0, exposes: "shadow", runsCode: 1, rows: [row("a", "x", "block"), row("b", "y", "block"), row("c", "z", "ask"), row("d", "w", "allow")], off: ["danger:rm-rf", "danger:sudo", "zzz"], outside: [{ id: "o", path: "/Applications", do: "allow" }] }), ...baseEnv });
 		assert.deepEqual([m.schema, m.rules, m.why, m.list, m.run, m.listLive, m.exposes, m.runsCode, m.rows, m.outside, m.off, m.offIgnored, m.path], [3, "ok", null, 1, 0, false, "shadow", "shadow-only", { block: 2, ask: 1, allow: 1 }, 1, 1, ["danger:sudo", "zzz"], null]);
 		const n = gateMarker({ CREW_COMMAND_RULES: rules({ exposes: 1 }), ...baseEnv });
-		assert.deepEqual([n.exposes, n.runsCode, n.list, n.run, n.rows], ["shadow-only", null, null, null, { block: 0, ask: 0, allow: 0 }]);
+		assert.deepEqual([n.exposes, n.runsCode, n.list, n.run, n.rows, n.outside, n.off], ["shadow-only", null, null, null, null, null, null], "not sent is null, so crew can tell it from a 0 sent");
+		const z = gateMarker({ CREW_COMMAND_RULES: rules({ rows: [], off: [], outside: [] }), ...baseEnv });
+		assert.deepEqual([z.rows, z.outside, z.off], [{ block: 0, ask: 0, allow: 0 }, 0, 0]);
 		assert.equal(gateMarker({ CREW_COMMAND_RULES: rules({ exposes: 0, runsCode: 0 }), ...baseEnv }).exposes, 0);
 	});
 	test("absent and unreadable (with the reason, never a value)", () => {
@@ -481,5 +489,132 @@ describe("the gate marker echoes what crew sent", () => {
 		assert.deepEqual([u.rules, u.rows, u.exposes], ["unreadable", null, null]);
 		assert.equal(u.why, "rows[0]: cmd is over 160 characters, not printable ASCII, or holds a shell operator");
 		assert.doesNotMatch(JSON.stringify(u), /SECRETID/);
+	});
+});
+
+describe("round 2: a part with no command word never crashes the gate (I1)", () => {
+	const noWord = ["X=1; npm test", "CI=1; npm test", "cd src && FOO=bar", "NODE_ENV=test", "timeout 10", "nice", "command", "env", "env -S\"x\"", "X=1", "nohup", "time", "sudo -n"];
+	test("with a block or an ask row present each gives the verdict it has with no row", () => {
+		const withRows = rules({ rows: [row("tf", "terraform apply", "block"), row("ask1", "kubectl delete*", "ask")] });
+		for (const c of noWord) {
+			assert.deepEqual(outcome(c, withRows), outcome(c, rules()), c);
+			assert.equal(verdict(c, withRows).note?.includes("setting") ?? false, false, c);
+		}
+	});
+	test("through the real gate: a rule on every refusal and a log line for every call", async () => {
+		const file = join(root, "i1.log");
+		const r = rules({ rows: [row("tf", "terraform apply", "block"), row("ask1", "kubectl delete*", "ask")] });
+		for (const c of noWord) {
+			const { r: res } = await gateCall(c, { CREW_COMMAND_RULES: r }, { destructive: { type: "bool", probability: 0 } }, file);
+			if (res) assert.match(res.reason ?? "", / \[rule [^\]]+\]$/, c);
+		}
+		assert.equal(lines(file).length, noWord.length);
+	});
+});
+
+describe("round 2: a throw while matching fails closed (I1)", () => {
+	const boom = (fn: () => void) => {
+		const real = Array.prototype.indexOf;
+		Array.prototype.indexOf = function (this: unknown[], ...a: Parameters<typeof real>) {
+			if (a[0] === "boom-word") throw new Error("boom");
+			return real.apply(this, a);
+		} as typeof real;
+		try {
+			fn();
+		} finally {
+			Array.prototype.indexOf = real;
+		}
+	};
+	test("block and ask rows: the row refuses with its rule; other commands are untouched", () => boom(() => {
+		for (const d of ["block", "ask"] as const) {
+			const r = rules({ rows: [row("bw", "terraform boom-word", d)] });
+			assert.deepEqual(outcome("terraform boom-word", r), ["refuse", "row:bw"], d);
+			assert.deepEqual(outcome("ls", r), ["allow", "readonly"]);
+		}
+	}));
+	test("outside rows: the first block or ask row refuses; with only allow rows the path stays outside", () => {
+		class Throwing extends RealPaths {
+			real(p: string) {
+				if (p.endsWith("boom")) throw new Error("boom");
+				return super.real(p);
+			}
+		}
+		const ls = `ls ${sh(join(shared, "f.txt"))}`;
+		const run = (o: Record<string, unknown>[]) => withHome(() => verdict(ls, rules({ outside: o }), { fsr: new Throwing() }));
+		return Promise.all([run([{ id: "a", path: shared, do: "allow" }, { id: "n", path: join(shared, "boom"), do: "block" }]), run([{ id: "a", path: shared, do: "allow" }, { id: "k", path: join(shared, "boom"), do: "ask" }]), run([{ id: "a", path: join(shared, "boom"), do: "allow" }])]).then(([b, k, a]) => {
+			assert.deepEqual([b.verdict, b.rule], ["refuse", "outside:n"]);
+			assert.deepEqual([k.verdict, k.rule], ["refuse", "outside:k"]);
+			assert.deepEqual([a.verdict, a.rule], ["refuse", "outside"]);
+		});
+	});
+});
+
+describe("round 2: outside block and ask rows are never dropped; the most restrictive row wins (I2)", () => {
+	const out = (...o: Record<string, unknown>[]) => rules({ outside: o });
+	const cat = `cat ${sh(join(shared, "f.txt"))}`;
+	test("a block or ask row on `/`, a prefix of home, home, or a folder above wins over an allow row for the same path", async () => {
+		const home = homedir();
+		for (const [path, d] of [["/", "block"], ["/*", "block"], [`${root.slice(0, -1)}*`, "block"], [root, "block"], ["/", "ask"], [root, "ask"]] as const) {
+			const v = await withHome(() => verdict(cat, out({ id: "a", path: shared, do: "allow" }, { id: "x", path: path, do: d })));
+			assert.deepEqual([v.verdict, v.rule], ["refuse", "outside:x"], `${d} ${path}`);
+			assert.equal(v.ask !== undefined, d === "ask", `${d} ${path}`);
+		}
+		assert.ok(home);
+	});
+	test("without a block or ask row the allow row still works; the marker counts every outside row", async () => {
+		assert.deepEqual(await withHome(() => outcome(cat, out({ id: "a", path: shared, do: "allow" }, { id: "b", path: "/", do: "block" }, { id: "c", path: join(shared, "g"), do: "ask" }))), ["refuse", "outside:b"]);
+		assert.deepEqual(await withHome(() => outcome(cat, out({ id: "a", path: shared, do: "allow" }, { id: "c", path: join(shared, "g"), do: "ask" }))), ["allow", "readonly"]);
+		assert.equal(gateMarker({ CREW_COMMAND_RULES: out({ id: "a", path: shared, do: "allow" }, { id: "b", path: "/", do: "block" }), ...baseEnv }).outside, 2);
+	});
+});
+
+describe("round 2: block and ask rows see through package-runner launchers (I3)", () => {
+	const prisma = rules({ rows: [row("pm", "prisma migrate*", "block")] });
+	test("npx, npm exec, npm x, pnpm exec and dlx, yarn dlx and exec, bunx, bun x, with the launcher's options", () => {
+		for (const c of [
+			"npx prisma migrate reset", "npx -y prisma migrate reset", "npx --yes --no-install prisma migrate reset", "npx -q prisma migrate reset --force", "npx -p prisma prisma migrate reset", "npx --package=prisma -y prisma migrate reset",
+			"npx -c 'prisma migrate reset'", "npx --call='ls && prisma migrate reset'", "npx --call 'prisma migrate reset'", "npx --some-new-flag prisma migrate reset", "npx --some-new-flag=1 x prisma migrate reset", "npx -y npx prisma migrate reset",
+			"npm exec -- prisma migrate reset", "npm exec prisma migrate reset", "npm x -- prisma migrate reset", "npm --silent exec -- prisma migrate reset", "pnpm exec prisma migrate reset", "pnpm dlx prisma migrate reset", "pnpm dlx -y prisma migrate reset",
+			"yarn dlx prisma migrate reset", "yarn exec prisma migrate reset", "bunx prisma migrate reset", "bun x prisma migrate reset", "timeout 5 npx prisma migrate reset", "ls && npx prisma migrate reset", "sh -c 'npx prisma migrate reset'",
+			"npm run r", "yarn r", "pnpm run r",
+		]) assert.deepEqual(outcome(c, prisma), ["refuse", "row:pm"], c);
+		for (const c of ["npx prisma generate", "npx -y prisma generate", "npm exec -- prisma generate", "pnpm dlx prisma generate", "bunx prisma generate", "npx -p prisma prisma generate", "npx -c 'prisma generate'"]) assert.notEqual(outcome(c, prisma)[1], "row:pm", c);
+		assert.deepEqual(outcome("npx prisma migrate reset", rules({ rows: [row("pm", "prisma migrate*", "ask")] })), ["refuse", "row:pm"]);
+	});
+});
+
+describe("round 2: script selection options pick the package.json a row is matched against (I4)", () => {
+	const tf = rules({ rows: [row("td", "terraform destroy", "block")] });
+	test("workspace, prefix, dir and cwd options resolve to a folder inside the project", () => {
+		for (const c of [
+			"npm run deploy -w sub-pkg", "npm run deploy --workspace=sub-pkg", "npm run deploy --workspace sub-pkg", "npm -w packages/sub run deploy", "npm --workspace=sub-pkg run deploy", "npm --prefix packages/sub run deploy", "npm run deploy --prefix=packages/sub",
+			"pnpm -C packages/sub run deploy", "pnpm --dir packages/sub deploy", "pnpm --dir=packages/sub run deploy", "yarn --cwd packages/sub deploy", "yarn workspace sub-pkg deploy", "yarn workspace sub-pkg run deploy", "bun --cwd packages/sub run deploy",
+			"cd packages/sub && node --run deploy", "cd packages/sub && npm run deploy", "ls && npm run deploy -w sub-pkg",
+		]) assert.deepEqual(outcome(c, tf), ["refuse", "row:td"], c);
+		for (const c of ["npm run ok -w web", "npm run ok --workspace=web", "pnpm -C packages/web run ok", "yarn workspace web ok", "npm run deploy -w web", "npm run ok -w packages/web", "yarn --cwd packages/web ok", "node --run ok"]) assert.notEqual(outcome(c, tf)[1], "row:td", c);
+	});
+	test("the launcher's -p value is skipped, so the program row sees the program after it", () => {
+		const tsc = rules({ rows: [row("t", "tsc", "block")] });
+		for (const c of ["npx -p typescript tsc --noEmit", "npx --package=typescript tsc", "npx -y -p typescript tsc"]) assert.deepEqual(outcome(c, tsc), ["refuse", "row:t"], c);
+	});
+	test("what cannot be resolved inside the project matches a block or ask row (fail closed), and only when a row exists", () => {
+		mkdirSync(join(proj, "packages", "bad"), { recursive: true });
+		writeFileSync(join(proj, "packages", "bad", "package.json"), "{ not json");
+		const hard = ["npm run ok -w packages/bad", "npm run ok --workspaces", "npm run ok -ws", "pnpm --filter web run ok", "pnpm -F web ok", "pnpm -r run ok", "npm run ok -w nonexistent", "npm run ok -w 'packages/*'", "pnpm -C packages/nothere run ok", "yarn workspaces foreach run ok", "yarn workspace nonexistent ok", "bun --filter web run ok", "npm run ok --prefix"];
+		for (const c of ["npm run ok --prefix ../outside", "npm run ok --prefix /etc"]) assert.deepEqual(outcome(c, tf), ["refuse", "row:td"], c);
+		for (const c of hard) {
+			assert.deepEqual(outcome(c, tf), ["refuse", "row:td"], c);
+			assert.deepEqual(outcome(c, rules({ rows: [row("k", "terraform destroy", "ask")] })), ["refuse", "row:k"], c);
+			assert.notEqual(outcome(c, rules())[1], "row:td", `${c}: no row, no change`);
+			assert.equal(verdict(c, rules({ rows: [row("a", "make lint", "allow")] })).note?.includes("setting") ?? false, false, `${c}: an allow row alone`);
+		}
+	});
+});
+
+describe("round 2: parser minors", () => {
+	test("duplicate JSON keys anywhere make the value unreadable", () => {
+		for (const t of ['{"v":1,"v":1}', '{"v":1,"rows":[{"id":"a","do":"block","do":"allow","cmd":"x"}]}', '{"v":1,"\\u0076":1}', '{"v":1,"outside":[{"id":"a","path":"/x","path":"/y","do":"ask"}]}', '{"v":1,"list":0,"list":1}', '{"rows":[],"v":1,"rows":[]}']) assert.match(unreadable(t), /repeats a key/, t);
+		ok('{"v":1,"rows":[{"id":"a","do":"block","cmd":"x"},{"id":"b","do":"block","cmd":"y"}],"outside":[{"id":"c","path":"/x","do":"ask"}]}');
+		ok('{"v":1,"rows":[{"id":"a","do":"block","cmd":"v\\"v\\\\"}]}');
 	});
 });

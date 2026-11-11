@@ -146,9 +146,9 @@ export function gateMarker(env: NodeJS.ProcessEnv) {
 		listLive: false,
 		exposes: shadowOnly(r?.exposes),
 		runsCode: shadowOnly(r?.runsCode),
-		rows: r ? { block: count("block"), ask: count("ask"), allow: count("allow") } : null,
-		outside: r ? r.outside.length : null,
-		off: r ? r.off.length : null,
+		rows: r?.sent.rows ? { block: count("block"), ask: count("ask"), allow: count("allow") } : null,
+		outside: r?.sent.outside ? r.outside.length : null,
+		off: r?.sent.off ? r.off.length : null,
 		path: null,
 		offIgnored: read.status === "ok" ? read.offIgnored : ([] as string[]),
 		vars: {

@@ -4664,7 +4664,7 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	const danger = isDangerous(command) ? dangerRule(command, rules?.off) : undefined;
 	if (danger) return askVerdict("Dangerous command", command, danger);
 	// 4. owner block rows: refused before the read-only allow, a grant or Jev
-	const blocked = rules && commandRowHit(command, cwd, rules.rows.filter((r) => r.do === "block"));
+	const blocked = rules && rowHit(command, cwd, rules.rows.filter((r) => r.do === "block"));
 	if (blocked) return { verdict: "refuse", rule: `row:${blocked.id}`, note: ruleNote(settingText(blocked), `row:${blocked.id}`) };
 	let outsideRow: GateVerdict | undefined;
 	let readOnly: boolean;
@@ -4681,7 +4681,7 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 		let outside = role ? [...outsidePathsInCommand(cwd, command, fsr, bash, details), ...scan((t) => outsidePathsInCommand(cwd, t, fsr, bash, details))] : [];
 		// 6 (outside rows, ADR 0008 4.3): only a plainly read-only command, whose outside paths all lie under rows.
 		if (rules?.outside.length && outside.length && isReadOnly(command, cwd, bash, platform, fsr, !!role)) {
-			const decided = outsideRowsFor(outside, details, rules.outside, env, fsr);
+			const decided = outsideRowsSafe(outside, details, rules.outside, env, fsr);
 			outside = decided.left;
 			outsideRow = decided.verdict;
 		}
@@ -4735,7 +4735,7 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	const owned = rules && ownerAllowHit(command, rules);
 	if (owned) return { verdict: "allow", rule: `row:${owned.id}` };
 	// 8. owner ask rows: a person decides
-	const asked = rules && commandRowHit(command, cwd, rules.rows.filter((r) => r.do === "ask"));
+	const asked = rules && rowHit(command, cwd, rules.rows.filter((r) => r.do === "ask"));
 	if (asked) return { verdict: "refuse", rule: `row:${asked.id}`, note: ruleNote(settingText(asked), `row:${asked.id}`), ask: { title: `Your setting asks first: ${asked.id}${asked.note ? ` (${asked.note})` : ""}`, detail: command } };
 	// 9 (the allow list): phase 3
 	// 10. What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
@@ -4765,6 +4765,8 @@ export interface OutsideRow {
 	note?: string;
 }
 export interface CommandRules {
+	/** Which of `rows`, `off` and `outside` crew sent (the gate marker reports `null` for the rest). */
+	sent: { rows: boolean; off: boolean; outside: boolean };
 	list?: 0 | 1;
 	run?: 0 | 1;
 	exposes?: 0 | 1 | "shadow";
@@ -4805,6 +4807,33 @@ function protectedFolders(env: Readonly<Record<string, string | undefined>>): st
 const rowReachesProtected = (s: string, star: boolean, protectedFlat: string[]) =>
 	protectedFlat.some((z) => (star ? ancestorsOf(z).some((a) => a.startsWith(s)) || s.startsWith(`${z}/`) : underPath(z, s) || underPath(s, z)));
 
+/** Whether any object in valid JSON `text` repeats a key (`JSON.parse` would keep the last one: `"do":"block","do":"allow"`). Keys are compared as parsed (`\u0061` is `a`). */
+function hasDuplicateKey(text: string): boolean {
+	const stack: ({ keys: Set<string>; key: boolean } | null)[] = [];
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (c === '"') {
+			let j = i + 1;
+			while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+			const top = stack.at(-1);
+			if (top?.key) {
+				const name = JSON.parse(text.slice(i, j + 1)) as string;
+				if (top.keys.has(name)) return true;
+				top.keys.add(name);
+				top.key = false;
+			}
+			i = j;
+		} else if (c === "{") stack.push({ keys: new Set(), key: true });
+		else if (c === "[") stack.push(null);
+		else if (c === "}" || c === "]") stack.pop();
+		else if (c === ",") {
+			const top = stack.at(-1);
+			if (top) top.key = true;
+		}
+	}
+	return false;
+}
+
 /**
  * CREW_COMMAND_RULES v1 (ADR 0008 decision 4), one pure parser the gate and crew share. Any problem makes the whole value unreadable (no half-read value can loosen);
  * only an `off` id that is unknown or locked is ignored. `absent`: no value, or an empty one. `env` is read for CREW_HOME and PI_CODING_AGENT_DIR (an outside `allow`
@@ -4821,10 +4850,11 @@ export function parseCommandRules(text: string | undefined, env: Readonly<Record
 		return bad("it is not valid JSON");
 	}
 	if (!isRecord(v)) return bad("it is not a JSON object");
+	if (hasDuplicateKey(text)) return bad("a JSON object repeats a key");
 	const unknown = Object.keys(v).find((k) => !RULE_FIELDS.includes(k));
 	if (unknown !== undefined) return bad(`unknown field ${JSON.stringify(unknown.slice(0, 40))}`);
 	if (v.v !== 1) return bad("v is not 1");
-	const rules: CommandRules = { rows: [], off: [], outside: [] };
+	const rules: CommandRules = { sent: { rows: Object.hasOwn(v, "rows"), off: Object.hasOwn(v, "off"), outside: Object.hasOwn(v, "outside") }, rows: [], off: [], outside: [] };
 	for (const [k, allowed] of [["list", [0, 1]], ["run", [0, 1]], ["exposes", [0, 1, "shadow"]], ["runsCode", [0, 1, "shadow"]]] as const) {
 		if (!Object.hasOwn(v, k)) continue;
 		if (!(allowed as readonly unknown[]).includes(v[k])) return bad(`${k} is not one of ${allowed.map((a) => JSON.stringify(a)).join(", ")}`);
@@ -4848,6 +4878,7 @@ export function parseCommandRules(text: string | undefined, env: Readonly<Record
 		const prefix = cmd.endsWith("*");
 		const words = shellWords(prefix ? cmd.slice(0, -1) : cmd);
 		if (!words.length || cmd.slice(0, -1).includes("*")) return bad(`${what}: cmd is empty or holds a * that is not its last character`);
+		if (r.do === "allow" && prefix) return bad(`${what}: an allow row is an exact command, it takes no trailing *`);
 		rules.rows.push({ id: r.id as string, do: r.do, cmd, ...(r.note !== undefined ? { note: r.note as string } : {}), words, prefix });
 	}
 
@@ -4898,7 +4929,8 @@ const programKey = (word: string) => {
 function rowMatches(row: CommandRow, words: string[], anywhere: boolean): boolean {
 	const [program, ...rest] = row.words;
 	const { index, unknown } = walkWrappers(words);
-	const last = anywhere || unknown ? words.length - 1 : index;
+	// `index` is past the end when every word was a wrapper or an assignment (`X=1`, `timeout 10`, `env`): no command word, no match.
+	const last = Math.min(anywhere || unknown ? words.length - 1 : index, words.length - 1);
 	for (let i = 0; i <= last; i++) {
 		if (programKey(words[i]) !== programKey(program)) continue;
 		let at = i;
@@ -4910,20 +4942,77 @@ function rowMatches(row: CommandRow, words: string[], anywhere: boolean): boolea
 /** The words of a command where every shell character separates: the whole text read loosely, for what cannot be split. */
 const looseWords = (text: string) => text.split(/[\s;&|<>()`$'"{}\\]+/).filter(Boolean);
 
-/** The command's parts as word lists (`readOnlyParts` for the split; nested scripts and reader suffixes from `withNested`). `loose`: some of it could not be read, so matching ignores position and reads the raw text too. */
-function commandWordLists(command: string): { lists: string[][]; loose: boolean } {
+/** Package-runner launchers (review I3): the subcommands that run a program by name (`npm exec x`), and the launcher options that take no value. */
+const LAUNCH_SUBS: Record<string, string[]> = { npm: ["exec", "x"], pnpm: ["exec", "dlx"], yarn: ["dlx", "exec"], bun: ["x"] };
+const LAUNCH_NO_VALUE = new Set(["-y", "--yes", "--no", "--no-yes", "--no-install", "--prefer-offline", "--prefer-online", "-q", "--quiet", "--silent", "--ignore-scripts"]);
+
+/**
+ * The program a package-runner launcher runs (`npx`, `bunx`, `npm exec`, `npm x`, `pnpm exec|dlx`, `yarn dlx|exec`, `bun x`), for row matching only (`walkWrappers` is shared with `isReadOnly` and stays as it is).
+ * `lists`: the inner command and the words of a `-c`/`--call` string; `anywhere`: after a launcher option this does not know the rest is matched from every word position.
+ */
+function launched(words: string[]): { lists: string[][]; anywhere: string[][] } {
+	const { index } = walkWrappers(words);
+	const name = programKey(words[index] ?? "");
+	const args = words.slice(index + 1);
+	const direct = name === "npx" || name === "bunx";
+	const sub = direct ? -1 : args.findIndex((a) => (LAUNCH_SUBS[name] ?? []).includes(a));
+	if (!direct && sub < 0) return { lists: [], anywhere: [] };
+	const rest = args.slice(sub + 1);
+	const lists: string[][] = [];
+	const anywhere: string[][] = [];
+	let i = 0;
+	for (; i < rest.length; i++) {
+		const w = rest[i];
+		if (w === "--") {
+			i++;
+			break;
+		}
+		if (!w.startsWith("-")) break;
+		const eq = w.indexOf("=");
+		const flag = eq < 0 ? w : w.slice(0, eq);
+		if (LAUNCH_NO_VALUE.has(flag)) continue;
+		if (/^(-p|--package)$/.test(flag)) i += eq < 0 ? 1 : 0;
+		else if (/^(-c|--call|--command)$/.test(flag)) {
+			const text = eq < 0 ? rest[++i] : w.slice(eq + 1);
+			if (text) lists.push(...commandWordLists(text).lists, looseWords(text));
+		} else {
+			anywhere.push(rest.slice(i));
+			return { lists, anywhere };
+		}
+	}
+	if (i < rest.length) lists.push(rest.slice(i));
+	return { lists, anywhere };
+}
+
+/** The command's parts as word lists (`readOnlyParts` for the split; nested scripts, reader suffixes and launched programs). `loose`: some of it could not be read, so matching ignores position and reads the raw text too. */
+function commandWordLists(command: string): { lists: string[][]; loose: boolean; anywhere: string[][] } {
 	const texts: string[] = [];
 	const parts = readOnlyParts(command);
 	const nested = withNested(shellSegments(command, false), 0, texts);
 	const loose = !parts || !nested;
-	return { lists: [...(parts?.map(shellWords) ?? []), ...(nested ?? shellSegments(command, false)), ...(loose ? [command, ...texts].map(looseWords) : [])], loose };
+	const lists = [...(parts?.map(shellWords) ?? []), ...(nested ?? shellSegments(command, false)), ...(loose ? [command, ...texts].map(looseWords) : [])];
+	const anywhere: string[][] = [];
+	for (let frontier = lists, depth = 0; frontier.length && depth < 3; depth++) {
+		const more = frontier.map(launched);
+		frontier = more.flatMap((m) => m.lists);
+		lists.push(...frontier);
+		anywhere.push(...more.flatMap((m) => m.anywhere));
+	}
+	return { lists, loose, anywhere };
 }
 
 const SCRIPT_PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const SHELL_RUNNERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "source", "."]);
+/** Per package manager: the options that take a value, which of those name a folder or a workspace, and the ones that select more than one (or that cannot be resolved). */
+const PM_FLAGS: Record<string, { valued: string[]; dir: string[]; workspace: string[]; unresolved: string[] }> = {
+	npm: { valued: ["-w", "--workspace", "--prefix", "--cache", "--registry", "--userconfig", "--loglevel"], dir: ["--prefix"], workspace: ["-w", "--workspace"], unresolved: ["-ws", "--workspaces"] },
+	pnpm: { valued: ["-C", "--dir", "--filter", "-F", "--filter-prod", "--reporter", "--workspace-concurrency"], dir: ["-C", "--dir"], workspace: [], unresolved: ["--filter", "-F", "--filter-prod", "-r", "--recursive"] },
+	yarn: { valued: ["--cwd", "--cache-folder", "--registry"], dir: ["--cwd"], workspace: [], unresolved: [] },
+	bun: { valued: ["--cwd", "--filter", "-F"], dir: ["--cwd"], workspace: [], unresolved: ["--filter", "-F"] },
+};
 
-/** The text a command runs from a file: `package.json` scripts (`npm run x`, `yarn x`, with their pre and post) and a shell file (`bash f.sh`), in the folders the command may run in. */
-function scriptTexts(lists: string[][], cwd: string): string[] {
+/** The text a command runs from a file: `package.json` scripts (with pre and post; the folder a workspace, `--prefix`, `-C` or `--cwd` option selects) and a shell file (`bash f.sh`). `unresolved`: a selected folder cannot be resolved inside the project. */
+function scriptTexts(lists: string[][], cwd: string): { texts: string[]; unresolved: boolean } {
 	const read = (file: string, limit: number) => {
 		try {
 			return statSync(file).isFile() && statSync(file).size <= limit ? readFileSync(file, "utf8") : undefined;
@@ -4931,40 +5020,112 @@ function scriptTexts(lists: string[][], cwd: string): string[] {
 			return undefined;
 		}
 	};
+	const json = (file: string): Record<string, unknown> | undefined => {
+		try {
+			return JSON.parse(read(file, 1 << 20) ?? "") as Record<string, unknown>;
+		} catch {
+			return undefined;
+		}
+	};
+	const inProject = (dir: string) => {
+		try {
+			const rel = relative(realpathSync(cwd), realpathSync(dir));
+			return rel === "" || !(rel.startsWith("..") || isAbsolute(rel));
+		} catch {
+			return false;
+		}
+	};
+	/** A workspace by path, or by `name` in the folders the base `workspaces` patterns (`dir/*` or `dir`) name. */
+	const workspace = (base: string, ws: string): string | undefined => {
+		if (json(join(base, ws, "package.json"))) return resolve(base, ws);
+		const raw = json(join(base, "package.json"))?.workspaces;
+		const patterns = (Array.isArray(raw) ? raw : Array.isArray((raw as { packages?: unknown })?.packages) ? (raw as { packages: unknown[] }).packages : []).filter((x): x is string => typeof x === "string");
+		for (const pattern of patterns) {
+			const dirs = pattern.endsWith("/*") ? (readdirSync(resolve(base, pattern.slice(0, -2)), { withFileTypes: true }).slice(0, 200).filter((d) => d.isDirectory()).map((d) => join(base, pattern.slice(0, -2), d.name))) : [resolve(base, pattern)];
+			for (const dir of dirs) if (json(join(dir, "package.json"))?.name === ws) return dir;
+		}
+		return undefined;
+	};
 	const at = (words: string[]) => {
 		const { index } = walkWrappers(words);
 		return { name: programKey(words[index] ?? ""), word: words[index] ?? "", args: words.slice(index + 1) };
 	};
-	const dirs = [cwd, ...lists.flatMap((w) => (at(w).name === "cd" ? at(w).args.filter((a) => !a.startsWith("-")).slice(0, 1).map((a) => resolve(cwd, a)) : []))];
+	const bases = [cwd, ...lists.flatMap((w) => (at(w).name === "cd" ? at(w).args.filter((a) => !a.startsWith("-")).slice(0, 1).map((a) => resolve(cwd, a)) : []))];
 	const out: string[] = [];
+	let unresolved = false;
 	for (const words of lists) {
 		const { name, word, args } = at(words);
-		const operands = args.filter((a) => !a.startsWith("-"));
-		if (SCRIPT_PACKAGE_MANAGERS.has(name)) {
-			const script = /^(run|run-script|rum|urn)$/.test(operands[0] ?? "") ? operands[1] : /^(test|t|tst)$/.test(operands[0] ?? "") && name === "npm" ? "test" : operands[0];
-			if (script === undefined) continue;
-			for (const dir of dirs) {
-				try {
-					const scripts = (JSON.parse(read(join(dir, "package.json"), 1 << 20) ?? "{}") as { scripts?: Record<string, unknown> }).scripts ?? {};
-					for (const s of [`pre${script}`, script, `post${script}`]) if (typeof scripts[s] === "string") out.push(scripts[s] as string);
-				} catch {
-					// an unreadable package.json names no script
+		if (SCRIPT_PACKAGE_MANAGERS.has(name) || (name === "node" && args.some((a) => a === "--run" || a.startsWith("--run=")))) {
+			const cfg = PM_FLAGS[name] ?? { valued: [], dir: [], workspace: [], unresolved: [] };
+			let operands: string[] = [];
+			const dirs: string[] = [];
+			const workspaces: string[] = [];
+			let script: string | undefined;
+			for (let i = 0; i < args.length; i++) {
+				const a = args[i];
+				if (a === "--") break;
+				const eq = a.indexOf("=");
+				const flag = a.startsWith("-") && eq > 0 ? a.slice(0, eq) : a;
+				if (name === "node" && (flag === "--run")) script = eq > 0 ? a.slice(eq + 1) : args[++i];
+				else if (!a.startsWith("-")) operands.push(a);
+				else {
+					if (cfg.unresolved.includes(flag)) unresolved = true;
+					if (cfg.valued.includes(flag)) {
+						const v = eq > 0 ? a.slice(eq + 1) : args[++i];
+						if (v === undefined) unresolved = true;
+						else if (cfg.dir.includes(flag)) dirs.push(v);
+						else if (cfg.workspace.includes(flag)) workspaces.push(v);
+					}
 				}
 			}
-		} else if ((SHELL_RUNNERS.has(name) && !args.includes("-c") && operands[0]) || /\.(sh|bash)$/i.test(word)) {
-			for (const dir of dirs) out.push(...(read(resolve(dir, /\.(sh|bash)$/i.test(word) ? word : operands[0]), 256 * 1024)?.split(/\r?\n/) ?? []));
+			if (name === "yarn" && operands[0] === "workspaces") unresolved = true;
+			if (name === "yarn" && operands[0] === "workspace") {
+				workspaces.push(operands[1] ?? "");
+				operands = operands.slice(2);
+			}
+			if (name !== "node") script = /^(run|run-script|rum|urn)$/.test(operands[0] ?? "") ? operands[1] : name === "npm" && /^(test|t|tst)$/.test(operands[0] ?? "") ? "test" : operands[0];
+			if (script === undefined) continue;
+			const selected = dirs.length + workspaces.length > 0;
+			const targets: string[] = [];
+			for (const base of bases) {
+				if (!selected) targets.push(base);
+				for (const d of dirs) targets.push(resolve(base, d));
+				for (const w of workspaces) {
+					let found: string | undefined;
+					try {
+						found = workspace(base, w);
+					} catch {
+						found = undefined;
+					}
+					if (found) targets.push(found);
+					else unresolved = true;
+				}
+			}
+			for (const dir of targets) {
+				if (selected && !inProject(dir)) {
+					unresolved = true;
+					continue;
+				}
+				const scripts = json(join(dir, "package.json"))?.scripts;
+				if (scripts === undefined && selected) unresolved = true;
+				if (isRecord(scripts)) for (const s of [`pre${script}`, script, `post${script}`]) if (typeof scripts[s] === "string") out.push(scripts[s] as string);
+			}
+		} else if ((SHELL_RUNNERS.has(name) && !args.includes("-c") && args.find((a) => !a.startsWith("-"))) || /\.(sh|bash)$/i.test(word)) {
+			const file = /\.(sh|bash)$/i.test(word) ? word : args.find((a) => !a.startsWith("-"))!;
+			for (const dir of bases) out.push(...(read(resolve(dir, file), 256 * 1024)?.split(/\r?\n/) ?? []));
 		}
 	}
-	return out;
+	return { texts: out, unresolved };
 }
 
 /** The first of `rows` (block or ask rows) that matches the command: a part, a script it runs, or a script text in a file it names. When unsure, a row matches. */
 function commandRowHit(command: string, cwd: string, rows: CommandRow[], depth = 0): CommandRow | undefined {
 	if (!rows.length) return undefined;
-	const { lists, loose } = commandWordLists(command);
-	const hit = rows.find((row) => lists.some((words) => rowMatches(row, words, loose)));
+	const { lists, loose, anywhere } = commandWordLists(command);
+	const hit = rows.find((row) => lists.some((words) => rowMatches(row, words, loose)) || anywhere.some((words) => rowMatches(row, words, true)));
 	if (hit) return hit;
-	const texts = scriptTexts(lists, cwd);
+	const { texts, unresolved } = scriptTexts([...lists, ...anywhere], cwd);
+	if (unresolved) return rows[0];
 	if (!texts.length) return undefined;
 	// Scripts that call scripts: past 3 levels the rest cannot be read, so a row matches.
 	if (depth >= 3) return rows[0];
@@ -4975,8 +5136,17 @@ function commandRowHit(command: string, cwd: string, rows: CommandRow[], depth =
 	return undefined;
 }
 
+/** `commandRowHit`, where a throw is a match: a row that might match does (nothing escapes the gate). */
+const rowHit = (command: string, cwd: string, rows: CommandRow[]): CommandRow | undefined => {
+	try {
+		return commandRowHit(command, cwd, rows);
+	} catch {
+		return rows[0];
+	}
+};
+
 /**
- * The owner's exact allow row for a command (step 7): one part with no shell syntax whose words are the row's words, or, for a trailing `*`, the row's words and then plain words.
+ * The owner's exact allow row for a command (step 7): one part with no shell syntax whose words are the row's words (an allow row takes no `*`).
  * While a block or ask row exists, a `make` row does not allow (`make <target>` runs a Makefile the rows cannot read: it goes to Jev).
  */
 function ownerAllowHit(command: string, rules: CommandRules): CommandRow | undefined {
@@ -4987,7 +5157,7 @@ function ownerAllowHit(command: string, rules: CommandRules): CommandRow | undef
 	return rules.rows.find(
 		(r) =>
 			r.do === "allow" && !(guarded && programKey(r.words[0]) === "make") && r.words.every((w, i) => words[i] === w) &&
-			(r.prefix ? words.slice(r.words.length).every((w) => PLAIN_ARG.test(w)) : words.length === r.words.length),
+			words.length === r.words.length,
 	);
 }
 
@@ -5002,7 +5172,8 @@ function outsideRowsFor(outside: string[], details: Map<string, string[]>, rows:
 		const stem = star ? row.path.slice(0, -1) : row.path;
 		const dir = fsr.real(resolve(stem));
 		const real = flatPath(star && /[\\/]$/.test(stem) && !dir.endsWith(sep) ? dir + sep : dir);
-		if (rowReachesProtected(real, star, prot)) return [];
+		// Only an allow row is dropped (the parser already refuses one that reaches there, so this is a link now): a block or ask row on any path stays, and wins.
+		if (row.do === "allow" && rowReachesProtected(real, star, prot)) return [];
 		return [{ row, covers: (p: string) => (star ? flatPath(p).startsWith(real) : underPath(flatPath(p), real)) }];
 	});
 	const left: string[] = [];
@@ -5014,10 +5185,23 @@ function outsideRowsFor(outside: string[], details: Map<string, string[]>, rows:
 		else used.push(...matched.flat());
 	}
 	const row = used.find((r) => r.do === "block") ?? used.find((r) => r.do === "ask");
-	if (!row) return { left };
+	return { left, verdict: row && outsideVerdict(row, outside) };
+}
+
+const outsideVerdict = (row: OutsideRow, outside: string[]): GateVerdict => {
 	const rule = `outside:${row.id}`;
 	const ask = row.do === "ask" ? { ask: { title: `Your setting asks first: ${row.id}${row.note ? ` (${row.note})` : ""}`, detail: outside.join(", ") } } : {};
-	return { left, verdict: { verdict: "refuse", rule, note: ruleNote(settingText(row), rule), ...ask } };
+	return { verdict: "refuse", rule, note: ruleNote(settingText(row), rule), ...ask };
+};
+
+/** `outsideRowsFor`, where a throw fails closed: the first block or ask row refuses, and with none the outside paths stay refused. */
+function outsideRowsSafe(outside: string[], details: Map<string, string[]>, rows: OutsideRow[], env: Readonly<Record<string, string | undefined>>, fsr: RealPaths): { left: string[]; verdict?: GateVerdict } {
+	try {
+		return outsideRowsFor(outside, details, rows, env, fsr);
+	} catch {
+		const row = rows.find((r) => r.do === "block") ?? rows.find((r) => r.do === "ask");
+		return { left: outside, verdict: row && outsideVerdict(row, outside) };
+	}
 }
 
 /** RUNS_CODE (ADR 0008 decision 2), closed: interpreters and shells given anything to run, `source`, `.`, `eval`, and the class X programs (`subs`: only these subcommands). */

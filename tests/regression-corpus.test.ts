@@ -130,16 +130,24 @@ const OWNER_RULES = JSON.stringify({
 	v: 1, list: 1, run: 1, exposes: "shadow", runsCode: "shadow", off: ["danger:rm-rf", "danger:git-clean"],
 	rows: [
 		{ id: "tf", do: "block", cmd: "terraform apply*", note: "no deploys" }, { id: "kube", do: "ask", cmd: "kubectl delete*" }, { id: "dep", do: "block", cmd: "make deploy" },
-		{ id: "ok", do: "allow", cmd: "npm run release*" },
+		{ id: "ok", do: "allow", cmd: "npm run release" },
 	],
 	outside: [{ id: "apps", do: "allow", path: "/Applications" }, { id: "tmp", do: "ask", path: "/private/tmp/crewdiag*" }],
 });
+/** A recursive or filtered run reaches scripts that cannot be read, so a block row refuses it by design (ADR 0008 2b, fail closed). */
+const WORKSPACE_WIDE = /\bpnpm (-r|--recursive|-F|--filter)\b/;
 describe("regression corpus (ADR 0008 2b): the same commands pass for a crew role that carries owner rules", () => {
-	for (const command of CORPUS) {
+	for (const command of CORPUS.filter((c) => !WORKSPACE_WIDE.test(c))) {
 		test(command, async () => {
 			assert.equal(await verdict(command, d, true, "bash", OWNER_RULES), undefined, `crew refused: ${command}`);
 		});
 	}
+	test("a workspace-wide run is refused by a block row, and passes with no owner rules", async () => {
+		for (const command of CORPUS.filter((c) => WORKSPACE_WIDE.test(c))) {
+			assert.match(String((await verdict(command, d, true, "bash", OWNER_RULES))?.reason ?? ""), /\[rule row:tf\]/, command);
+			assert.equal(await verdict(command, d, true), undefined, command);
+		}
+	});
 });
 
 describe("regression corpus (#88 review): the lists, jq and PowerShell commands of the review run in a repository with a git-ignored .env", () => {
