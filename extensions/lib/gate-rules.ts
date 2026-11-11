@@ -1303,11 +1303,14 @@ function replaceRefs(root: string): boolean {
  */
 function grepSeparator(args: string[]): number | undefined {
 	const valued = ["--regexp", "--file", "--max-depth", "--after-context", "--before-context", "--context", "--max-count", "--threads"];
+	// `(`, `)` and the expression words are options too (git keeps parsing after them), and `-f F` may add no pattern (an empty file): not sure.
+	if (args.some((a) => ["(", ")", "--and", "--or", "--not"].includes(a))) return undefined;
 	let [i, patterns] = [0, false];
 	for (; i < args.length && args[i] !== "--" && args[i].startsWith("-") && args[i] !== "-"; i++) {
 		const w = args[i];
 		if (w.startsWith("--")) {
 			const name = w.split("=")[0];
+			if (name === "--file") return undefined;
 			if (valued.includes(name)) {
 				if (!w.includes("=")) i++;
 				patterns ||= name === "--regexp" || name === "--file";
@@ -1316,7 +1319,8 @@ function grepSeparator(args: string[]): number | undefined {
 		}
 		for (let k = 1; k < w.length; k++) {
 			if ("efABCm".includes(w[k])) {
-				patterns ||= w[k] === "e" || w[k] === "f";
+				if (w[k] === "f") return undefined;
+				patterns ||= w[k] === "e";
 				if (k + 1 >= w.length) i++;
 				break;
 			}
@@ -1408,7 +1412,7 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	const norm = specs?.flatMap((p) => {
 		if (/^:|[*?[\\]/.test(p)) return [""];
 		const real = isAbsolute(p) || p.split(SEP).includes("..") ? physicalTarget(dir, p, fsr) : undefined;
-		if (real !== undefined && [...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep))) return [""];
+		if (real !== undefined && ([...fsr.unresolved].some((l) => real === l || real.startsWith(l + sep)) || (isAbsolute(p) && !existsSync(real)))) return [""]; // a path that is not there may be one git reads another way
 		return [[root, resolve(dir, p)], ...(real === undefined ? [] : [[fsr.real(root), real]])].flatMap(([r, t]) => {
 			const [down, up] = [relative(r, t), relative(t, r)];
 			if (!up.startsWith("..") && !isAbsolute(up)) return [""]; // `t` is `r`, or holds it
@@ -1921,6 +1925,15 @@ export class RealPaths {
 	}
 }
 
+/** Windows shell drive paths (`/c/x`, `/mnt/c/x`, `/cygdrive/c/x`) as `C:\x` when `win`; any other path as it is. */
+export function shellDrivePath(p: string, win: boolean): string {
+	if (win && p.startsWith("/") && !p.startsWith("//") && !p.includes("\\")) {
+		const m = p.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+		if (m) return `${m[1].toUpperCase()}:\\${m[2]?.replaceAll("/", "\\") ?? ""}`;
+	}
+	return p;
+}
+
 /**
  * The path Pi's edit/write tools really use. Mirrors Pi 1.4.0 and 1.5.0 `normalizePath` (dist/utils/paths.js, same in both) as
  * `resolveToCwd` calls it (normalizeUnicodeSpaces + stripAtPrefix, expandTilde default on), same order:
@@ -1930,10 +1943,7 @@ export class RealPaths {
 function piPath(raw: string): string {
 	let p = raw.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
 	if (p.startsWith("@")) p = p.slice(1);
-	if (process.platform === "win32" && p.startsWith("/") && !p.startsWith("//") && !p.includes("\\")) {
-		const m = p.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
-		if (m) p = `${m[1].toUpperCase()}:\\${m[2]?.replaceAll("/", "\\") ?? ""}`;
-	}
+	p = shellDrivePath(p, process.platform === "win32");
 	if (p === "~") return homedir();
 	if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return join(homedir(), p.slice(2));
 	if (/^file:\/\//.test(p)) {
@@ -2968,7 +2978,8 @@ function crewRoots(homes: string[], fsr: RealPaths): string[] {
 const SEP = sep === "\\" ? /[\\/]+/ : /\/+/;
 
 /** Where `raw` leads as the kernel walks it from `dir`: a `..` after a symlink goes to the parent of the link's target. */
-function physicalTarget(dir: string, raw: string, fsr: RealPaths): string {
+function physicalTarget(dir: string, path: string, fsr: RealPaths): string {
+	const raw = shellDrivePath(path, fsr.platform === "win32"); // Git Bash hands git.exe `/c/x` as `C:/x`
 	const { root } = parse(raw);
 	let cur = root ? resolve(dir, root) : dir;
 	let pending: string[] = [];

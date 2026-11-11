@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
-import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand, readerSuffixes, withNested } from "../extensions/lib/gate-rules.ts";
+import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, shellDrivePath, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand, readerSuffixes, withNested } from "../extensions/lib/gate-rules.ts";
 import { bareNativePath, sh } from "./sh.ts";
 
 /** A path as a git config value spells it: `/` for `\`, which git reads as an escape. */
@@ -721,6 +721,16 @@ describe("git diff, log -p and show on a tracked credential file, for crew roles
 	}
 	for (const c of [`git diff HEAD~1 -- ${link}`, `git log -p -- ${rc}`, `git show HEAD -- ${join(link, "src", "..")}`]) test(`round 2 reaches .npmrc for diff, log, show: ${c}`, () => assert.equal(reach(c.replace(/\\/g, "/"), rc), ".npmrc"));
 	for (const c of ["git grep FAKE -- src", `git grep FAKE -- ${withSrc}`, `git grep FAKE -- ${join(link, "src")}`]) test(`round 2 reaches none: ${c}`, () => assert.equal(reach(c.replace(/\\/g, "/"), rc), undefined));
+	// Round 3: `(`, `)`, `--or` are options, `-f F` may add no pattern, a missing absolute pathspec is the whole tree, Git Bash `/c/x` is `C:/x`.
+	for (const c of ["git grep '(' -e -- -e FAKE ')' --", "git grep '(' -e -- --or -e FAKE ')' --", "git grep -e -- --or -e FAKE --", "git grep -f .gitkeep -- FAKE", "git grep -f - -- FAKE", "git grep -nf - -- FAKE", "git grep --file=x -- FAKE", "git grep FAKE -- /does/not/exist"]) {
+		test(`round 3 reaches .npmrc: ${c}`, () => assert.equal(reach(c, rc), ".npmrc"));
+	}
+	test("round 3: a clean repository runs `git grep -e foo -- src`", () => assert.equal(reach("git grep -e foo -- src", clean), undefined));
+	test("round 3: Git Bash drive paths map as piPath maps them, on win32 only", () => {
+		for (const [p, want] of [["/c/Users/x", "C:\\Users\\x"], ["/mnt/c/Users/x", "C:\\Users\\x"], ["/cygdrive/d/", "D:\\"], ["/c", "C:\\"]]) assert.equal(shellDrivePath(p, true), want, p);
+		for (const p of ["/c/Users/x", "//c/x", "/usr/x", "C:/x"]) assert.equal(shellDrivePath(p, false), p, p);
+		assert.equal(shellDrivePath("//c/x", true), "//c/x");
+	});
 	for (const c of READERS) test(`reaches .env: ${c}`, () => assert.equal(reach(c, c.includes("../tracked") ? clean : repo), c.includes("../tracked") ? "../tracked/.env" : ".env"));
 	for (const c of STAY) test(`reaches none: ${c}`, () => assert.equal(reach(c), undefined));
 	test("a plain `git diff` counts once the credential file changes (one more git call, within the budget); over the budget it counts", () => {
