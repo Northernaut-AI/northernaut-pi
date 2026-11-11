@@ -2774,6 +2774,11 @@ describe("#73: a credential file a package ships in node_modules is refused for 
 		writeFileSync(join(d, "vendor/dep/node_modules/z/.env"), "FAKE=1\n");
 		assert.ok(await crewRefused("grep -r FAKE .", d));
 	});
+	test("a copy or archive of the tree carries a package's .env along: refused for crew (#46); of a folder with no node_modules it runs", async () => {
+		const d = fx({ "node_modules/pkg/.env": "FAKE=1\n" });
+		for (const c of ["cp -r . x", "cp -a . x", "rsync -a . x", "tar czf x.tgz .", "zip -r x.zip .", "ln -s . x", "chronic cp -r . x"]) assert.ok(await crewRefused(c, d), c);
+		for (const c of ["cp -r src x", "tar czf x.tgz src", "zip -r x.zip src"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
+	});
 	test("a node_modules inside an ignored folder is not searched for (a huge ignored folder must not ask)", async () => {
 		const d = fx({ ".gitignore": "node_modules\ndist\n", "dist/node_modules/pkg/.env": "FAKE=1\n" });
 		assert.equal((await gateWith("grep -r FAKE .", crew, { rating: 0 }, d)).verdict, undefined);
@@ -2845,5 +2850,97 @@ describe("#80: a program the gate does not know as a wrapper no longer hides a r
 	test("an environment reader behind these wrappers is refused too", async () => {
 		for (const c of ["chronic env", "unbuffer printenv", "faketime now printenv", "systemd-run --wait env", "chronic bash <<<'ls'", "nsenter -t 1 compgen -e"]) assert.equal(readsEnvironment(c), true, c);
 		assert.equal(readsEnvironment("chronic ls"), false);
+	});
+});
+
+describe("#46 gate audit: PowerShell, here-documents, copy then read", () => {
+	const base = mkdtempSync(join(tmpdir(), "gate-46-"));
+	after(() => rmSync(base, { recursive: true, force: true }));
+	const crew = { CREW_ROLE: "worker" };
+	const d = fixRepo(base, "r", { ".gitignore": ".env\n", ".env": "FAKE=1\n", "src/a.ts": "FAKE\n", "package.json": "{}\n" }, [".gitignore", "src/a.ts", "package.json"]).d;
+	const ps = (command: string) => ({ toolName: "powershell", input: { command } });
+	/** Refused for crew with no Jev question; a person's grant is no way round the rules that ADR 0007 lets a person grant (an environment reader), so this one grants nothing. */
+	const refused = async (c: string, tool?: { toolName: string; input: Record<string, unknown> }) => {
+		const { verdict, asked } = await gateWith(c, crew, { rating: 0, tool }, d);
+		return verdict?.block === true && !asked.length;
+	};
+
+	test("PowerShell environment reads: the Env: drive, [Environment], process start info and the registry are refused for crew and asked for a person", async () => {
+		const reads = ["Get-ChildItem Env:", "gci env:", "ls env:", "dir Env:\\PATH", "Get-Item Env:SECRET", "Get-Content Env:SECRET", "cat env:SECRET", "type env:SECRET", "ls 'env:'", "dir HKCU:\\Environment", "$env:SECRET", "${env:SECRET}", "Write-Output $env:SECRET", "(Get-Item Env:).Value", "Get-ChildItem Env: | Format-Table",
+			"[Environment]::GetEnvironmentVariables()", "[System.Environment]::GetEnvironmentVariables()", "[Environment]::GetEnvironmentVariable('SECRET')", "[Environment]::ExpandEnvironmentVariables('%SECRET%')",
+			"(Get-Process -Id $PID).StartInfo.EnvironmentVariables", "[System.Diagnostics.Process]::GetCurrentProcess().StartInfo.EnvironmentVariables", "Get-ItemProperty -Path 'HKCU:\\Environment'", "Get-ItemProperty Registry::HKEY_CURRENT_USER\\Environment",
+			"pwsh -Command Get-ChildItem Env:", "pwsh -c 'gci env:'", "pwsh -Command \"& { [Environment]::GetEnvironmentVariables() }\"", "powershell -NoProfile -Command { $env:SECRET }", "iex 'gci env:'", "Invoke-Expression '$env:SECRET'"];
+		for (const c of reads) {
+			assert.equal(readsEnvironment(c), true, c);
+			assert.ok(await refused(c, ps(c)), c);
+			assert.ok(await asPerson(c, d, ps(c)), c);
+		}
+		assert.equal(isReadOnly("ls env:", d, false), false);
+		assert.equal(isReadOnly("grep -rn 'env:' src", d, true), false); // not read-only, but nothing refuses it: it goes to Jev
+		assert.equal((await gateWith("grep -rn 'env:' src", crew, { rating: 0 }, d)).verdict, undefined);
+		for (const c of ["Get-ChildItem src", "Get-Content package.json", "Get-ChildItem HKCU:\\Software", "[Environment]::NewLine", "[Environment]::CurrentDirectory"]) assert.equal(readsEnvironment(c), false, c);
+	});
+	test("PowerShell reads of /proc/self/environ are refused", { skip: noProc }, async () => {
+		for (const c of ["Get-Content /proc/self/environ", "gc /proc/1/environ", "Get-Content -Path /proc/self/environ", "type /proc/self/environ", "Select-String FAKE /proc/self/environ", "pwsh -c 'Get-Content /proc/self/environ'"]) {
+			assert.ok(await refused(c, ps(c)), c);
+			assert.ok(await asPerson(c, d, ps(c)), c);
+		}
+	});
+	test("person-only crew commands inside -Command script blocks and strings are refused for crew; -EncodedCommand cannot be read, so it is refused", async () => {
+		for (const c of ["pwsh -Command { crew merge 1 }", "pwsh -c \"crew run x\"", "powershell -Command & { crew approve y }", "pwsh -NoProfile -Command 'crew merge'", "Invoke-Expression 'crew merge 2'", "iex 'crew approve z'", "Start-Process crew -ArgumentList 'merge 1'",
+			"pwsh -EncodedCommand Y3JldyBtZXJnZQ==", "pwsh -enc Y3JldyBtZXJnZQ==", "powershell -e Y3JldyBtZXJnZQ==", "pwsh -EncodedCommand abc"]) {
+			assert.equal(isOutbound(c), true, c);
+			assert.ok(await crewRefused(c, d, ps(c)), c);
+		}
+		assert.equal(withNested(shellSegments("pwsh -EncodedCommand abc")), undefined);
+		for (const c of ["pwsh -Command { Get-ChildItem src }", "pwsh -c 'git status'"]) assert.equal(isOutbound(c), false, c);
+	});
+
+	const BODIES = ["crew merge 3", "rg --hidden FAKE", "cat .env", "git log -p", "git status", "ls"];
+	const DOCS: ((b: string) => string)[] = [(b) => `bash <<EOF\n${b}\nEOF`, (b) => `bash <<'EOF'\n${b}\nEOF`, (b) => `bash <<-EOF\n\t${b}\nEOF`, (b) => `sh <<<'${b}'`, (b) => `bash -s <<<'${b}'`, (b) => `bash - <<EOF\n${b}\nEOF`, (b) => `zsh <<<'${b}'`, (b) => `dash <<<'${b}'`,
+		(b) => `env bash <<<'${b}'`, (b) => `cat <<EOF | bash\n${b}\nEOF`, (b) => `echo '${b}' | sh`, (b) => `. /dev/stdin <<EOF\n${b}\nEOF`, (b) => `source /dev/stdin <<<'${b}'`, (b) => `sh -s -- <<<'${b}'`, (b) => `chronic bash <<<'${b}'`,
+		(b) => `eval "$(cat <<EOF\n${b}\nEOF\n)"`, (b) => `bash -c "$(cat <<EOF\n${b}\nEOF\n)"`, (b) => `@'\n${b}\n'@ | pwsh -`, (b) => `@"\n${b}\n"@ | powershell -`, (b) => `pwsh -Command - <<<'${b}'`, (b) => `cmd <<<'${b}'`];
+	test("a shell fed a here-document or here-string runs code the gate does not read as a command: refused for crew, asked for a person, whatever the body", async () => {
+		for (const wrap of DOCS) for (const body of BODIES) {
+			const c = wrap(body);
+			assert.ok(await refused(c), c);
+			assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict?.block, true, c);
+		}
+	});
+	test("the same here-document body as a script (`-c`) is read: the credential and person-only rules apply to it", async () => {
+		for (const c of ["bash -c 'crew merge 3'", "bash -c 'rg --hidden FAKE'", "sh -c \"cat .env\""]) assert.ok(await crewRefused(c, d), c);
+		assert.equal((await gateWith("bash -c 'git status'", crew, { rating: 0 }, d)).verdict, undefined);
+	});
+
+	const TREES = ["cp -r . x", "cp -R . x", "cp -a . x", "cp --recursive . x", "cp -rL . x", "cp -r -t x .", "rsync -a . x", "rsync -r . x/", "rsync --archive . x", "tar cf x.tar .", "tar czf x.tgz .", "tar -czf x.tgz .", "tar -cf - . | tar -xf - -C x", "tar --create -f x.tar .",
+		"zip -r x.zip .", "ln -s . x", "ln -s ./ x", "cp -r . x && rg --hidden FAKE x", "cp -a . x && grep -r FAKE x", "rsync -a . x && grep -r FAKE x", "ln -s . x && rg -uu FAKE x", "mkdir x && cp -r . x/ && cat x/src/a.ts", "chronic cp -r . x", "timeout 5 tar czf x.tgz .", "sh -c 'cp -r . x'"];
+	test("a command that copies or links a tree holding a credential file is refused for crew, and the read after it does not matter", async () => {
+		for (const c of TREES) assert.ok(await crewRefused(c, d), c);
+		// A person may copy their own project; it is as with `grep -r`.
+		for (const c of ["cp -r . x", "tar czf x.tgz .", "ln -s . x"]) assert.equal((await gateWith(c, {}, { ui: "No", rating: 0 }, d)).verdict, undefined, c);
+	});
+	test("a credential file named in a copy, link, archive or redirection is refused for crew and asked for a person, a template too", async () => {
+		const NAMED = ["cp .env x.txt && cat x.txt", "cp .env x.txt", "install .env x.txt", "install -m 600 .env x", "ln .env x", "ln -s .env x", "tar cf x.tar .env", "tar -cf - .env | tar -xf - -C x", "dd if=.env of=x.txt", "tee x.txt < .env", "cat .env > x.txt",
+			"cat .env >> x.txt", "cat < .env > x.txt", "cat .env | tee x.txt", "rsync .env x.txt", "mv .env x.txt", "zip x.zip .env", "cp .env.example y"];
+		for (const c of NAMED) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.ok(await asPerson(c, d), c);
+		}
+	});
+	test("an environment file copied, linked or archived is refused for crew and asked for a person", { skip: noProc }, async () => {
+		for (const c of ["cp /proc/self/environ e && cat e", "cp /proc/self/environ e", "ln -s /proc/self/environ e && cat e", "tar cf e.tar /proc/self/environ", "dd if=/proc/self/environ of=e", "cat /proc/self/environ > e", "rsync /proc/self/environ e", "install /proc/self/environ e",
+			"cp -r /proc/self x && cat x/environ", "ln -s /proc/self e && cat e/environ", "tee e < /proc/self/environ"]) {
+			assert.ok(await crewRefused(c, d), c);
+			assert.ok(await asPerson(c, d), c);
+		}
+	});
+	test("copies, links and archives of a clean tree, and plain redirections, still run", async () => {
+		for (const c of ["cp -r src x", "cp src/a.ts src/b.ts", "cp -r src/. x", "rsync -a src/ x/", "tar czf x.tgz src", "tar xzf x.tgz", "tar tf x.tgz", "zip -r x.zip src", "zip x.zip src/a.ts", "ln -s src x", "cat src/a.ts > y", "ls > x.txt", "echo hi | tee x.txt", "mv src/a.ts src/b.ts"]) {
+			assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
+		}
+	});
+	test("PowerShell Copy-Item -Recurse of the tree is refused for crew; of a clean folder it is not", async () => {
+		for (const c of ["Copy-Item -Recurse . x", "Copy-Item -Path . -Destination x -Recurse", "cpi . x -Rec", "Copy-Item -Recurse . x; Get-Content x/.env"]) assert.ok(await crewRefused(c, d, ps(c)), c);
+		assert.equal((await gateWith("Copy-Item -Recurse src x", crew, { rating: 0, tool: ps("Copy-Item -Recurse src x") }, d)).verdict, undefined);
 	});
 });
