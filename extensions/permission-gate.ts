@@ -41,6 +41,9 @@
  * - CREW_SANDBOX set: a `bash` call is blocked unless the `bash` tool Pi calls is sandbox-bash's, and every `powershell` call is blocked
  *   (sandbox-bash has none, so it would run on the host): `bash-not-sandbox` (#250, ADR 0008).
  *
+ * The order of the bash/powershell checks above lives in `commandVerdict` (gate-rules.ts, ADR 0008); this file asks Jev for what it leaves to Jev.
+ * Every refusal note ends with ` [rule <id>]`. With CREW_ROLE and CREW_GATE_LOG set, one JSON line per bash/powershell call is appended (lib/gate-log.ts).
+ *
  * Fails closed: no UI (print/JSON mode, crew steps) -> anything that would ask is blocked.
  */
 
@@ -50,7 +53,8 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GATE_MARKER, markOncePerSession, sandboxVerdict } from "./lib/markers.ts";
 import { piShells } from "./lib/pi-shell.ts";
-import { FS_BUDGET, GATE_RULES_SCHEMA, RealPaths, bashSkipsDotfiles, withNested, withProcessSubstitutions, credentialReadIn, crewStateHit, environFileLink, feedsContentReader, gitConfigReadsIn, xargsFeedCredential, powershellListingReads, hasUnknownWrapperOption, isAllowedCommand, isDangerous, isOutbound, isReadOnly, isTier2Path, outsidePathsInCommand, parseAllowedCommands, parseTier2Globs, homeCredentialPaths, powershellOpaque, printsEnvironment, printsRemoteUrl, readerLinkHits, readerSuffixes, readsFileOperands, readsEnvironment, recursiveEnvironReader, relabelsObjects, replaceRefsMoved, shellSegments, tier2PathsAfterCds, tier2PathsInCommand, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, GATE_RULES_SCHEMA, RealPaths, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, isTier2Path, parseAllowedCommands, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
+import { appendGateLog, gateLogLine, logRating } from "./lib/gate-log.ts";
 
 const JEV_THRESHOLD = 0.3;
 
@@ -76,10 +80,11 @@ async function jevDestructiveProbability(command: string, ctx: ExtensionContext)
 	return answer?.type === "bool" ? answer.probability : undefined;
 }
 
-async function ask(ctx: ExtensionContext, title: string, detail: string) {
-	if (!ctx.hasUI) return { block: true as const, reason: `${title} (blocked: no UI to confirm): ${detail}` };
-	const choice = await ctx.ui.select(`⚠️ ${title}\n\n  ${detail}\n\nAllow?`, ["No", "Yes"]);
-	return choice === "Yes" ? undefined : { block: true as const, reason: `${title}: not approved` };
+/** A refusal: ask a person where there is a UI (only when the verdict may be asked), else the note, which ends with the rule. */
+async function refuse(ctx: ExtensionContext, v: GateVerdict) {
+	if (!v.ask || !ctx.hasUI) return { block: true as const, reason: v.note ?? ruleNote("blocked", v.rule) };
+	const choice = await ctx.ui.select(`⚠️ ${v.ask.title}\n\n  ${v.ask.detail}\n\nAllow?`, ["No", "Yes"]);
+	return choice === "Yes" ? undefined : { block: true as const, reason: ruleNote(`${v.ask.title}: not approved`, v.rule) };
 }
 
 const SIBLING_SANDBOX_BASH = join(dirname(fileURLToPath(import.meta.url)), "sandbox-bash.ts");
@@ -137,90 +142,58 @@ export function gateMarkerFailed(message: string) {
 	return { v: 1, version: null, schema: null, rules: null, list: null, run: null, exposes: null, runsCode: null, path: null, offIgnored: null, vars: null, error: message };
 }
 
+type Blocked = { block: true; reason: string } | undefined;
+
+/** One bash or powershell call: the sandbox check, the order function, and Jev for what the rules leave to it. */
+async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: Record<string, unknown> }, ctx: ExtensionContext, role: string | undefined): Promise<{ result: Blocked; decision: "allow" | "refuse" | "judge-allow" | "judge-ask"; rule: string; jev?: number | "unavailable" }> {
+	const tool = event.toolName as "bash" | "powershell";
+	if (process.env.CREW_SANDBOX) {
+		// powershell: sandbox-bash registers none, so any powershell tool runs on the host.
+		let why: string | undefined = tool === "powershell" ? "powershell tools run on the host, not in the sandbox" : undefined;
+		try {
+			const v = tool === "bash" ? sandboxVerdict(pi, SIBLING_SANDBOX_BASH) : undefined;
+			if (v && (v.reason === "no-bash-tool" || v.reason === "bash-not-sandbox")) why = `the active bash tool is ${v.source ?? "missing"}, not sandbox-bash`;
+		} catch (e) {
+			why = `the active bash tool could not be checked (${e instanceof Error ? e.message : String(e)})`;
+		}
+		if (why) return { result: { block: true, reason: ruleNote(`bash-not-sandbox: blocked, ${why}: this step must run in the sandbox`, "bash-not-sandbox") }, decision: "refuse", rule: "bash-not-sandbox" };
+	}
+	const v = commandVerdict({
+		tool, input: event.input, cwd: ctx.cwd, role, env: process.env,
+		// Pi's shell settings decide too, a project file only to be stricter (#75); bash's `*` matches no dotfile (#66).
+		skipsDotfiles: (command) => piShells(ctx.cwd).every((shell) => bashSkipsDotfiles(command, shell)),
+	});
+	if (v.verdict === "allow") return { result: undefined, decision: "allow", rule: v.rule };
+	if (v.verdict === "refuse") return { result: await refuse(ctx, v), decision: "refuse", rule: v.rule };
+	const command = String(event.input.command ?? "");
+	let probability: number | undefined;
+	try {
+		probability = await jevDestructiveProbability(command, ctx);
+	} catch {
+		probability = undefined;
+	}
+	if (probability === undefined) return { result: await refuse(ctx, askVerdict("Unchecked command (Jev unavailable)", command, v.rule)), decision: "judge-ask", rule: v.rule, jev: "unavailable" };
+	const jev = logRating(probability, JEV_THRESHOLD);
+	if (probability >= JEV_THRESHOLD) return { result: await refuse(ctx, askVerdict(`Jev: possibly destructive (${Math.round(probability * 100)}%)`, command, v.rule)), decision: "judge-ask", rule: v.rule, jev };
+	return { result: undefined, decision: "judge-allow", rule: v.rule, jev };
+}
+
 export default function (pi: ExtensionAPI) {
 	if (process.env.CREW_ROLE) markOncePerSession(pi, GATE_MARKER, () => gateMarker(process.env), gateMarkerFailed);
 	pi.on("tool_call", async (event, ctx) => {
 		const role = process.env.CREW_ROLE;
-		if ((event.toolName === "bash" || event.toolName === "powershell") && process.env.CREW_SANDBOX) {
-			// powershell: sandbox-bash registers none, so any powershell tool runs on the host.
-			let why: string | undefined = event.toolName === "powershell" ? "powershell tools run on the host, not in the sandbox" : undefined;
-			try {
-				const v = event.toolName === "bash" ? sandboxVerdict(pi, SIBLING_SANDBOX_BASH) : undefined;
-				if (v && (v.reason === "no-bash-tool" || v.reason === "bash-not-sandbox")) why = `the active bash tool is ${v.source ?? "missing"}, not sandbox-bash`;
-			} catch (e) {
-				why = `the active bash tool could not be checked (${e instanceof Error ? e.message : String(e)})`;
-			}
-			if (why) return { block: true, reason: `bash-not-sandbox: blocked, ${why}: this step must run in the sandbox` };
+		if (event.toolName === "bash" || event.toolName === "powershell") {
+			const call = await commandCall(pi, event, ctx, role);
+			if (role) appendGateLog(process.env.CREW_GATE_LOG, () => gateLogLine(event.toolCallId, event.toolName, event.input, { decision: call.decision, rule: call.rule, reason: call.result?.reason, jev: call.jev }));
+			return call.result;
 		}
 		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.
 		// One resolver per tool call: each folder is read once for all checks, and a crew role has a file-system budget.
 		const fsr = new RealPaths(role ? FS_BUDGET : Infinity);
-		const state = role ? crewStateHit(ctx.cwd, event.toolName, event.input, process.env.CREW_HOME, fsr) : undefined;
-		if (state) {
-			return { block: true, reason: `crew ${role} may not read or change crew's own state (the panel token, settings, job and run files): ${event.toolName}: ${state}` };
-		}
+		const state = role ? crewStateHit(ctx.cwd, event.toolName, event.input, process.env.CREW_HOME, fsr, process.env.CREW_GATE_LOG) : undefined;
+		if (role && state) return { block: true, reason: crewStateNote(role, event.toolName, state) };
 		// Person sessions never read crew's Tier 2 changes. A bad CREW_TIER2_EXCLUDE parses to [] (no excludes).
-		const extraTier2 = role ? { add: parseTier2Globs(process.env.CREW_TIER2_GLOBS), exclude: parseTier2Globs(process.env.CREW_TIER2_EXCLUDE) } : [];
-		if (event.toolName === "bash" || event.toolName === "powershell") {
-			const command = String(event.input.command ?? "");
-			if (role && isOutbound(command)) {
-				return { block: true, reason: `crew ${role} may not send work outside (the crew pushes after a human approves): ${command}` };
-			}
-			if (isDangerous(command)) return ask(ctx, "Dangerous command", command);
-			let outside: string[];
-			let readOnly: boolean;
-			let tier2: string[];
-			try {
-				const bash = event.toolName === "bash";
-				fsr.skipDotfiles = bash && piShells(ctx.cwd).every((shell) => bashSkipsDotfiles(command, shell)); // Pi's shell settings decide too, a project file only to be stricter (#75); bash's `*` matches no dotfile (#66)
-				// A script a command runs (`bash -c`, `zsh -c`) is scanned as its own command, under the same dotfile rule: the whole command's, so its `-O dotglob` or `-o globdots` counts (#75 review C3).
-				const scripts: string[] = [];
-				withNested(shellSegments(command, false), 0, scripts);
-				const scan = <T>(run: (text: string) => T[]): T[] => scripts.flatMap(run);
-				outside = role ? [...outsidePathsInCommand(ctx.cwd, command, fsr, bash), ...scan((t) => outsidePathsInCommand(ctx.cwd, t, fsr, bash))] : [];
-				readOnly = !outside.length && isReadOnly(command, ctx.cwd, bash, process.platform, fsr, !!role);
-				// A reader's plain word that is a link (`cat k`, k -> ~/.secret) names no path the scanners see.
-				const linked = readOnly ? [] : shellSegments(command).flatMap((w) => [w, ...readerSuffixes(w)]).flatMap((w) => (readsFileOperands(w, process.platform) ? readerLinkHits(ctx.cwd, w, fsr) : []));
-				// A credential file in the home folder (`~/.git-credentials`), in every session (#53).
-				tier2 = readOnly ? [] : [...new Set([...outside, ...tier2PathsInCommand(ctx.cwd, command, extraTier2, !!role, fsr, bash), ...scan((t) => tier2PathsInCommand(ctx.cwd, t, extraTier2, !!role, fsr, bash)), ...tier2PathsAfterCds(ctx.cwd, withNested(shellSegments(command, false), 0, []) ?? shellSegments(command), extraTier2, !!role, fsr, bash), ...linked, ...homeCredentialPaths(command, ctx.cwd)])];
-			} catch (e) {
-				return ask(ctx, `Command could not be checked (${e instanceof Error ? e.message : String(e)})`, command);
-			}
-			if (readOnly) return undefined;
-			if (tier2.length) return ask(ctx, `Command touches Tier 2 or unchecked path(s): ${tier2.join(", ")}`, command);
-			// A word that leads, through a symlink, to an environment file (`cat x`, x -> /proc/self/environ): not in the text;
-			// and a recursive read that starts at `/`, `/proc` or below it (`grep -r KEY /proc/self`, `rg KEY /`).
-			const segments = shellSegments(command);
-			// For the recursive readers a redirection's target is never a search start (`grep -r KEY > out` searches `.`); an input file
-			// stays a read (#55 follow-up). The link checks keep every target: `echo x > dangle` writes through a dangling link (review I4).
-			// A script a command runs (`bash -c`, `eval`, `env -S`) is read as the commands it holds; one that cannot be read is unchecked (#72).
-			const texts: string[] = [];
-			const nested = withProcessSubstitutions(command, withNested(shellSegments(command, false), 0, texts), texts);
-			const searches = nested ?? [];
-			const link = environFileLink(ctx.cwd, segments.flatMap((w) => w.slice(1)), fsr);
-			const recursive = searches.some((w) => !["follows", undefined].includes(recursiveEnvironReader(ctx.cwd, w, fsr)));
-			// Before the grants: what is on disk now (a granted `cat notes` after the worker made notes -> /proc/self/environ), and a
-			// command that only prints the environment. A dangling link counts here only as a reader's file operand.
-			const readerLink = environFileLink(ctx.cwd, segments.filter((w) => readsFileOperands(w, process.platform)).flatMap((w) => w.slice(1)), fsr);
-			// Crew roles: a recursive read that reaches a credential file in the project (`grep -r KEY .` with a .env), #48.
-			const credentialRead = !!role && searches.some((_, n) => credentialReadIn(ctx.cwd, searches, n, fsr) !== undefined);
-			// In every session: a remote URL listing, or a read of a git config file, when a URL there holds a token (#53).
-			const remote = printsRemoteUrl(ctx.cwd, command) || searches.some((_, n) => gitConfigReadsIn(ctx.cwd, searches, n, fsr) !== undefined || xargsFeedCredential(ctx.cwd, searches, n, fsr) !== undefined) || (event.toolName === "powershell" && powershellListingReads(ctx.cwd, command, fsr) !== undefined) || searches.some(relabelsObjects) || searches.some(hasUnknownWrapperOption) || searches.some((w, n) => feedsContentReader(w, searches, n)) || (!!role && replaceRefsMoved(command, searches));
-			if (link === "environ" || readerLink !== undefined || !nested || recursive || credentialRead || printsEnvironment(command) || remote || (event.toolName === "powershell" && powershellOpaque(command))) return ask(ctx, "Unchecked command", command);
-			if (role && parseAllowedCommands(process.env.CREW_GRANTED_COMMANDS).includes(command.trim())) return undefined;
-			if (role && isAllowedCommand(command, parseAllowedCommands(process.env.CREW_ALLOWED_COMMANDS))) return undefined;
-			// What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
-			if (readsEnvironment(command) || link !== undefined) return ask(ctx, "Unchecked command", command);
-			let probability: number | undefined;
-			try {
-				probability = await jevDestructiveProbability(command, ctx);
-			} catch {
-				probability = undefined;
-			}
-			if (probability === undefined) return ask(ctx, "Unchecked command (Jev unavailable)", command);
-			if (probability >= JEV_THRESHOLD) return ask(ctx, `Jev: possibly destructive (${Math.round(probability * 100)}%)`, command);
-			return undefined;
-		}
+		const extraTier2 = crewTier2Extra(role, process.env);
 
 		// Pi's read, grep, find and ls tools: a credential file in the home folder, or a git config file with a token URL (#53);
 		// for crew roles also a grep (Pi runs `rg --hidden`) that reaches a credential file in the project (#48).
@@ -228,22 +201,22 @@ export default function (pi: ExtensionAPI) {
 		try {
 			credential = toolReadsCredential(ctx.cwd, event.toolName, event.input as Record<string, unknown>, fsr, !!role);
 		} catch (e) {
-			return ask(ctx, `Path could not be checked (${e instanceof Error ? e.message : String(e)})`, event.toolName);
+			return refuse(ctx, askVerdict(`Path could not be checked (${e instanceof Error ? e.message : String(e)})`, event.toolName, "unchecked"));
 		}
-		if (credential) return ask(ctx, "Credential file", credential);
+		if (credential) return refuse(ctx, askVerdict("Credential file", credential, "credential"));
 
 		if (event.toolName === "edit" || event.toolName === "write") {
 			// `file_path`: an older or custom tool may name it so; Pi 1.5 types know only `path`.
 			const input = event.input as Record<string, unknown>;
 			const raw = String(input.path ?? input.file_path ?? "");
-			if (!raw) return ask(ctx, "File change with no path", event.toolName);
+			if (!raw) return refuse(ctx, askVerdict("File change with no path", event.toolName, "unchecked"));
 			let hit: string | undefined;
 			try {
 				hit = isTier2Path(ctx.cwd, raw, extraTier2, fsr);
 			} catch (e) {
-				return ask(ctx, `File change could not be checked (${e instanceof Error ? e.message : String(e)})`, raw);
+				return refuse(ctx, askVerdict(`File change could not be checked (${e instanceof Error ? e.message : String(e)})`, raw, "unchecked"));
 			}
-			if (hit) return ask(ctx, "Tier 2 file", hit);
+			if (hit) return refuse(ctx, askVerdict("Tier 2 file", hit, "tier2"));
 		}
 		return undefined;
 	});

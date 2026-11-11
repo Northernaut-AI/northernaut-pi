@@ -119,14 +119,14 @@ describe("the gate: a credential printer never reaches Jev (#52)", () => {
 				assert.deepEqual(asked, [], c);
 			}
 		}
-		assert.equal((await gateWith("gh auth token", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): gh auth token");
+		assert.equal((await gateWith("gh auth token", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): gh auth token [rule environment]");
 	});
 	test("person session: asked, never Jev; Yes runs it, No blocks it", async () => {
 		for (const c of SAMPLE) {
 			const yes = await gateWith(c, {}, { ui: "Yes" });
 			assert.deepEqual([yes.verdict, yes.asked], [undefined, []], c);
 			const no = await gateWith(c, {}, { ui: "No" });
-			assert.deepEqual([no.verdict?.reason, no.asked], ["Unchecked command: not approved", []], c);
+			assert.deepEqual([no.verdict?.reason, no.asked], ["Unchecked command: not approved [rule environment]", []], c);
 		}
 	});
 	test("`gh auth status` without -t and `yarn npm whoami --json` go to Jev as before", async () => {
@@ -201,7 +201,7 @@ describe("a recursive read that reaches a credential file in the project (#48)",
 		for (const c of ["grep -r KEY .", "rg --hidden KEY", "rg -uu KEY sub", "ag -u KEY", "ack KEY", "git grep --no-index KEY", "git grep --untracked KEY"]) {
 			for (const env of [{}, { CREW_GRANTED_COMMANDS: JSON.stringify([c]) }] as Record<string, string>[]) {
 				const { verdict, asked } = await gateWith(c, { CREW_ROLE: "worker", ...env }, { rating: 0 }, d);
-				assert.equal(verdict?.reason, `Unchecked command (blocked: no UI to confirm): ${c}`, c);
+				assert.equal(verdict?.reason, `Unchecked command (blocked: no UI to confirm): ${c} [rule credential]`, c);
 				assert.deepEqual(asked, [], c);
 			}
 		}

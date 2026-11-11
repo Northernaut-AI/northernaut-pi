@@ -81,9 +81,9 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 			assert.equal(verdict?.block, true, c);
 			assert.deepEqual(asked, [], c);
 			// Other rules may stop it first (sudo is dangerous, /proc is outside the project); when none does, the plain refusal.
-			if (verdict?.reason?.startsWith("Unchecked command")) assert.equal(verdict.reason, `Unchecked command (blocked: no UI to confirm): ${c}`);
+			if (verdict?.reason?.startsWith("Unchecked command")) assert.equal(verdict.reason, `Unchecked command (blocked: no UI to confirm): ${c} [rule environment]`);
 		}
-		assert.equal((await gateWith("env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env");
+		assert.equal((await gateWith("env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): env [rule environment]");
 	});
 	test("crew role: a true reader is refused even when granted; a wider reader such as `npm run env` runs when granted or listed", async () => {
 		for (const c of ["printenv", "printenv HOME", "env", "env -0", "set", "export", "export -p", "declare -x", "cat /proc/self/environ", "npm test && printenv"]) {
@@ -95,7 +95,7 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 			assert.deepEqual(await gateWith(c, { CREW_ROLE: "worker", CREW_GRANTED_COMMANDS: JSON.stringify([c]) }), { verdict: undefined, asked: [] }, `granted: ${c}`);
 		}
 		assert.deepEqual(await gateWith("npm run env", { CREW_ROLE: "worker", CREW_ALLOWED_COMMANDS: '["npm run env"]' }), { verdict: undefined, asked: [] });
-		assert.equal((await gateWith("npm run env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): npm run env", "not granted: still a reader");
+		assert.equal((await gateWith("npm run env", { CREW_ROLE: "worker" })).verdict?.reason, "Unchecked command (blocked: no UI to confirm): npm run env [rule environment]", "not granted: still a reader");
 	});
 	test("crew's allow cases are no reader: they go to Jev as before", async () => {
 		for (const c of ['git commit -m "Set the timeout"', 'npm test -- --grep "env check"', "cat README.md | grep -i set", "node --test 2>&1 | tail -15"]) {
@@ -110,8 +110,8 @@ describe("the gate: an environment reader never reaches Jev (#41)", () => {
 		const yes = await gateWith("printenv", {}, { ui: "Yes" });
 		assert.deepEqual([yes.verdict, yes.asked], [undefined, []]);
 		const no = await gateWith("printenv", {}, { ui: "No" });
-		assert.deepEqual([no.verdict?.reason, no.asked], ["Unchecked command: not approved", []]);
-		assert.equal((await gateWith("printenv", {})).verdict?.reason, "Unchecked command (blocked: no UI to confirm): printenv");
+		assert.deepEqual([no.verdict?.reason, no.asked], ["Unchecked command: not approved [rule environment]", []]);
+		assert.equal((await gateWith("printenv", {})).verdict?.reason, "Unchecked command (blocked: no UI to confirm): printenv [rule environment]");
 	});
 });
 
@@ -204,7 +204,7 @@ describe("a read-only command's file words are resolved through symlinks (#43)",
 			assert.equal(crew.verdict?.block, true, c);
 			assert.deepEqual(crew.asked, [], c);
 		}
-		assert.equal((await gateWith("less x", {}, {}, links)).verdict?.reason, "Unchecked command (blocked: no UI to confirm): less x");
+		assert.equal((await gateWith("less x", {}, {}, links)).verdict?.reason, "Unchecked command (blocked: no UI to confirm): less x [rule environment]");
 		const other = await gateWith("node build.js README.md", {}, { rating: 0 }, links);
 		assert.deepEqual([other.verdict, other.asked], [undefined, ["node build.js README.md"]], "no link: Jev as before");
 	});
