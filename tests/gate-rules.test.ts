@@ -278,6 +278,7 @@ describe("Tier 2 paths", () => {
 		assert.ok(DEFAULT_TIER2.includes(".npmrc") && DEFAULT_TIER2.includes("**/.npmrc"));
 		for (const p of [".npmrc", "web/.npmrc", "a/b/.npmrc"]) assert.ok(isTier2Path(dir, p), p);
 		assert.deepEqual(tier2PathsInCommand(dir, "echo registry=http://x > .npmrc"), [".npmrc"]);
+		for (const p of [".gitattributes", "web/.gitattributes"]) assert.ok(DEFAULT_TIER2.includes("**/.gitattributes") && isTier2Path(dir, p), p);
 		assert.equal(isTier2Path(dir, ".npmrc", { add: [], exclude: [".npmrc", "**/.npmrc"] }), undefined);
 	});
 
@@ -316,7 +317,7 @@ describe(".git is always Tier 2", () => {
 		for (const p of [".git/hooks/pre-commit", ".git/config", "sub/.git/config", ".git", "sub/.git", "sub\\.git\\hooks\\x", ".GIT/config", "@.git/config", "@.git/hooks/pre-commit", ".git./config", ".git /config", ".git../config", "GIT~1/config", "sub/git~2/hooks/x", ".git::$INDEX_ALLOCATION/config", ".git::$INDEX_ALLOCATION", ".git\u00A0/config", "file://" + bare.replace(/\\/g, "/") + "/.git/config"]) {
 			test(`${name}: ${p} is Tier 2`, () => assert.ok(isTier2Path(proj, p)));
 		}
-		for (const p of [".gitignore", ".gitattributes", "src/git.ts", "src/my.git.ts", "src/.github/x.yml", ".gitmodules", "x/.git.bak/y", "@src/git.ts", "src/git~/x"]) {
+		for (const p of [".gitignore", "src/git.ts", "src/my.git.ts", "src/.github/x.yml", ".gitmodules", "x/.git.bak/y", "@src/git.ts", "src/git~/x"]) {
 			test(`${name}: ${p} is not Tier 2`, () => assert.equal(isTier2Path(proj, p), undefined));
 		}
 	}
