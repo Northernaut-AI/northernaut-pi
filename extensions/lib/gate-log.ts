@@ -22,6 +22,9 @@ export interface GateLogLine {
 	tooLong: boolean;
 	/** Jev's rating of the command (3 decimals, never rounded across the 0.3 cut) or "unavailable"; absent when Jev did not run. */
 	jev?: number | "unavailable";
+	/** Shadow fields (ADR 0008, phase 2b), never acted on. `exposes`: Jev's second question (probability, `null` when Jev answered none); only when it was asked. `runsCode`: a part matches RUNS_CODE on a host step with `run` 0. */
+	exposes?: number | null;
+	runsCode?: true;
 	/** SHA-256 of each top-level value of the input but the path keys, as crew's `inputDigest`. */
 	input: Record<string, string>;
 }
@@ -46,13 +49,13 @@ function cutKeepingRule(reason: string, rule: string): string {
 	return reason.endsWith(suffix) ? reason.slice(0, -suffix.length).slice(0, 300) + suffix : reason.slice(0, 300);
 }
 
-export function gateLogLine(id: string, tool: string, input: Record<string, unknown>, r: { decision: GateLogLine["decision"]; rule: string; reason?: string; jev?: number | "unavailable" }): GateLogLine {
+export function gateLogLine(id: string, tool: string, input: Record<string, unknown>, r: { decision: GateLogLine["decision"]; rule: string; reason?: string; jev?: number | "unavailable"; exposes?: number | null; runsCode?: boolean }): GateLogLine {
 	const command = String(input.command ?? "").trim();
 	return {
 		tool_use_id: id, tool, decision: r.decision, rule: r.rule, parts: null,
 		...(r.reason !== undefined ? { reason: cutKeepingRule(r.reason, r.rule) } : {}),
 		command: command.slice(0, 120), tooLong: command.length > 2000,
-		...(r.jev !== undefined ? { jev: r.jev } : {}), input: inputDigest(input),
+		...(r.jev !== undefined ? { jev: r.jev } : {}), ...(r.exposes !== undefined ? { exposes: r.exposes } : {}), ...(r.runsCode ? { runsCode: true as const } : {}), input: inputDigest(input),
 	};
 }
 

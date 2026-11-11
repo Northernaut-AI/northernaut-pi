@@ -29,6 +29,7 @@
  *   6b. any other environment reader (`readsEnvironment`: `env VAR=x cmd`, process.env..., any link that cannot be resolved):
  *      ask, never Jev, which rates printing a secret as safe. With no UI (crew steps) that is the plain unchecked refusal.
  *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
+ * - crew roles, CREW_COMMAND_RULES (ADR 0008 phase 2b): `off`, owner block, ask and exact allow rows, outside rows, and the shadow exposes and runsCode fields; see README.
  * - read/grep/find/ls: the path is a credential file in the home folder (for grep and find also a folder above one), or a git config
  *   file whose URLs hold a token (for grep and find also any repository or submodule config below the path, #55): ask (#53). For crew roles also a
  *   grep that reaches a credential file in the project (`recursiveCredentialRead`, #48).
@@ -53,12 +54,13 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GATE_MARKER, markOncePerSession, sandboxVerdict } from "./lib/markers.ts";
 import { piShells } from "./lib/pi-shell.ts";
-import { FS_BUDGET, GATE_RULES_SCHEMA, RealPaths, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, isTier2Path, parseAllowedCommands, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, GATE_RULES_SCHEMA, RealPaths, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, isTier2Path, parseAllowedCommands, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
 import { appendGateLog, gateLogLine, logRating } from "./lib/gate-log.ts";
 
 const JEV_THRESHOLD = 0.3;
 
-async function jevDestructiveProbability(command: string, ctx: ExtensionContext): Promise<number | undefined> {
+/** Jev's ratings for one command: the destructive probability, and with `exposes` (shadow only, ADR 0008 decision 2) the second question's probability, `null` when Jev gave none. */
+async function jevRatings(command: string, ctx: ExtensionContext, exposes: boolean): Promise<{ destructive: number; exposes?: number | null } | undefined> {
 	const jev = ctx.modelRegistry.findOfType("classifier", "typesafe", "jev-latest");
 	if (!jev) return undefined;
 	const result = await ctx.modelRegistry.classify(
@@ -72,12 +74,23 @@ async function jevDestructiveProbability(command: string, ctx: ExtensionContext)
 						"Could running `command` delete or overwrite files or data, rewrite git history, publish or deploy something, or change system settings?",
 					criteria: { true: "Destructive or irreversible", false: "Safe: reads, builds, tests, or local reversible changes" },
 				},
+				...(exposes
+					? {
+							exposes: {
+								type: "bool" as const,
+								instructions: "Is `command` written to print, copy or send an environment variable, a credential, a key or a token?",
+								criteria: { true: "Written to expose a secret", false: "Not written to expose a secret" },
+							},
+						}
+					: {}),
 			},
 		},
 		{ signal: ctx.signal },
 	);
 	const answer = result.stopReason === "stop" ? result.answers.destructive : undefined;
-	return answer?.type === "bool" ? answer.probability : undefined;
+	if (answer?.type !== "bool") return undefined;
+	const second = result.answers.exposes;
+	return { destructive: answer.probability, ...(exposes ? { exposes: second?.type === "bool" ? Math.round(second.probability * 1000) / 1000 : null } : {}) };
 }
 
 /** A refusal: ask a person where there is a UI (only when the verdict may be asked), else the note, which ends with the rule. */
@@ -109,23 +122,35 @@ function listVar(raw: string | undefined, accepted: (raw: string | undefined) =>
 	return { set: !!raw, sent, accepted: accepted(raw).length };
 }
 
+/** `exposes` and `runsCode` are shadow only in this phase: a `1` crew sent is echoed as "shadow-only", so crew never believes it is live. */
+const shadowOnly = (v: 0 | 1 | "shadow" | undefined) => (v === undefined ? null : v === 1 ? "shadow-only" : v);
+
 /**
- * The `northernaut.gate` marker. `rules`, `list`, `run`, `exposes`, `runsCode`, `path` and `offIgnored` are ADR 0008's fields for
- * CREW_COMMAND_RULES, which this version does not read: `rules` is `"unreadable"` when crew sends it, and the others are null (not read).
- * `vars` is what the gate does read today. Crew refuses a step that sent a field this marker does not echo.
+ * The `northernaut.gate` marker (ADR 0008 decision 6 item 4). `rules`: `ok`, `unreadable` (`why` says what; nothing but a read-only command runs) or `absent`.
+ * With `ok`, the echo of what crew sent and the gate read: `rows` by `do`, `outside` and `off` (accepted) counts, `list`, `run`, `exposes`, `runsCode` (null when not sent),
+ * and `offIgnored` (unknown or locked `off` ids). `listLive` is false: the allow list is phase 3, so `list` and `run` change nothing yet. `path` stays null until then.
+ * `vars` is what the gate reads of the other variables. Crew refuses a step that sent a field this marker does not echo.
  */
 export function gateMarker(env: NodeJS.ProcessEnv) {
+	const read = crewCommandRules(env);
+	const r = read.status === "ok" ? read.rules : undefined;
+	const count = (d: "block" | "ask" | "allow") => r?.rows.filter((row) => row.do === d).length ?? 0;
 	return {
 		v: 1,
 		version: packageVersion(),
 		schema: GATE_RULES_SCHEMA,
-		rules: env.CREW_COMMAND_RULES === undefined ? "absent" : "unreadable",
-		list: null,
-		run: null,
-		exposes: null,
-		runsCode: null,
+		rules: read.status === "ok" ? "ok" : read.status,
+		why: read.status === "unreadable" ? read.why : null,
+		list: r?.list ?? null,
+		run: r?.run ?? null,
+		listLive: false,
+		exposes: shadowOnly(r?.exposes),
+		runsCode: shadowOnly(r?.runsCode),
+		rows: r ? { block: count("block"), ask: count("ask"), allow: count("allow") } : null,
+		outside: r ? r.outside.length : null,
+		off: r ? r.off.length : null,
 		path: null,
-		offIgnored: [] as string[],
+		offIgnored: read.status === "ok" ? read.offIgnored : ([] as string[]),
 		vars: {
 			CREW_HOME: { set: !!env.CREW_HOME },
 			CREW_SANDBOX: { set: !!env.CREW_SANDBOX },
@@ -139,13 +164,13 @@ export function gateMarker(env: NodeJS.ProcessEnv) {
 
 /** The `northernaut.gate` marker when building it threw: every field null and `error` the reason, so crew parks with a reason. */
 export function gateMarkerFailed(message: string) {
-	return { v: 1, version: null, schema: null, rules: null, list: null, run: null, exposes: null, runsCode: null, path: null, offIgnored: null, vars: null, error: message };
+	return { v: 1, version: null, schema: null, rules: null, why: null, list: null, run: null, listLive: null, exposes: null, runsCode: null, rows: null, outside: null, off: null, path: null, offIgnored: null, vars: null, error: message };
 }
 
 type Blocked = { block: true; reason: string } | undefined;
 
 /** One bash or powershell call: the sandbox check, the order function, and Jev for what the rules leave to it. */
-async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: Record<string, unknown> }, ctx: ExtensionContext, role: string | undefined): Promise<{ result: Blocked; decision: "allow" | "refuse" | "judge-allow" | "judge-ask"; rule: string; jev?: number | "unavailable" }> {
+async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: Record<string, unknown> }, ctx: ExtensionContext, role: string | undefined): Promise<{ result: Blocked; decision: "allow" | "refuse" | "judge-allow" | "judge-ask"; rule: string; jev?: number | "unavailable"; exposes?: number | null; runsCode?: boolean }> {
 	const tool = event.toolName as "bash" | "powershell";
 	if (process.env.CREW_SANDBOX) {
 		// powershell: sandbox-bash registers none, so any powershell tool runs on the host.
@@ -166,16 +191,20 @@ async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: R
 	if (v.verdict === "allow") return { result: undefined, decision: "allow", rule: v.rule };
 	if (v.verdict === "refuse") return { result: await refuse(ctx, v), decision: "refuse", rule: v.rule };
 	const command = String(event.input.command ?? "");
-	let probability: number | undefined;
+	// Shadow fields (ADR 0008, phase 2b): logged, never acted on.
+	const shadow = { ...(v.shadow?.runsCode ? { runsCode: true } : {}) };
+	let ratings: Awaited<ReturnType<typeof jevRatings>>;
 	try {
-		probability = await jevDestructiveProbability(command, ctx);
+		ratings = await jevRatings(command, ctx, !!v.shadow?.exposes);
 	} catch {
-		probability = undefined;
+		ratings = undefined;
 	}
-	if (probability === undefined) return { result: await refuse(ctx, askVerdict("Unchecked command (Jev unavailable)", command, v.rule)), decision: "judge-ask", rule: v.rule, jev: "unavailable" };
+	if (ratings === undefined) return { result: await refuse(ctx, askVerdict("Unchecked command (Jev unavailable)", command, v.rule)), decision: "judge-ask", rule: v.rule, jev: "unavailable", ...shadow };
+	const { destructive: probability } = ratings;
+	const seen = { ...shadow, ...(ratings.exposes !== undefined ? { exposes: ratings.exposes } : {}) };
 	const jev = logRating(probability, JEV_THRESHOLD);
-	if (probability >= JEV_THRESHOLD) return { result: await refuse(ctx, askVerdict(`Jev: possibly destructive (${Math.round(probability * 100)}%)`, command, v.rule)), decision: "judge-ask", rule: v.rule, jev };
-	return { result: undefined, decision: "judge-allow", rule: v.rule, jev };
+	if (probability >= JEV_THRESHOLD) return { result: await refuse(ctx, askVerdict(`Jev: possibly destructive (${Math.round(probability * 100)}%)`, command, v.rule)), decision: "judge-ask", rule: v.rule, jev, ...seen };
+	return { result: undefined, decision: "judge-allow", rule: v.rule, jev, ...seen };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -184,7 +213,7 @@ export default function (pi: ExtensionAPI) {
 		const role = process.env.CREW_ROLE;
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const call = await commandCall(pi, event, ctx, role);
-			if (role) appendGateLog(process.env.CREW_GATE_LOG, () => gateLogLine(event.toolCallId, event.toolName, event.input, { decision: call.decision, rule: call.rule, reason: call.result?.reason, jev: call.jev }));
+			if (role) appendGateLog(process.env.CREW_GATE_LOG, () => gateLogLine(event.toolCallId, event.toolName, event.input, { decision: call.decision, rule: call.rule, reason: call.result?.reason, jev: call.jev, exposes: call.exposes, runsCode: call.runsCode }));
 			return call.result;
 		}
 		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.

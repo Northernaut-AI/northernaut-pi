@@ -32,7 +32,7 @@ const repo = (name: string, files: Record<string, string>) => {
 	return d;
 };
 /** The gate with a Jev that rates every command safe; `ui` answers a question "No", so a question blocks. */
-async function verdict(command: string, cwd: string, role: boolean, tool = "bash"): Promise<{ block?: boolean; reason?: string } | undefined> {
+async function verdict(command: string, cwd: string, role: boolean, tool = "bash", rules?: string): Promise<{ block?: boolean; reason?: string } | undefined> {
 	const ctx = {
 		cwd,
 		hasUI: !role,
@@ -42,14 +42,16 @@ async function verdict(command: string, cwd: string, role: boolean, tool = "bash
 	};
 	let h: ((event: unknown, ctx: unknown) => Promise<unknown>) | undefined;
 	gate({ on: (name: string, fn: typeof h) => { if (name === "tool_call") h = fn; } } as never);
-	const saved = process.env.CREW_ROLE;
+	const saved = [process.env.CREW_ROLE, process.env.CREW_COMMAND_RULES];
 	if (role) process.env.CREW_ROLE = "worker";
 	else delete process.env.CREW_ROLE;
+	if (rules) process.env.CREW_COMMAND_RULES = rules;
+	else delete process.env.CREW_COMMAND_RULES;
 	try {
 		return (await h!({ toolName: tool, input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined;
 	} finally {
-		if (saved === undefined) delete process.env.CREW_ROLE;
-		else process.env.CREW_ROLE = saved;
+		[process.env.CREW_ROLE, process.env.CREW_COMMAND_RULES] = saved;
+		for (const k of ["CREW_ROLE", "CREW_COMMAND_RULES"] as const) if (process.env[k] === undefined) delete process.env[k];
 	}
 }
 
@@ -116,6 +118,26 @@ describe("regression corpus (#46): common commands in a normal repository pass t
 		test(command, async () => {
 			assert.equal(await verdict(command, d, true), undefined, `crew refused: ${command}`);
 			assert.equal(await verdict(command, d, false), undefined, `a person was asked: ${command}`);
+		});
+	}
+});
+
+/**
+ * ADR 0008 phase 2b: a crew role that carries owner rules which none of these commands match runs the same corpus with no refusal: block and ask rows for unrelated
+ * programs, an exact allow row, `off`, an outside allow row, and the shadow fields (exposes and runsCode are never acted on).
+ */
+const OWNER_RULES = JSON.stringify({
+	v: 1, list: 1, run: 1, exposes: "shadow", runsCode: "shadow", off: ["danger:rm-rf", "danger:git-clean"],
+	rows: [
+		{ id: "tf", do: "block", cmd: "terraform apply*", note: "no deploys" }, { id: "kube", do: "ask", cmd: "kubectl delete*" }, { id: "dep", do: "block", cmd: "make deploy" },
+		{ id: "ok", do: "allow", cmd: "npm run release*" },
+	],
+	outside: [{ id: "apps", do: "allow", path: "/Applications" }, { id: "tmp", do: "ask", path: "/private/tmp/crewdiag*" }],
+});
+describe("regression corpus (ADR 0008 2b): the same commands pass for a crew role that carries owner rules", () => {
+	for (const command of CORPUS) {
+		test(command, async () => {
+			assert.equal(await verdict(command, d, true, "bash", OWNER_RULES), undefined, `crew refused: ${command}`);
 		});
 	}
 });

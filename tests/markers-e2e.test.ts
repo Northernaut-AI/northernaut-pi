@@ -111,10 +111,13 @@ describe("markers inside real Pi 1.5.2", () => {
 		assert.deepEqual((d.vars as Record<string, unknown>).CREW_TIER2_GLOBS, { set: false, sent: null, accepted: 0 });
 	});
 
-	test("gate: reads CREW_TIER2_GLOBS and reports CREW_COMMAND_RULES as unreadable; no marker for a person", (t) => {
+	test("gate: reads CREW_TIER2_GLOBS and CREW_COMMAND_RULES (echo, then unreadable); no marker for a person", (t) => {
 		if (!needPi(t)) return;
-		const d = run([ext("permission-gate")], { CREW_ROLE: "worker", CREW_TIER2_GLOBS: '["a/**","b/**"]', CREW_COMMAND_RULES: '{"v":1}' }).markers("northernaut.gate")[0].message!.details!;
-		assert.deepEqual([d.rules, (d.vars as Record<string, unknown>).CREW_TIER2_GLOBS], ["unreadable", { set: true, sent: 2, accepted: 2 }]);
+		const rules = JSON.stringify({ v: 1, exposes: 1, rows: [{ id: "a", do: "block", cmd: "terraform apply" }, { id: "b", do: "ask", cmd: "x" }], off: ["danger:rm-rf", "danger:sudo"] });
+		const d = run([ext("permission-gate")], { CREW_ROLE: "worker", CREW_TIER2_GLOBS: '["a/**","b/**"]', CREW_COMMAND_RULES: rules }).markers("northernaut.gate")[0].message!.details!;
+		assert.deepEqual([d.rules, d.rows, d.exposes, d.off, d.offIgnored, (d.vars as Record<string, unknown>).CREW_TIER2_GLOBS], ["ok", { block: 1, ask: 1, allow: 0 }, "shadow-only", 1, ["danger:sudo"], { set: true, sent: 2, accepted: 2 }]);
+		const bad = run([ext("permission-gate")], { CREW_ROLE: "worker", CREW_COMMAND_RULES: '{"v":2}' }).markers("northernaut.gate")[0].message!.details!;
+		assert.deepEqual([bad.rules, bad.why, bad.rows], ["unreadable", "v is not 1", null]);
 		const person = run([ext("permission-gate")], {});
 		assert.equal(person.markers("northernaut.gate").length, 0);
 	});
