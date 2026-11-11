@@ -2576,7 +2576,7 @@ describe("#79 fix round 1, group 7: xargs and parallel that feed a content reade
 	after(() => rmSync(base, { recursive: true, force: true }));
 	const crew = { CREW_ROLE: "worker" };
 	const d = fixRepo(base, "r", { "src/a.ts": "FAKE\n", ".gitignore": ".env\n", ".env": "FAKE=1\n" }, ["src/a.ts", ".gitignore"]).d;
-	const FEEDS = ["ls -a | xargs grep FAKE", "fd -H . | xargs cat", "git ls-files -o | xargs cat", "ls | xargs -I{} cat {}", "ls | xargs -n1 head", "ls | xargs -0 rg FAKE", "echo x | xargs rg FAKE src", "ls | timeout 5 xargs cat", "ls | xargs git show",
+	const FEEDS = ["ls -a | xargs grep FAKE", "fd -H . | xargs cat", "git ls-files -o | xargs cat", "ls | xargs -I{} cat {}", "ls | xargs -n1 head", "ls | xargs -0 rg FAKE", "ls | timeout 5 xargs cat", "ls | xargs git show",
 		"parallel rg --hidden ::: FAKE", "parallel -j1 rg --hidden ::: FAKE", "parallel --jobs 1 rg --hidden ::: FAKE", "parallel cat ::: .env", "ls | parallel grep FAKE", "parallel -j 2 cat :::: list"];
 	test("each is refused for crew and asked for a person", async () => {
 		for (const c of FEEDS) {
@@ -2585,7 +2585,7 @@ describe("#79 fix round 1, group 7: xargs and parallel that feed a content reade
 		}
 	});
 	test("xargs and parallel that run no reader still run", async () => {
-		for (const c of ["ls | xargs echo", "ls | xargs -n1 mkdir -p", "parallel echo ::: a b"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
+		for (const c of ["ls | xargs echo", "ls | xargs -n1 mkdir -p", "parallel echo ::: a b", "echo x | xargs rg FAKE src"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
 	});
 });
 

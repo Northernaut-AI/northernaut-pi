@@ -193,3 +193,37 @@ describe("#88: quoted shell text, xargs and pax lists, option clusters, PowerShe
 		await runs("cd node_modules && grep -r FAKE pkg", clean);
 	});
 });
+
+describe("#88 review round 1: over-refusals run, in a clean repository and beside a git-ignored .env", () => {
+	/** The usual project: a git-ignored `.env` at the root. */
+	const real = repo({ ...common, ".gitignore": "node_modules\n.env\n", "list.txt": "src/a.ts\n", ".env": "FAKE=1\n" }, ["src/a.ts", "src/b.ts", "package.json", ".gitignore", "list.txt"]);
+	const top = repo({ ...common, "node_modules/pkg/.env": "FAKE=1\n" });
+
+	test("I1, I2: a list that names no file, or a program that takes names and not content, runs, in a clean repository and beside a git-ignored .env", async () => {
+		for (const c of ["docker ps -q | xargs docker stop", "pgrep node | xargs kill", "lsof -ti :3000 | xargs kill", "cat list.txt | xargs eslint", "find . -name node_modules -prune -o -name '*.ts' -print | xargs eslint", "git ls-files | xargs wc -l",
+			"find . -name '*.ts' | xargs grep -l foo", "find . -name '*.ts' | xargs grep -c foo", "docker images -q | xargs docker rmi", "kubectl get pods -o name | xargs kubectl delete", "pgrep x | xargs cat", "cat pids.txt | xargs kill -9", "find . -name '*.pid' | xargs kill"]) for (const d of [clean, real]) await runs(c, d);
+	});
+	test("I1: a program that prints file content, or runs code, still reads the names it is fed", async () => {
+		for (const c of ["ls -a | xargs rev", "find . -type f | xargs cat", "find . -maxdepth 1 | xargs head", "ls -a | xargs sh -c 'cat \"$@\"' _", "cat list.txt | xargs mytool", "ls -a | xargs mytool", "ls -a | xargs grep foo", "git ls-files -o | xargs cat", "echo -e '.\\x65nv' | xargs cat", "printf '.\\145nv' | xargs rev", "git status --ignored | xargs cat"]) await stops(c, real);
+		for (const c of ["ls src | xargs cat", "git ls-files | xargs cat", "find . -name '*.ts' | xargs cat", "docker ps -q | xargs cat", "docker ps -q | xargs mytool", "mytool list | xargs mytool2", "echo a b | xargs cat", "git ls-files -z | xargs -0 cat"]) await runs(c, real);
+	});
+	test("I3: a big git-ignored node_modules does not make a recursive read ask; a package that ships a credential file still does", async () => {
+		const huge = repo({ ...common }); // 52 000 entries, over WALK_ENTRIES
+		for (let p = 0; p < 52; p++) {
+			const dir = join(huge, "node_modules", `p${p}`, "lib");
+			mkdirSync(dir, { recursive: true });
+			for (let f = 0; f < 1000; f++) writeFileSync(join(dir, `f${f}.js`), "");
+		}
+		for (const c of ["rg -uu foo", "grep -r foo .", "grep -rn foo .", "cp -r . out"]) await runs(c, huge);
+		for (const c of ["rg -uu FAKE", "grep -r FAKE ."]) await stops(c, top);
+	});
+	test("I4: jq reads env only as the builtin or $ENV, not as a field name or a string", async () => {
+		for (const c of ["jq '.env' package.json", "jq -r '.scripts.env' package.json", "jq 'has(\"env\")' package.json", "jq '.env.NODE_ENV' package.json", "jq '.[\"env\"]' package.json", "jq -n '\"env\"'"]) await runs(c, clean);
+		for (const c of ["jq -n env", "jq -n 'env.HOME'", "jq -n '$ENV'", "jq -n '\"x\" | env'", "jq '{env}' package.json"]) await stops(c, clean);
+	});
+	test("I5: a PowerShell -Filter or -Include that cannot match a credential name narrows the listing", async () => {
+		for (const c of ["Get-ChildItem -Recurse -Filter *.ts | Select-String foo", "Get-ChildItem -Recurse -Include *.ts,*.tsx | Select-String foo", "gci -r -Filter:*.ts | sls foo"]) await runs(c, real, "powershell");
+		for (const c of ["Get-ChildItem -Recurse -Include *.ts,.env | Select-String foo", "Get-ChildItem -Recurse | Select-String foo"]) await crewStops(c, real, "powershell");
+		await stops("Get-ChildItem -Recurse -Filter .env* | Select-String foo", real, "powershell");
+	});
+});

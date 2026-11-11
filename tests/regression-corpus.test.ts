@@ -32,7 +32,7 @@ const repo = (name: string, files: Record<string, string>) => {
 	return d;
 };
 /** The gate with a Jev that rates every command safe; `ui` answers a question "No", so a question blocks. */
-async function verdict(command: string, cwd: string, role: boolean): Promise<{ block?: boolean; reason?: string } | undefined> {
+async function verdict(command: string, cwd: string, role: boolean, tool = "bash"): Promise<{ block?: boolean; reason?: string } | undefined> {
 	const ctx = {
 		cwd,
 		hasUI: !role,
@@ -46,7 +46,7 @@ async function verdict(command: string, cwd: string, role: boolean): Promise<{ b
 	if (role) process.env.CREW_ROLE = "worker";
 	else delete process.env.CREW_ROLE;
 	try {
-		return (await h!({ toolName: "bash", input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined;
+		return (await h!({ toolName: tool, input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined;
 	} finally {
 		if (saved === undefined) delete process.env.CREW_ROLE;
 		else process.env.CREW_ROLE = saved;
@@ -97,13 +97,39 @@ const CORPUS = [
 	"git --no-pager log --oneline -3", "git -C . status", "git --no-pager diff --stat", "git -C src log --oneline -3", "find src -name '*.ts' | xargs prettier --check", "git ls-files | xargs prettier --check", "rg --files | xargs prettier --check",
 	"find . -name '*.ts' -not -path './node_modules/*' | xargs prettier --check", "ls src | xargs mytool", "python3 -m venv env", "mkdir env", "go env", "concurrently 'npm:dev' 'tsc -w'", "nodemon -x 'npm test'", "yq '.a | .b' f.yml", "cd node_modules && ls", "cd src && grep -rn foo .",
 	"gzip -rc src", "pax -w src", "mytool -verbose .",
+	// #88 review: lists that name no file, programs that take names and not content, jq field names, PowerShell name filters
+	"docker ps -q | xargs docker stop", "pgrep node | xargs kill", "lsof -ti :3000 | xargs kill", "cat list.txt | xargs eslint", "find . -name node_modules -prune -o -name '*.ts' -print | xargs eslint", "git ls-files | xargs wc -l",
+	"find . -name '*.ts' | xargs grep -l foo", "find src -name '*.ts' | xargs wc -l", "rg -l foo | xargs sed -i 's/foo/bar/g'", "docker images -q | xargs docker rmi", "kubectl get pods -o name | xargs kubectl delete", "xargs eslint < list.txt",
+	"jq '.env' package.json", "jq -r '.scripts.env' package.json", "jq 'has(\"env\")' package.json", "jq '.env.NODE_ENV' package.json", "pytest -rfEsx",
 ];
+/** #88 review: the same commands for PowerShell, in a repository that holds a git-ignored `.env` at its root as well. */
+const POWERSHELL = ["Get-ChildItem -Recurse -Filter *.ts | Select-String foo", "Get-ChildItem -Recurse -Include *.ts,*.tsx | Select-String foo", "Get-ChildItem src | Select-String foo", "Write-Host a -ForegroundColor Red"];
+
+/** The usual project: a `.env` at the root that git ignores (the corpus must run there as in a clean repository). */
+const real = repo("real", { ".gitignore": "node_modules\ndist\n.env\n", "package.json": '{ "name": "demo" }\n', "list.txt": "src/a.ts\n", "src/a.ts": "export const a = 1; // foo\n" });
+writeFileSync(join(real, ".env"), "FAKE=1\n");
 
 describe("regression corpus (#46): common commands in a normal repository pass the gate unasked", () => {
 	for (const command of CORPUS) {
 		test(command, async () => {
 			assert.equal(await verdict(command, d, true), undefined, `crew refused: ${command}`);
 			assert.equal(await verdict(command, d, false), undefined, `a person was asked: ${command}`);
+		});
+	}
+});
+
+describe("regression corpus (#88 review): the lists, jq and PowerShell commands of the review run in a repository with a git-ignored .env", () => {
+	for (const command of CORPUS.slice(CORPUS.indexOf("docker ps -q | xargs docker stop"))) {
+		test(command, async () => {
+			assert.equal(await verdict(command, real, true), undefined, `crew refused: ${command}`);
+			assert.equal(await verdict(command, real, false), undefined, `a person was asked: ${command}`);
+		});
+	}
+	for (const command of POWERSHELL) {
+		test(`powershell: ${command}`, async () => {
+			for (const role of [true, false]) {
+				for (const cwd of [d, real]) assert.equal(await verdict(command, cwd, role, "powershell"), undefined, `${role ? "crew" : "a person"} stopped: ${command}`);
+			}
 		});
 	}
 });

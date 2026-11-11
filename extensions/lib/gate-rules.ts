@@ -819,7 +819,7 @@ export function recursiveCredentialRead(cwd: string, words: string[], fsr = new 
  * Programs whose `-r`/`-R` never reads the files of a tree the gate must check: the other search tools (their own rules), and programs that list, delete,
  * change modes, sort, filter or run others (`sort -r`, `jq -r`, `rm -r`, `pnpm -r`, `pip install -r`).
  */
-const SAFE_RECURSIVE = new Set(["grep", "egrep", "fgrep", "rgrep", "ugrep", "ug", "rg", "ag", "ack", "ack-grep", "find", "git", "gh", "rm", "rmdir", "chmod", "chown", "chgrp", "mkdir", "touch", "ls", "dir", "du", "tree", "sort", "uniq", "jq", "sed", "gsed", "tail", "head", "tr",
+const SAFE_RECURSIVE = new Set(["pytest", "py.test", "gci", "get-childitem", "grep", "egrep", "fgrep", "rgrep", "ugrep", "ug", "rg", "ag", "ack", "ack-grep", "find", "git", "gh", "rm", "rmdir", "chmod", "chown", "chgrp", "mkdir", "touch", "ls", "dir", "du", "tree", "sort", "uniq", "jq", "sed", "gsed", "tail", "head", "tr",
 	"npm", "pnpm", "yarn", "bun", "bunx", "npx", "pip", "pip3", "pipx", "uv", "poetry", "tsc", "xargs", "less", "more", "docker", "podman", "kubectl", "helm", "make", "cargo", "go", "date", "stat"]);
 /** Programs that pack or copy the trees they are given, with no recursive option (#46, #73 review C7): shell, iso, squashfs and jar archives, `ditto`, Windows' `robocopy` and `xcopy`. */
 const TREE_COPIERS = new Set(["shar", "mksquashfs", "mkisofs", "genisoimage", "xorriso", "ditto", "jar", "robocopy", "xcopy"]);
@@ -908,8 +908,9 @@ function nodeModulesBelow(top: string, fsr: RealPaths, budget: { left: number },
 	// A reader that obeys .gitignore leaves out a folder git ignores when it surely does (`nodeModulesIgnored`): `rg --hidden` never enters `.venv/`.
 	const left = (dir: string) => obeysIgnore && nodeModulesIgnored(dir, fsr);
 	for (const rel of listed ?? []) {
-		if (rel.endsWith("/")) left(at(rel)) || queue.push(at(rel)); // a nested repository, or an ignored folder (`dist/`, `.venv/`, `.next/`): walked within the budget
-		else for (let dir = dirname(at(rel)); dir !== top && dir.startsWith(top); dir = dirname(dir)) parents.add(dir);
+		if (!rel.endsWith("/")) for (let dir = dirname(at(rel)); dir !== top && dir.startsWith(top); dir = dirname(dir)) parents.add(dir);
+		else if (rel.replace(/\/$/, "").split("/").at(-1) === "node_modules") parents.add(dirname(at(rel))); // a listed `node_modules` is checked as one, not walked (a big one would exhaust the budget, #88)
+		else left(at(rel)) || queue.push(at(rel)); // a nested repository, or an ignored folder (`dist/`, `.venv/`, `.next/`): walked within the budget
 	}
 	if (listed) {
 		for (const rel of [...gitFolders(fsr, top, false), ...gitFolders(fsr, top, true)]) {
@@ -1483,7 +1484,7 @@ function readOnlyParts(command: string): string[] | undefined {
 	return quote || parts.some((p) => !p.trim()) ? undefined : parts;
 }
 
-const JQ_RUNS = /^(--from-file|--library-path)$|\b(env|import|include|modulemeta)\b|\$(ENV|__prog)/i;
+const JQ_RUNS = /^(--from-file|--library-path)$|(?<![.\w"$])env\b(?!")|\b(import|include|modulemeta)\b|\$(ENV|__prog)/i; // `env` the builtin, not a field `.env` or a string "env" (#88)
 
 /** True only for a single, plainly read-only command with no shell syntax or writing options. */
 function isSingleReadOnly(command: string): boolean {
@@ -2392,9 +2393,9 @@ export function stringScripts(words: string[], only = false): { text: string; co
  * --hidden ::: FAKE`): the files come from stdin or after `:::`, which is not read here, so the command is unchecked (#79 review I3, I4).
  */
 export function feedsContentReader(words: string[]): boolean {
-	const { index, wrappers } = walkWrappers(words);
-	const name = commandName(words[index] ?? "");
-	if (wrappers.includes("xargs")) return SUFFIX_STARTS.has(name);
+	const name = commandName(words[commandIndex(words)] ?? "");
+	const index = commandIndex(words);
+	if (feederProgram(words)) return false; // fed on stdin: `xargsFeedCredential` reads the list
 	if (name === "parallel") return words.slice(index + 1).some((w) => SUFFIX_STARTS.has(commandName(w)));
 	return listsFromStdin(name, words.slice(index + 1));
 }
@@ -2703,13 +2704,20 @@ function powershellTreeReads(segments: string[][]): string[][] {
 	return segments.flatMap((words) => {
 		const ci = commandIndex(words);
 		const rest = words.slice(ci + 1);
-		if (!PS_LISTERS.has(commandName(words[ci] ?? "")) || !rest.some((w) => /^-(r(e(c(u(r(se?)?)?)?)?)?|s|de(p(th?)?)?)$/i.test(w))) return [];
-		// The value of `-Depth`, `-Filter`, `-Include`, `-Exclude` or `-Attributes` is no path (`-Depth 9`).
-		const paths = rest.filter((w, k) => !w.startsWith("-") && !/^-(de(p(th?)?)?|fil(t(er?)?)?|i(n(c(l(u(de?)?)?)?)?)?|e(x(c(l(u(de?)?)?)?)?)?|att(r(i(b(u(t(es?)?)?)?)?)?)?)$/i.test(rest[k - 1] ?? "")).flatMap((w) => w.split(","));
-		return [["grep", "-r", "-e", "x", "--", ...(paths.length ? paths : ["."])]];
+		if (!PS_LISTERS.has(commandName(words[ci] ?? "")) || !rest.some((w) => /^-(r(e(c(u(r(se?)?)?)?)?)?|s|de(p(th?)?)?)$/i.test(w)) || psNameFilterMissesCredentials(rest)) return [];
+		return [["grep", "-r", "-e", "x", "--", ...psListerStarts(rest)]];
 	});
 }
-
+/** The folders a PowerShell lister's words name: the words that are no option and no value of `-Depth`, `-Filter`, `-Include`, `-Exclude` or `-Attributes` (`.` for none). */
+function psListerStarts(rest: string[]): string[] {
+	const paths = rest.filter((w, k) => !w.startsWith("-") && !/^-(de(p(th?)?)?|fil(t(er?)?)?|i(n(c(l(u(de?)?)?)?)?)?|e(x(c(l(u(de?)?)?)?)?)?|att(r(i(b(u(t(es?)?)?)?)?)?)?)$/i.test(rest[k - 1] ?? "")).flatMap((w) => w.split(","));
+	return paths.length ? paths : ["."];
+}
+/** Whether a lister's `-Filter` or `-Include` values all miss a credential file name (`-Filter *.ts`): the listing cannot reach one (#88 review I5). */
+function psNameFilterMissesCredentials(rest: string[]): boolean {
+	const globs = rest.flatMap((w, k) => (/^-(fil(t(er?)?)?|i(n(c(l(u(de?)?)?)?)?)?)$/i.test(rest[k - 1] ?? "") ? w.split(",") : /^-(fil(t(er?)?)?|inc(l(u(de?)?)?)?):./i.test(w) ? w.slice(w.indexOf(":") + 1).split(",") : []));
+	return globs.length > 0 && globs.every((g) => !CREDENTIAL_SAMPLES.some((c) => fnmatch(g.toLowerCase(), c.toLowerCase())));
+}
 /** The text of each `$(...)`, backtick and `<(...)` substitution outside single quotes (inside double quotes too, where it still runs). */
 function substitutions(command: string): string[] {
 	const out: string[] = [];
@@ -3143,11 +3151,56 @@ export function credentialReadIn(cwd: string, segments: string[][], n: number, f
 	return undefined;
 }
 
-/** `xargs` programs that print or change the names they are fed and read no file (`xargs rm`, `xargs echo`). */
-const XARGS_NO_READ = new Set(["echo", "printf", "rm", "rmdir", "mkdir", "touch", "chmod", "chown", "chgrp", "mv", "ls", "stat", "du", "wc", "file", "basename", "dirname", "realpath", "readlink", "true", "false", "test"]);
+/** `xargs` programs that print or change the names they are fed and read no file (`xargs rm`, `xargs echo`), and programs that take names or ids and print no file content (`xargs kill`, `xargs docker stop`, `xargs eslint`, `xargs wc`): never a read of a credential. */
+const XARGS_NO_READ = new Set(["echo", "printf", "rm", "rmdir", "mkdir", "touch", "chmod", "chown", "chgrp", "mv", "ls", "stat", "du", "wc", "file", "basename", "dirname", "realpath", "readlink", "true", "false", "test", "kill", "pkill", "killall", "docker", "podman", "kubectl", "helm", "eslint", "prettier", "tsc"]);
+/** Programs that print a file's content, and the shells and interpreters that may run one (`xargs sh -c 'cat "$@"'`): the only `xargs` programs whose files can leak a secret. Every other program is read only when the list may name files (`XARGS_NAME_PRODUCERS`). */
+const XARGS_READERS = new Set([...CONTENT_READERS].filter((c) => !["wc", "node", "python", "python3", "git"].includes(c)).concat(["rev", "fold", "pr", "iconv", "basenc", "uniq", "busybox", "make", "env", "bash", "zsh", "dash", "ksh", "fish", "sh", "perl", "ruby", "php", "lua", "deno", "bun", "gawk"]));
+/** git subcommands that print file content or history; the others (`git add`, `git rm`) print names. */
+const GIT_PRINTS = new Set(["show", "diff", "grep", "log", "cat-file", "blame", "annotate", "archive", "difftool", "format-patch", "show-ref"]);
+/** Producers of a list that name no file (`docker ps -q`, `pgrep node`, `lsof -t`, `ps`): `xargs` over them reads no credential. */
+const NO_NAME_PRODUCERS = /^(docker|podman|kubectl|helm|crictl|pgrep|pidof|ps|pstree|systemctl|journalctl)$/;
+/** Producers that can print file names: an unknown program fed by one of them is read as a reader. `""`: the list comes from a file (`xargs -a list`, `< list`). */
+const XARGS_NAME_PRODUCERS = /^(find|fd|fdfind|ls|dir|git|cat|locate|plocate|tree|rg|ag|ack|grep|egrep|fgrep|echo|printf|)$/;
 /** Commands that pass on a subset of the names they are given: the producer of a list is the command before them. */
 const LIST_FILTERS = new Set(["sort", "uniq", "head", "tail", "sed", "awk", "tr", "cut", "tee", "grep", "egrep", "fgrep"]);
-const CREDENTIAL_SAMPLES = [".env", ".ENV", ".envrc", ".npmrc", ".env.local"];
+const CREDENTIAL_SAMPLES = [".env", ".ENV", ".envrc", ".npmrc", ".env.local", ".env.production", ".env.development", ".env.test", ".env.staging"];
+
+/** The first credential file among the entries of folders `starts` (a start that is a credential name itself counts), or undefined: the top level only, as `ls` lists it. */
+function topCredential(dir: string, starts: string[], fsr: RealPaths): string | undefined {
+	for (const v of starts) {
+		for (const p of wordPaths(dir, v, fsr)) {
+			const at = physicalTarget(dir, p, fsr);
+			const ents = fsr.entries(at);
+			if (!ents) {
+				if (isCredentialName(p)) return p;
+				continue;
+			}
+			const e = ents.find((x) => isCredentialName(x.name) && !isEnvTemplate(at, x.name, true));
+			if (e) return reportedName(dir, join(at, e.name), fsr);
+		}
+	}
+	return undefined;
+}
+
+/** Whether `prog args` prints no file content: a program of `XARGS_NO_READ`, `git add`, a search that lists or counts (`grep -l`, `rg -c`). */
+function namesOnly(prog: string, args: string[]): boolean {
+	const name = commandName(prog);
+	if (XARGS_NO_READ.has(name)) return true;
+	if (name === "git") return !GIT_PRINTS.has(args[subcommand(args, 0, GIT_VALUE_OPTS)] ?? "");
+	return /^(grep|egrep|fgrep|rgrep|ugrep|rg|ag|ack)$/.test(name) && args.some((a) => /^(--files-with(out)?-match(es)?|--count)$/.test(a) || /^-[A-Za-z]*[lLc]/.test(a));
+}
+/** Whether `prog` prints file content or runs code that may (`XARGS_READERS`; a `git` that prints). */
+const feederReads = (prog: string, args: string[]): boolean => XARGS_READERS.has(commandName(prog)) || (commandName(prog) === "git" && !namesOnly(prog, args)) || ENV_INTERPRETERS.test(commandName(prog)) || STDIN_SHELLS.test(commandName(prog));
+/** The program an `xargs`, `parallel` or `rush` command (fed on stdin) runs, and its words; undefined for another command, and for `parallel ... ::: args` (the files are in the command: `feedsContentReader`). */
+function feederProgram(words: string[]): { prog: string; args: string[] } | undefined {
+	const { index, wrappers } = walkWrappers(words);
+	if (wrappers.includes("xargs")) return { prog: words[index] ?? "", args: words.slice(index + 1) };
+	if (!/^(parallel|rush)$/.test(commandName(words[index] ?? "")) || words.some((w) => /^::::?\+?$/.test(w))) return undefined;
+	let i = index + 1;
+	while (i < words.length && (/^-/.test(words[i]) || /^\d+$/.test(words[i]))) i += /^(-[jnNPSadICcLsk]|--(jobs|colsep|arg-file|delimiter|max-args|sshlogin|results|joblog|workdir))$/.test(words[i]) ? 2 : 1;
+	const [prog = "", ...first] = (words[i] ?? "").split(/\s+/);
+	return { prog, args: [...first, ...words.slice(i + 1)] };
+}
 
 /**
  * #88: `xargs <program>` (segment `n`) reads the files it is fed on stdin, whatever the program is (`find . -maxdepth 1 -type f | xargs rev` prints `.env`): the
@@ -3158,15 +3211,18 @@ const CREDENTIAL_SAMPLES = [".env", ".ENV", ".envrc", ".npmrc", ".env.local"];
  */
 export function xargsFeedCredential(cwd: string, segments: string[][], n: number, fsr: RealPaths, budget = { left: WALK_ENTRIES }): string | undefined {
 	const words = segments[n];
-	const { index, wrappers } = walkWrappers(words);
-	if (!wrappers.includes("xargs") || XARGS_NO_READ.has(commandName(words[index] ?? ""))) return undefined;
+	const feeder = feederProgram(words);
+	if (!feeder || namesOnly(feeder.prog, feeder.args)) return undefined;
 	let m = n - 1;
 	const readsTree = (w: string[]) => /^-[^-]*[rR]|^--recursive/.test(w.slice(1).find((x) => x.startsWith("-")) ?? "");
 	while (m >= 0 && (LIST_FILTERS.has(searchName(segments[m][commandIndex(segments[m])] ?? "")) && !readsTree(segments[m].slice(commandIndex(segments[m]))))) m--;
 	const prod = m >= 0 ? segments[m].slice(commandIndex(segments[m])) : [];
 	const pname = searchName(prod[0] ?? "");
-	if (/^(echo|printf)$/.test(pname)) return undefined;
+	// `echo`/`printf` name only the files the command spells (the path scan reads them), but `-e`, a backslash or a `%` build names when the shell runs: those walk `.` (review C2a).
+	if (/^(echo|printf)$/.test(pname) && !prod.slice(1).some((w) => /[\\%]|^-[A-Za-z]*e/.test(w))) return undefined;
 	const rest = prod.slice(1);
+	if (NO_NAME_PRODUCERS.test(pname) || (pname === "lsof" && rest.some((w) => /^-[A-Za-z]*t/.test(w)))) return undefined; // the list holds ids, not file names
+	if (!feederReads(feeder.prog, feeder.args) && !XARGS_NAME_PRODUCERS.test(pname)) return undefined; // an unknown program reads a file only if the list can name one
 	let tree: string[][] = [["grep", "-r", "-e", "x", "--", "."]]; // read as `grep -r`
 	let top: string[] = []; // folders whose own entries are listed
 	if (pname === "find") {
@@ -3181,9 +3237,9 @@ export function xargsFeedCredential(cwd: string, segments: string[][], n: number
 	} else if (pname === "ls" || pname === "dir") {
 		const starts = rest.filter((w) => !w.startsWith("-"));
 		[tree, top] = rest.some((w) => /^-[^-]*R|^--recursive/.test(w)) ? [[["grep", "-r", "-e", "x", "--", ...(starts.length ? starts : ["."])]], []] : [[], starts.length ? starts : ["."]];
-	} else if (pname === "git" && prod[subcommand(prod, 1, GIT_VALUE_OPTS)] === "ls-files" && prod.slice(subcommand(prod, 1, GIT_VALUE_OPTS) + 1).every((w) => !w.startsWith("-"))) {
+	} else if (pname === "git" && prod[subcommand(prod, 1, GIT_VALUE_OPTS)] === "ls-files" && prod.slice(subcommand(prod, 1, GIT_VALUE_OPTS) + 1).every((w) => !w.startsWith("-") || /^(-z|-c|--cached|--full-name)$/.test(w))) {
 		tree = [["git", "grep", "-e", "x", "--", ...prod.slice(subcommand(prod, 1, GIT_VALUE_OPTS) + 1)]]; // tracked files only
-	} else if (["rg", "ag", "ack", "grep", "git"].includes(pname)) tree = [prod];
+	} else if (["rg", "ag", "ack", "grep"].includes(pname) || (pname === "git" && prod[subcommand(prod, 1, GIT_VALUE_OPTS)] === "grep")) tree = [prod]; // any other git producer (`ls-files -o`, `status --ignored`) may list ignored files: a walk of `.`
 	const dirs = foldersAfterCds(cwd, segments, n, fsr);
 	if (dirs === null) return "unchecked";
 	try {
@@ -3192,18 +3248,8 @@ export function xargsFeedCredential(cwd: string, segments: string[][], n: number
 				const hit = recursiveCredentialRead(dir, w, fsr, budget, dir !== cwd);
 				if (hit !== undefined) return hit;
 			}
-			for (const v of top) {
-				for (const p of wordPaths(dir, v, fsr)) {
-					const at = physicalTarget(dir, p, fsr);
-					const ents = fsr.entries(at);
-					if (!ents) {
-						if (isCredentialName(p)) return p;
-						continue;
-					}
-					const e = ents.find((x) => isCredentialName(x.name) && !isEnvTemplate(at, x.name, true));
-					if (e) return reportedName(dir, join(at, e.name), fsr);
-				}
-			}
+			const hit = topCredential(dir, top, fsr);
+			if (hit !== undefined) return hit;
 		}
 	} catch {
 		return "unchecked";
