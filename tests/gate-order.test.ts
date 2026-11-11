@@ -274,9 +274,13 @@ describe("CREW_GATE_LOG", () => {
 			writeFileSync(target, "keep");
 			const link = join(root, "link.log");
 			try {
-				// Windows: a junction to a folder (a file symlink needs rights); the folder is no file, so nothing is written either.
+				// Windows: a junction to a folder (a file symlink needs rights); the folder is no file, so nothing is written either. Its own
+				// empty folder, not `root`: the log path is crew state, so a link to `root` would make the project below it crew state too.
 				if (posix) symlinkSync(target, link);
-				else symlinkSync(root, link, "junction");
+				else {
+					mkdirSync(join(root, "elsewhere"), { recursive: true });
+					symlinkSync(join(root, "elsewhere"), link, "junction");
+				}
 			} catch {
 				return t.skip("this system refuses the link");
 			}
