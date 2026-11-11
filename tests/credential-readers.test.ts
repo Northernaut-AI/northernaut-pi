@@ -695,6 +695,11 @@ describe("git diff, log -p and show on a tracked credential file, for crew roles
 		"git cat-file blob HEAD:src/a.ts", "git cat-file -p HEAD~1:src/a.ts", "git log -p -Sx src", "git log -p -Gx src", "git grep -l FAKE", "git grep -c FAKE", "git grep -il FAKE", "git grep --count FAKE", "git grep -q FAKE",
 		"git grep --files-without-match FAKE", "git stash show --stat", "git stash show --name-only", "git show HEAD@{0}:src/a.ts", "git show stash@{0}:src/a.ts",
 	];
+	// Phase 0b of ADR 0008: an empty pathspec after `--` (or `.`, `:/`, a folder holding it) searches the whole tree, as no `--` does.
+	const rc = make("tracked-npmrc", ["src/a.ts", ".npmrc"]);
+	for (const c of ["git grep FAKE --", "git grep -e FAKE --", "git grep FAKE -- .", "git grep FAKE -- :/", "git grep FAKE -- src .npmrc", "git grep -n FAKE --"]) test(`phase 0b reaches .npmrc: ${c}`, () => assert.equal(reach(c, rc), ".npmrc"));
+	for (const c of ["git grep FAKE -- src", "git grep -l FAKE --"]) test(`phase 0b reaches none: ${c}`, () => assert.equal(reach(c, rc), undefined));
+	test("phase 0b: a clean repository runs `git grep FAKE --`", () => assert.equal(reach("git grep FAKE --", clean), undefined));
 	for (const c of READERS) test(`reaches .env: ${c}`, () => assert.equal(reach(c, c.includes("../tracked") ? clean : repo), c.includes("../tracked") ? "../tracked/.env" : ".env"));
 	for (const c of STAY) test(`reaches none: ${c}`, () => assert.equal(reach(c), undefined));
 	test("a plain `git diff` counts once the credential file changes (one more git call, within the budget); over the budget it counts", () => {

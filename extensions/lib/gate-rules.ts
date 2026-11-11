@@ -1363,9 +1363,10 @@ function gitHistoryCredential(cwd: string, words: string[], ci: number, gi: numb
 	}
 	// After a `cd` the words are read from another folder (#53 review R10), and an unclear object ignores them: no pathspec leaves anything out.
 	if (moved || unclear || sub === "bundle") flagsOnly = false; // `bundle create <file> <revs>`: no pathspec
-	let specs: string[] | undefined = dd >= 0 && !moved && !unclear ? args.slice(dd + 1) : undefined;
+	// An empty pathspec after `--` limits nothing (`git grep x --` searches the whole tree): no specs, and no word before `--` is one.
+	let specs: string[] | undefined = dd >= 0 && !moved && !unclear && dd < args.length - 1 ? args.slice(dd + 1) : undefined;
 	let revs = ops;
-	const first = !specs && flagsOnly ? ops.findIndex((o) => existsSync(resolve(dir, o))) : -1;
+	const first = !specs && flagsOnly && dd < 0 ? ops.findIndex((o) => existsSync(resolve(dir, o))) : -1;
 	if (first >= 0) [specs, revs] = [ops.slice(first), ops.slice(0, first)];
 	const norm = specs?.map((p) => (/^:|[*?[\\]/.test(p) ? "" : relative(root, resolve(dir, p)).replace(/\\/g, "/").toLowerCase()));
 	// History may hold a credential file deleted since (#55): unless the command reads only the work tree and index (a plain `git diff`
@@ -1633,6 +1634,8 @@ export const DEFAULT_TIER2 = [
 	// A planted `registry=` with `_authToken=${VAR}` sends that variable to the worker's server at the next npm call.
 	".npmrc",
 	"**/.npmrc",
+	// A `.gitattributes` picks the `filter`, `diff` and `textconv` drivers git runs as programs at checkout, add or diff (and `ident`, `eol` rewrite files).
+	"**/.gitattributes",
 	"migrations/**",
 	"supabase/migrations/**",
 	"**/auth/**",
