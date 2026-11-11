@@ -2,7 +2,7 @@
 
 1. Branch from `main` (`phase-N-...`, `fix/...`). Direct pushes to `main` are blocked by `.githooks/pre-push`; run `scripts/setup.sh` once.
 2. Plan first (`/plan`), tests first, small commits.
-3. Run `npm test` before pushing. CI (`test` on Linux, `test-windows`) runs on every PR and by hand (Actions, CI, Run workflow), not on a push to `main`: the PR is up to date with `main` before it merges, so its run tested that state. A newer push to a PR cancels the older run (private repo: the minutes are billed).
+3. Run `npm test` before pushing. CI runs by hand only (Actions, CI, Run workflow): the Actions minutes are limited. The ruleset `protect-main` requires the status `test` on the PR head, up to date with `main`; it is posted (`gh api repos/Northernaut-AI/northernaut-pi/statuses/<sha> -f state=success -f context=test -f description="..."`) only after the local gate passed on that exact commit: Linux `npx tsc -p tsconfig.json` and `npm test` with `NPI_E2E_PI` (Pi as pinned in `ci.yml`) and `CREW_E2E_REQUIRED=1`, and `npm test` on Windows. The description names the counts. To bring the PR run back, add `pull_request:` to `ci.yml`.
 4. Open a PR. A different model reviews it (`/review`); Furkan or his friend approves, whoever sees it first. Tier 2 paths (`risk-map.yml`) always need that human approval.
 5. Squash-merge. Record significant decisions as ADRs (`/skill:doc-adr`).
 

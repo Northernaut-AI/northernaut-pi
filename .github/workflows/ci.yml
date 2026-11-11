@@ -1,8 +1,7 @@
 name: CI
-# Billed minutes: private repo, Windows costs 2x. No run on push to main: branch protection needs the PR up to date with main, so the PR run tested that state.
-# Run it by hand: Actions > CI > Run workflow. Both jobs run on every PR: the gate is the whole repo, so no paths filter.
+# Manual only (Actions > CI > Run workflow): the required status `test` is the owner's local run (Linux with the end-to-end tests
+# required, and Windows), posted on the PR head (CONTRIBUTING, "The local gate"). Adding `pull_request:` back brings the PR run.
 on:
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
