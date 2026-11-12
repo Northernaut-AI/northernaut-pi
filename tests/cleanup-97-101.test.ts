@@ -292,6 +292,23 @@ describe("#97 round 3: a redirect target is always a path, read in the folder th
 		assert.deepEqual(outcome("cd src && echo x > GITATT~1", undefined, { cwd: defaults, fsr: new InSrc(FS_BUDGET, "win32") }), ["refuse", "tier2"]);
 		assert.deepEqual(outcome("echo x > GITATT~1", undefined, { cwd: defaults, fsr: new InSrc(FS_BUDGET, "win32") }), ["judge", "jev"]);
 	});
+	test("the session folder in another spelling (a link to it, as an 8.3 short name is on Windows): the target after a cd stays inside the project", (t) => {
+		// `redir~1` names the folder `redir`: the gate must compare with the real session folder, as on Windows with cwd `C:\\Users\\FURKAN~1\\...`.
+		const shortCwd = join(root, "redir~1");
+		try {
+			symlinkSync(redir, shortCwd, "junction");
+		} catch {
+			return t.skip("this system refuses the link");
+		}
+		const run = (c: string) => verdict(c, undefined, { cwd: shortCwd, fsr: new RealPaths(FS_BUDGET, "win32") });
+		for (const rules of ["linux", "darwin"] as const) assert.deepEqual(outcome("cd src && echo x > out.txt", undefined, { cwd: shortCwd, fsr: new RealPaths(FS_BUDGET, rules) }), ["judge", "jev"], rules);
+		assert.deepEqual([run("cd src && echo x > out.txt").verdict, run("cd src && echo x > out.txt").rule], ["judge", "jev"]);
+		const hit = run("cd src && echo x > gen.ts");
+		assert.deepEqual([hit.verdict, hit.rule], ["refuse", "tier2"]);
+		assert.match(hit.note ?? "", /path\(s\): src\/gen\.ts \(blocked/);
+		assert.doesNotMatch(hit.note ?? "", /outside the project/);
+		assert.deepEqual([run("echo x > Makefile").rule, run("echo x > out.txt").rule], ["tier2", "jev"]);
+	});
 	test("unchanged: a plain target, /dev/null and fd copies", () => {
 		assert.deepEqual(at("echo x > out.txt"), ["judge", "jev"]);
 		assert.deepEqual(at("cd src && echo x > out.txt"), ["judge", "jev"]);

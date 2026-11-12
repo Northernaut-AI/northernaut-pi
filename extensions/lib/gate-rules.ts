@@ -2381,7 +2381,9 @@ function outputTargetHits(cwd: string, command: string, matcher: (raw: string) =
 		// A word with `$` is reported by the word scan already; a glob is left to it too.
 		if (!word || /[$`*?[]/.test(word)) return [];
 		const dirs = foldersAfterCds(cwd, segments, n, fsr) ?? [];
-		const moved = isAbsolute(word) || /^~|^[A-Za-z]:/.test(word) ? [] : dirs.map((dir) => join(dir, word));
+		// `dir` is a real path, and the session folder may be a short (8.3) or linked spelling of the same folder: the target is named from the real session folder, as `tier2PathsAfterCds` names its words.
+		const from = (dir: string, rel = relative(fsr.real(resolve(cwd)), dir)) => (rel.startsWith("..") || isAbsolute(rel) ? dir : rel);
+		const moved = isAbsolute(word) || /^~|^[A-Za-z]:/.test(word) ? [] : dirs.map((dir) => join(from(dir), word));
 		return [word, ...moved].flatMap((p) => matcher(p) ?? []);
 	});
 }
