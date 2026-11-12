@@ -49,8 +49,12 @@ const abbreviatesRunsProgram = (command: string) =>
 const READ_ONLY =
 	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|jq|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
 
-/** The command as typed, and as bash reads its words (quotes and `\` removed: `s''udo`, `su""do`, `su\do`), one part per line, so a split name still matches (#101). */
-const dangerForms = (command: string) => [command, shellSegments(command).map((w) => w.join(" ")).join("\n;\n")];
+/** The command as typed, and as bash reads its words (quotes and `\` removed: `s''udo`, `su""do`, `su\do`), one part per line, so a split name still matches (#101); the same for each script it runs (`bash -c "s''udo ls"`). */
+const dangerForms = (command: string) => {
+	const texts: string[] = [];
+	withNested(shellSegments(command, false), 0, texts);
+	return [command, ...[command, ...texts].map((t) => shellSegments(t).map((w) => w.join(" ")).join("\n;\n"))];
+};
 
 export function isDangerous(command: string): boolean {
 	const forms = dangerForms(command);
@@ -1961,10 +1965,10 @@ function piPath(raw: string): string {
 }
 
 /**
- * A path without the spellings NTFS opens as the same file (#97): the trailing dots and spaces of each component (`.gitattributes.`, `.github /x`) and a `::$DATA` suffix.
- * `.` and `..` stay, and so does a component of dots and spaces only.
+ * A path without the spellings NTFS opens as the same file (#97): the trailing dots and spaces of each component (`.gitattributes.`, `.github /x`) and a stream suffix
+ * (`::$DATA`, `:$DATA`, `::$INDEX_ALLOCATION`, `:$I30:$INDEX_ALLOCATION`), with dots and spaces before or after it. `.` and `..` stay, and so does a component of dots and spaces only.
  */
-export const withoutWindowsAliases = (p: string) => p.split(/([\\/])/).map((c) => c.replace(/::\$DATA$/i, "").replace(/[. ]+$/, "") || c).join("");
+export const withoutWindowsAliases = (p: string) => p.split(/([\\/])/).map((c) => c.replace(/[. ]+$/, "").replace(/(:[^:]*)?:\$\w+$/, "").replace(/[. ]+$/, "") || c).join("");
 
 /**
  * Paths to check for a tool's target: as given, and where it really points. Outside cwd counts as Tier 2. `rewrite` false: `raw` as a
@@ -2304,23 +2308,27 @@ function folderWriterHits(cwd: string, command: string, extraGlobs: Tier2Extra, 
 }
 
 /**
- * Tier 2 paths a git command writes without naming them (#97). `git lfs track|untrack <pattern>` writes `.gitattributes`. `git apply` and `git am` write every path their patch names: the patch
- * file is read (one outside the project is an outside path already), and each name is checked as written and without its first component (`a/`, `b/`). A patch from stdin, unreadable or with no name
- * or a quoted one, `-p<n>` other than 1, `--directory`, `--unsafe-paths`, a global option that moves git, or a `cd` before it: reported as not checkable (fails closed).
- * `git apply --stat|--numstat|--summary|--check` without `--apply`, and `git am --abort|--quit|--show-current-patch`, write no file.
+ * Tier 2 paths a git command writes without naming them (#97). `git lfs track|untrack <pattern>` (also `git-lfs`) writes `.gitattributes`. `git apply` writes every path its patch names: the patch
+ * file is read (one outside the project is an outside path already), and each name is checked as written, cut at its first space, and without its first component (`a/`, `b/`). A patch from stdin,
+ * unreadable, over 1 MiB, binary or encoded, with no name or a quoted one, `-p<n>` other than 1, `--directory`, `--unsafe-paths`, a global option that moves git, or a `cd` before it: reported as
+ * not checkable (fails closed). `git am` is always reported: a mail's names cannot be read safely. `git apply --stat|--numstat|--summary|--check` without `--apply`, and
+ * `git am --abort|--quit|--show-current-patch`, write no file.
  */
 function gitIndirectHits(cwd: string, command: string, matcher: (raw: string) => string | undefined, fsr: RealPaths): string[] {
 	const segments = shellSegments(command, false);
 	return segments.flatMap((words, n) => {
 		const ci = commandIndex(words);
-		if (commandName(words[ci] ?? "") !== "git") return [];
-		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
-		const [sub, args] = [words[si], words.slice(si + 1)];
+		const direct = commandName(words[ci] ?? "") === "git-lfs"; // the binary `git lfs` runs
+		if (commandName(words[ci] ?? "") !== "git" && !direct) return [];
+		const si = direct ? ci : subcommand(words, ci + 1, GIT_VALUE_OPTS);
+		const [sub, args] = [direct ? "lfs" : words[si], words.slice(si + 1)];
 		const via = (hit: string | undefined) => (hit === undefined ? [] : [`${hit} (written by git ${sub})`]);
 		if (sub === "lfs") return /^(track|untrack)$/.test(args[0] ?? "") && args.slice(1).some((a) => !a.startsWith("-")) ? via(matcher(".gitattributes")) : [];
 		if (sub !== "apply" && sub !== "am") return [];
 		if (sub === "apply" ? args.some((a) => /^--(stat|numstat|summary|check)$/.test(a)) && !args.some((a) => a.startsWith("--a")) : args.some((a) => /^--(abort|quit|show-current-patch(=.*)?)$/.test(a))) return [];
 		const unread = (why: string) => [`git ${sub} (${why}, cannot be checked)`];
+		// A mail has too many encodings (quoted-printable, base64 parts) to read its names safely: `git am` always counts.
+		if (sub === "am") return unread("a mailbox of patches");
 		if (words.slice(ci + 1, si).some((w) => w === "-C" || /^--(work-tree|git-dir)\b/.test(w)) || foldersAfterCds(cwd, segments, n, fsr) !== undefined) return unread("a patch applied in another folder");
 		if (args.some((a) => /^(-p(?!1$)|--directory|--unsafe-paths)/.test(a))) return unread("an option that moves the paths of the patch");
 		const dashes = args.indexOf("--");
@@ -2330,13 +2338,15 @@ function gitIndirectHits(cwd: string, command: string, matcher: (raw: string) =>
 			const names = new Set<string>();
 			try {
 				for (const line of readRegularFile(resolve(cwd, file)).split(/\r?\n/)) {
+					if (/^(GIT binary patch|Binary files .* differ|Content-Transfer-Encoding:)/i.test(line)) return unread(`${file}: a binary or encoded patch`);
 					const m = /^(?:---|\+\+\+) (.+?)(?:\t.*)?$/.exec(line) ?? /^(?:rename|copy) (?:from|to) (.+)$/.exec(line) ?? /^diff --git (.+)$/.exec(line);
 					if (!m) continue;
 					if (m[1].includes('"')) return unread(`${file}: a quoted name`);
 					// `diff --git a/x b/x`: the two halves when they are the same name; else every word (a rename also has its `rename from|to` lines).
 					const half = line.startsWith("diff --git") && m[1].length % 2 === 1 ? [m[1].slice(0, (m[1].length - 1) / 2), m[1].slice((m[1].length + 1) / 2)] : [];
 					for (const name of half.length && half[0].replace(/^[^/]*\//, "") === half[1].replace(/^[^/]*\//, "") ? half : line.startsWith("diff --git") ? [m[1], ...m[1].split(" ")] : [m[1]]) {
-						if (name !== "/dev/null") names.add(name).add(name.replace(/^[^/]*\//, ""));
+						// Also the name cut at its first space: a traditional header may end with ` 2020-01-01 ...` after a space, not a tab.
+						for (const n of [name, name.split(" ")[0]]) if (n !== "/dev/null") names.add(n).add(n.replace(/^[^/]*\//, ""));
 					}
 				}
 			} catch {
@@ -2348,8 +2358,8 @@ function gitIndirectHits(cwd: string, command: string, matcher: (raw: string) =>
 	});
 }
 
-const POWERSHELL_BUILT_OPERAND = new RegExp(`(^|[\\s;|&{(])(${Object.values(WRITER_ALIASES).flat().join("|")})(\\.exe)?\\s[^;|&\\n]*?(?<=\\s)(\\(|@[A-Za-z_])`, "i");
-/** PowerShell only: a remove, move, copy or rename whose operand is a splat (`Remove-Item @p`) or an expression (`Remove-Item (Get-Item lib)`) names a path the gate cannot read: a hit (#101, fails closed). */
+const POWERSHELL_BUILT_OPERAND = new RegExp(`(^|[\\s;|&{(])(${Object.values(WRITER_ALIASES).flat().join("|")})(\\.exe)?(?=[\\s(])[^;|&\\n]*?(\\(|(?<=[\\s,:])@[A-Za-z_])`, "i");
+/** PowerShell only: a remove, move, copy or rename whose operand is a splat (`Remove-Item @p`) or an expression (`Remove-Item (Get-Item lib)`, `ri -Path:(x)`, `ri a,(x)`, `ri(x)`) names a path the gate cannot read: a hit (#101, fails closed). */
 const powershellBuiltOperands = (command: string): string[] => {
 	const m = POWERSHELL_BUILT_OPERAND.exec(command);
 	return m ? [`${m[2]} (a folder writer's operand built by a splat or an expression, cannot be checked)`] : [];
@@ -5504,12 +5514,13 @@ const rowHit = (command: string, cwd: string, rows: CommandRow[]): CommandRow | 
 	}
 };
 
-/** Whether a part of the command runs `make` (through wrappers, launchers, `sh -c`); when the command cannot be read, it does. */
+const MAKES = ["make", "gmake"];
+/** Whether a part of the command runs `make` or `gmake` (through wrappers, launchers, `sh -c`); when the command cannot be read, it does. */
 function runsMake(command: string): boolean {
-	const make: CommandRow = { id: "", do: "block", cmd: "make", words: ["make"], prefix: true };
+	const makes = MAKES.map((m): CommandRow => ({ id: "", do: "block", cmd: m, words: [m], prefix: true }));
 	try {
 		const { lists, loose, anywhere } = commandWordLists(command);
-		return lists.some((words) => rowMatches(make, words, loose)) || anywhere.some((words) => rowMatches(make, words, true));
+		return makes.some((make) => lists.some((words) => rowMatches(make, words, loose)) || anywhere.some((words) => rowMatches(make, words, true)));
 	} catch {
 		return true;
 	}
@@ -5526,7 +5537,7 @@ function ownerAllowHit(command: string, rules: CommandRules): CommandRow | undef
 	const guarded = rules.rows.some((r) => r.do !== "allow");
 	return rules.rows.find(
 		(r) =>
-			r.do === "allow" && !(guarded && programKey(r.words[0]) === "make") && r.words.every((w, i) => words[i] === w) &&
+			r.do === "allow" && !(guarded && MAKES.includes(programKey(r.words[0]))) && r.words.every((w, i) => words[i] === w) &&
 			words.length === r.words.length,
 	);
 }

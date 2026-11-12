@@ -41,6 +41,11 @@ const plain = tree("plain", {
 	"rename.patch": "diff --git a/src/a.ts b/package.json\nsimilarity index 100%\nrename from src/a.ts\nrename to package.json\n",
 	"quoted.patch": 'diff --git "a/src/\\303\\251.ts" "b/src/\\303\\251.ts"\n--- "a/src/\\303\\251.ts"\n+++ "b/src/\\303\\251.ts"\n',
 	"noname.patch": "just text\n",
+	"ts.patch": "--- /dev/null\n+++ b/.gitattributes 2020-01-01 00:00:00 +0000\n@@ -0,0 +1 @@\n+* text\n",
+	"qp.patch": `From 0000000 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\nContent-Transfer-Encoding: quoted-printable\n\n---\ndiff --git a/=2Egitattributes b/=2Egitattributes\nnew file mode 100644\n--- /dev/null\n+++ b/=2Egitattributes\n@@ -0,0 +1 @@\n+* text\n`,
+	"multi.patch": `From 0000000 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\nContent-Type: multipart/mixed; boundary="b"\n\n--b\nContent-Type: text/plain\n\n${diff("src/a.ts")}--b\nContent-Type: text/x-patch\nContent-Transfer-Encoding: base64\n\nZGlmZiAtLWdpdCBhLy5naXRhdHRyaWJ1dGVzIGIvLmdpdGF0dHJpYnV0ZXMK\n--b--\n`,
+	"bin.patch": "diff --git a/src/a.bin b/src/a.bin\nnew file mode 100644\nindex 0000000..e69de29\nGIT binary patch\nliteral 0\nHcmV?d00001\n",
+	"big.patch": diff("src/a.ts") + "#".repeat((1 << 20) + 1),
 	"mail.patch": `From 0000000 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\n\n---\n src/auth/x.ts | 2 +-\n\n${diff("src/auth/x.ts")}`,
 });
 
@@ -62,6 +67,13 @@ describe("#101: `make` with a block or ask row goes to Jev, also over a grant", 
 			for (const c of ["make deploy", "make test", "nice make test", "setsid make deploy"]) assert.deepEqual(outcome(c, r, { env: grants }), ["judge", "jev"], `${d}: ${c}`);
 			assert.deepEqual(outcome("npm test", r, { env: grants }), ["allow", "grant"], "another program keeps its grant");
 		}
+	});
+	test("round 2: gmake is make", () => {
+		const env = { CREW_GRANTED_COMMANDS: JSON.stringify(["gmake deploy"]), CREW_ALLOWED_COMMANDS: JSON.stringify(["gmake"]) };
+		const r = rules({ rows: [row("tf", "terraform apply", "block"), row("g", "gmake lint", "allow")] });
+		for (const c of ["gmake deploy", "gmake test", "gmake lint"]) assert.deepEqual(outcome(c, r, { env }), ["judge", "jev"], c);
+		assert.deepEqual(outcome("gmake deploy", rules(), { env }), ["allow", "grant"]);
+		assert.deepEqual(outcome("gmake lint", rules({ rows: [row("g", "gmake lint", "allow")] })), ["allow", "row:g"]);
 	});
 	test("with no such row the grant and the allowed command still allow", () => {
 		for (const r of [undefined, rules(), rules({ rows: [row("k", "npm run check", "allow")] })]) {
@@ -145,6 +157,13 @@ describe("#101: a command name split by quotes or `\\` is still its name", () =>
 		assert.deepEqual(outcome("g'i't p\"us\"h --force origin x")[0], "refuse");
 		for (const c of ["echo sudoku", "echo 'su' 'do'", "ls su do"]) assert.equal(isDangerous(c), false, c);
 	});
+	test("round 2: a split name inside a script a shell runs", () => {
+		for (const c of [`bash -c "s''udo ls"`, `sh -c 'su""do ls'`, `bash -c "bash -c 's\\udo ls'"`, `bash -c 'ls && d"o"as ls'`]) {
+			assert.equal(isDangerous(c), true, c);
+			assert.deepEqual(outcome(c), ["refuse", "danger:sudo"], c);
+		}
+		assert.equal(isDangerous(`bash -c "echo 'su' 'do'"`), false);
+	});
 	test("an owner's row matches the split name", () => {
 		const r = rules({ rows: [row("tf", "terraform apply", "block")] });
 		for (const c of ["terra''form apply", 'terra""form apply', '"terraform" apply', "\\terraform apply", "terra\\form apply", "terraform app''ly"]) assert.deepEqual(outcome(c, r), ["refuse", "row:tf"], c);
@@ -173,6 +192,8 @@ describe("#101: cheap fail-closed cases of the folder writers", () => {
 	test("PowerShell: a splat or an expression as a folder writer's operand cannot be checked", () => {
 		for (const c of ["Remove-Item @p", "Remove-Item (Get-Item lib) -Recurse", "Move-Item @args", "Copy-Item -Recurse (gi src) lib", "ls | % { ri (Join-Path . x) }", "del @p"]) assert.deepEqual(outcome(c, OFF, { tool: "powershell" }), ["refuse", "tier2"], c);
 		for (const c of ["Remove-Item -Recurse out", "Write-Output (Get-Date)", "Copy-Item src/a.ts out/b.ts", "Get-Item @p"]) assert.deepEqual(outcome(c, OFF, { tool: "powershell" }), ["judge", "jev"], c);
+		for (const c of ["ri -Path:(gi lib)", "ri lib,(gi x)", "ri(gi lib)", "ri -Path:@p", "ri a,@p"]) assert.deepEqual(outcome(c, OFF, { tool: "powershell" }), ["refuse", "tier2"], `round 2: ${c}`);
+		for (const c of ["Get-Item user@host", "git commit -m riding"]) assert.deepEqual(outcome(c, OFF, { tool: "powershell" }), ["judge", "jev"], c);
 		assert.deepEqual(outcome("cp -r @scope out", OFF), ["judge", "jev"], "in bash `@scope` is a name");
 	});
 	test("rsync: the value of -T is not a dry run", () => {
@@ -188,14 +209,15 @@ describe("#97: Windows aliases of a Tier 2 path are Tier 2", () => {
 	test("trailing dots and spaces of each component and `::$DATA` are dropped (path.win32 forms)", () => {
 		for (const [from, to] of [
 			["C:\\proj\\.gitattributes.", "C:\\proj\\.gitattributes"], ["C:\\proj\\.github. \\workflows...\\ci.yml ", "C:\\proj\\.github\\workflows\\ci.yml"], ["C:\\proj\\package.json::$DATA", "C:\\proj\\package.json"],
-["C:/proj/.env .", "C:/proj/.env"], ["C:\\proj\\..\\x\\.\\y", "C:\\proj\\..\\x\\.\\y"], ["C:\\proj\\a.b\\c d\\e", "C:\\proj\\a.b\\c d\\e"],
+["C:/proj/.env .", "C:/proj/.env"], ["C:\\proj\\.gitattributes::$DATA.", "C:\\proj\\.gitattributes"], ["C:\\proj\\.gitattributes::$DATA ", "C:\\proj\\.gitattributes"], ["C:\\proj\\.gitattributes:$DATA", "C:\\proj\\.gitattributes"],
+			["C:\\proj\\.github::$INDEX_ALLOCATION\\x.yml", "C:\\proj\\.github\\x.yml"], ["C:\\proj\\.github:$I30:$INDEX_ALLOCATION\\x.yml", "C:\\proj\\.github\\x.yml"], ["C:\\proj\\.github. ::$INDEX_ALLOCATION", "C:\\proj\\.github"], ["C:\\proj\\..\\x\\.\\y", "C:\\proj\\..\\x\\.\\y"], ["C:\\proj\\a.b\\c d\\e", "C:\\proj\\a.b\\c d\\e"],
 		]) {
 			assert.equal(withoutWindowsAliases(from), to, from);
 			assert.equal(win32.normalize(withoutWindowsAliases(from)), win32.normalize(to), from);
 		}
 	});
 	test("with Windows name rules an alias of a Tier 2 file is Tier 2; with Linux rules it is another file", () => {
-		for (const alias of [".gitattributes.", ".gitattributes ", "src/.gitattributes..", "package.json.", "package.json::$DATA", ".github./workflows /ci.yml", "src/auth. /new.ts", ".env."]) {
+		for (const alias of [".gitattributes.", ".gitattributes ", "src/.gitattributes..", "package.json.", "package.json::$DATA", ".github./workflows /ci.yml", "src/auth. /new.ts", ".env.", ".gitattributes::$DATA.", ".gitattributes:$DATA", ".github::$INDEX_ALLOCATION/workflows/ci.yml", ".github:$I30:$INDEX_ALLOCATION/x.yml"]) {
 			assert.ok(isTier2Path(plain, alias, [], win()), alias);
 			if (process.platform === "linux" && !alias.startsWith(".env")) assert.equal(isTier2Path(plain, alias, [], new RealPaths(FS_BUDGET, "linux")), undefined, `linux: ${alias}`);
 		}
@@ -222,7 +244,7 @@ describe("#97: git commands that write a Tier 2 file without naming it", () => {
 		assert.deepEqual(at('git lfs track "*.bin"', { role: null }), ["refuse", "tier2"], "a person is asked");
 	});
 	test("git apply and git am: a patch that names a Tier 2 path is a Tier 2 write; one that names none goes to Jev", () => {
-		for (const c of ["git apply ok.patch", "git apply -v --whitespace=fix ok.patch", "git am ok.patch", "git apply -- ok.patch"]) assert.deepEqual(at(c), ["judge", "jev"], c);
+		for (const c of ["git apply ok.patch", "git apply -v --whitespace=fix ok.patch", "git apply -- ok.patch"]) assert.deepEqual(at(c), ["judge", "jev"], c);
 		for (const c of ["git apply t2.patch", "git apply ok.patch t2.patch", "git am t2.patch", "git am mail.patch", "git apply attrs.patch", "git apply rename.patch", "git apply -R t2.patch", "bash -c 'git apply t2.patch'", "git apply --check --apply t2.patch"]) {
 			assert.deepEqual(at(c), ["refuse", "tier2"], c);
 		}
@@ -241,6 +263,16 @@ describe("#97: git commands that write a Tier 2 file without naming it", () => {
 			assert.match(verdict(c, undefined, { cwd: plain }).note ?? "", /cannot be checked|outside/, c);
 		}
 		assert.deepEqual(at("git apply -p1 ok.patch"), ["judge", "jev"]);
+	});
+	test("round 2: a name before a space and a date, a binary or encoded patch and one over 1 MiB are Tier 2 writes; git am always is", () => {
+		assert.match(verdict("git apply ts.patch", undefined, { cwd: plain }).note ?? "", /\.gitattributes \(written by git apply\)/);
+		for (const c of ["git apply ts.patch", "git apply qp.patch", "git apply multi.patch", "git apply bin.patch", "git apply big.patch", "git am qp.patch", "git am multi.patch", "git am ok.patch", "git am -3 ok.patch"]) assert.deepEqual(at(c), ["refuse", "tier2"], c);
+		assert.match(verdict("git am ok.patch", undefined, { cwd: plain }).note ?? "", /a mailbox of patches, cannot be checked/);
+		assert.deepEqual(at("git apply ok.patch"), ["judge", "jev"], "a normal patch that names no Tier 2 path keeps its verdict");
+	});
+	test("round 2: git-lfs, the binary git lfs runs, is read like it", () => {
+		for (const c of ["git-lfs track '*.bin'", "git-lfs untrack x", "nice git-lfs track x"]) assert.deepEqual(at(c), ["refuse", "tier2"], c);
+		for (const c of ["git-lfs track", "git-lfs ls-files"]) assert.deepEqual(at(c), ["judge", "jev"], c);
 	});
 	test("forms that write no file are not counted", () => {
 		for (const c of ["git apply --check t2.patch", "git apply --stat t2.patch", "git apply --numstat --summary t2.patch", "git am --abort", "git am --quit", "git am --show-current-patch", "git am --show-current-patch=diff", "git status", "git log --oneline -3"]) {
