@@ -76,16 +76,16 @@ const ENTRIES: Record<string, { ok: string[]; not: string[]; cl?: true; clNot?: 
 	"list:pytest": { ok: ["pytest", "pytest -q test", "pytest -x -k 'not slow' test/test_a.py::test_b", "pytest --tb=short -vv", "pytest --rootdir=. -c pytest.ini"], not: ["pytest -o addopts=-pfoo", "pytest -oaddopts=x", "pytest -xo x=y", "pytest --override-ini=addopts=-px", "pytest --override-ini x=y", "pytest --over=x", "pytest --basetemp=x", "pytest --basetemp x", "pytest --basetemp=.", "pytest --pastebin=all", "pytest -p x", "pytest -px", "pytest -xp x", "pytest -p no:cacheprovider", "pytest @args", "py.test"] },
 	"list:python-pytest": { ok: ["python -m pytest", "python -m pytest -x test"], not: ["python -m pytest -p x", "python -m pytest -o x=y", "python -m pytest --basetemp=x", "python -m pytest --pastebin=all", "python -m pytest @args", "python -m http.server", "python -m pip install x", "python -c 'import pytest'", "python -mpytest", "python -m unittest", "python -X dev -m pytest", "python x.py"] },
 	"list:python3-pytest": { ok: ["python3 -m pytest", "python3 -m pytest -q"], not: ["python3 -m pytest -p x", "python3 -m pytest -o x=y", "python3 -m pytest --basetemp=x", "python3 -m pytest --pastebin=all", "python3 -m venv x", "python3.12 -m pytest", "python3 -I -m pytest"] },
-	"list:go-test": { ok: ["go test ./...", "go test -run TestX -count=1 -v ./lib", "go test -race -coverprofile=c.out ./..."], not: ["go test -exec x ./...", "go test -exec=x", "go test --exec x", "go test -toolexec x", "go test --toolexec=x", "go test -C app", "go test @x", "go -C app test", "go run .", "go generate ./...", "go install x@latest", "go get x", "go tool x", "go env"] },
-	"list:go-vet": { ok: ["go vet ./..."], not: ["go vet -vettool=x -exec y", "go vet -toolexec x ./...", "go vet -C app"] },
-	"list:go-build": { ok: ["go build ./...", "go build -o lib/x ./src"], not: ["go build -toolexec x", "go build -exec x", "go build -C app"] },
+	"list:go-test": { ok: ["go test ./...", "go test -run TestX -count=1 -v ./lib", "go test -race -coverprofile=c.out ./..."], not: ["go test -exec x ./...", "go test -exec=x", "go test --exec x", "go test -toolexec x", "go test --toolexec=x", "go test -C app", "go test -fix ./...", "go test @x", "go -C app test", "go run .", "go generate ./...", "go install x@latest", "go get x", "go tool x", "go env"] },
+	"list:go-vet": { ok: ["go vet ./..."], not: ["go vet -vettool=x -exec y", "go vet -toolexec x ./...", "go vet -C app", "go vet -fix ./...", "go vet --fix ./...", "go vet -fix=true ./...", "go vet ./... -fix", "go vet -fix=false ./...", "go fix ./..."] },
+	"list:go-build": { ok: ["go build ./...", "go build -o lib/x ./src"], not: ["go build -toolexec x", "go build -exec x", "go build -C app", "go build -fix ./..."] },
 	"list:cargo-test": { ok: ["cargo test", "cargo test --release -- --nocapture"], not: ["cargo test --manifest-path app/Cargo.toml", "cargo test --manifest-path=x", "cargo test --manifest x", "cargo --manifest-path x test", "cargo check --manifest-path x", "cargo clippy --manifest-path=x", "cargo build --manifest-path x", "cargo test -- --manifest-path x", "cargo test --config x", "cargo test --config=x", "cargo test --conf x", "cargo test -Z unstable-options", "cargo test -Zx", "cargo test -C x", "cargo test @x", "cargo --config x test", "cargo +nightly test", "cargo run", "cargo install x", "cargo fetch", "cargo publish", "cargo t"] },
 	"list:cargo-check": { ok: ["cargo check", "cargo check --all-targets"], not: ["cargo check --config x", "cargo check -Z x"] },
 	"list:cargo-clippy": { ok: ["cargo clippy", "cargo clippy -- -D warnings"], not: ["cargo clippy --fix", "cargo clippy --fix=true", "cargo clippy --fix --allow-dirty", "cargo clippy --config x", "cargo clippy -Zx"] },
 	"list:cargo-build": { ok: ["cargo build", "cargo build --release"], not: ["cargo build --config x", "cargo build -Z x"] },
 	"list:cargo-fmt": { ok: ["cargo fmt --check", "cargo fmt -- --check", "cd ./fmt && cargo fmt", "cd ./fmt && cargo fmt --all"], cl: true, clNot: ["cargo fmt --config x", "cargo fmt -Z x", "cargo fmt --manifest-path Cargo.toml", "cargo fmt --manifest x", "cargo fmt @x", "cargo fmt -- @x"], not: ["cargo fmt -- src/a.ts", "cargo fmt --manifest-path Cargo.toml", "cargo fmt --manifest-path=Cargo.toml --check", "cargo fmt --manifest x", "cargo fmt --check", "cargo fmt", "cargo fmt --all", "cargo fmt --config x", "cargo fmt -Z x", "cd ./t2 && cargo fmt"] },
 	"list:rustfmt": { ok: ["rustfmt fmt/a.rs", "rustfmt --check fmt/a.rs", "rustfmt --edition 2021 fmt/a.rs", "rustfmt --check fmt"], cl: true, clNot: ["rustfmt @x", "rustfmt fmt/a.rs @x"], not: ["rustfmt --check fmt/a.rs", "rustfmt fmt/a.rs", "rustfmt", "rustfmt @x", "rustfmt fmt/a.rs @x", "cd ./t2 && rustfmt"] },
-	"list:tsc": { ok: ["tsc", "tsc --noEmit", "tsc -p . --noEmit", "tsc --noEmit 2>&1 | head -20", "tsc -b", "tsc src/*.ts", "tsc --noEmit at/*"], not: ["tsc @resp", "tsc --noEmit @resp", "cd ./at && tsc *", "cd ./at && tsc ?resp", "tsc -w", "./node_modules/.bin/tsc", "node_modules/.bin/tsc", "tsc.cmd"] },
+	"list:tsc": { ok: ["tsc --noEmit", "tsc -p . --noEmit", "tsc --noEmit -p tsconfig.json", "tsc --noEmit 2>&1 | head -20", "tsc --noEmit src/*.ts", "tsc --noEmit at/*", "tsc --noEmit --strict"], not: ["tsc", "tsc src/a.ts", "tsc -p .", "tsc -b", "tsc --build", "tsc -b --noEmit", "tsc --build --noEmit", "tsc --noEmit --build", "tsc --noEmit false", "tsc --noEmit=false", "tsc --noemit", "tsc --noEmit --incremental", "tsc --noEmit --composite", "tsc --noEmit --tsBuildInfoFile x", "tsc --noEmit --outDir out", "tsc --noEmit --OutDir out", "tsc --noEmit --outFile x", "tsc --noEmit --declarationDir x", "tsc --noEmit --declaration", "tsc --noEmit --init", "tsc --noEmit --generateTrace x", "tsc --noEmit -p cfg/ci.json", "tsc --noEmit -p src", "tsc --noEmit --project=x", "tsc --noEmit -p", "tsc @resp", "tsc --noEmit @resp", "cd ./at && tsc *", "cd ./at && tsc ?resp", "tsc -w", "./node_modules/.bin/tsc", "node_modules/.bin/tsc", "tsc.cmd"] },
 	"list:flutter-test": { ok: ["flutter test", "cd ./app && flutter test", "flutter test --coverage test/a_test.dart", "flutter test 2>&1"], not: ["flutter test @x", "flutter run", "flutter build apk", "flutter pub get", "flutter pub run x", "flutter drive", "flutter -d x test", "flutter"] },
 	"list:flutter-analyze": { ok: ["flutter analyze", "flutter analyze lib"], not: ["flutter analyze @x", "flutter format lib"] },
 	"list:dart-test": { ok: ["dart test", "dart test test/a_test.dart -r expanded"], not: ["dart test @x", "dart run", "dart run x", "dart pub get", "dart compile exe x", "dart x.dart", "dart format lib", "dart format lib test 2>&1 | tail -3", "dart fix --apply"] },
@@ -139,16 +139,16 @@ describe("every class X entry: allowed with `list: 1` and `run: 1` on a scrubbed
 		}
 		writeFileSync(join(planted, "@resp"), "--outDir /tmp\n");
 		const at = (cwd: string, command: string) => commandVerdict({ tool: "bash", input: { command }, cwd, role: "worker", env: env() });
-		for (const command of ["tsc *", "tsc --noEmit ?resp", "eslint [@a]*", "tsc *.ts"]) {
+		for (const command of ["tsc --noEmit *", "tsc --noEmit ?resp", "eslint [@a]*", "tsc --noEmit *.ts"]) {
 			assert.deepEqual(at(plain, command).parts?.length, 1, command);
 			assert.deepEqual([at(planted, command).verdict, at(planted, command).rule], ["judge", "jev"], command);
 		}
-		assert.deepEqual(at(planted, "tsc a.ts").parts, ["list:tsc"]);
-		assert.deepEqual(at(planted, "tsc '*'").parts, ["list:tsc"], "a quoted glob is not expanded by bash");
+		assert.deepEqual(at(planted, "tsc --noEmit a.ts").parts, ["list:tsc"]);
+		assert.deepEqual(at(planted, "tsc --noEmit '*'").parts, ["list:tsc"], "a quoted glob is not expanded by bash");
 	});
 	test("a refused option after `--` is plain only for npm, pnpm and yarn", () => {
 		for (const command of ["npm test -- --prefix x", "pnpm run build -- -C x @y", "yarn build -- --cwd x"]) assert.equal(verdict(command).rule, "parts", command);
-		for (const command of ["cargo test -- --config x", "go test ./... -- -exec x", "pytest -- -p x", "make -- -f x", "eslint -- --rulesdir x", "tsc -- @resp"]) unlisted(command);
+		for (const command of ["cargo test -- --config x", "go test ./... -- -exec x", "pytest -- -p x", "make -- -f x", "eslint -- --rulesdir x", "tsc --noEmit -- @resp"]) unlisted(command);
 	});
 });
 
@@ -258,7 +258,7 @@ describe("the earlier steps still win over a class X part", () => {
 	});
 	test("a file word that is a link out of the project, or a fixer's folder with a link below it: unlisted", { skip: !links && "no file symlinks" }, () => {
 		for (const command of ["eslint lnk/out.ts", "pytest lnk/out.ts", "eslint -c lnk/out.ts src", "mypy --config-file=lnk/out.ts src", "eslint --fix lnk", "prettier --write lnk", "npx --no-install jest"]) unlisted(command);
-		assert.deepEqual(outcome("tsc lnk"), ["list:tsc"], "a form that is no writer walks nothing");
+		assert.deepEqual(outcome("tsc --noEmit lnk"), ["list:tsc"], "a form that is no writer walks nothing");
 	});
 });
 
@@ -393,6 +393,123 @@ describe("the replayed cases (success bar 1, the X half), through the gate with 
 		assert.deepEqual(await run("npm test", { CREW_SANDBOX: "box", GITHUB_TOKEN: "x", GIT_TERMINAL_PROMPT: undefined }, [own]), { blocked: false, reason: undefined, jev: 0 });
 		const foreign = await run("npm test", { CREW_SANDBOX: "box" }, [{ name: "bash", sourceInfo: { path: join(root, "other.ts") } }]);
 		assert.deepEqual([foreign.blocked, foreign.jev, /\[rule bash-not-sandbox\]$/.test(foreign.reason ?? "")], [true, 0, true]);
+	});
+});
+
+describe("round 4: tsc is a type check only, ruff.toml `fix = true`, and Pi's shell settings or a foreign powershell extension unlist class X (marker and per-call path agree)", () => {
+	const at = (cwd: string, command: string, e: Env = env()) => commandVerdict({ tool: "bash", input: { command }, cwd, role: "worker", env: e });
+	const mk = (name: string, files: Record<string, string>) => {
+		const dir = join(root, name);
+		for (const [f, text] of Object.entries(files)) {
+			mkdirSync(join(dir, f, ".."), { recursive: true });
+			writeFileSync(join(dir, f), text);
+		}
+		return dir;
+	};
+	test("tsc: unlisted when a tsconfig*.json of the part's folder or the project root names an emit or build-info key, in any case; plain configs stay listed", () => {
+		const plain = mk("ts-plain", { "tsconfig.json": '{"compilerOptions":{"strict":true,"noEmit":true}}', "tsconfig.base.json": "{}", "sub/a.ts": "x\n" });
+		for (const command of ["tsc --noEmit", "tsc -p tsconfig.base.json --noEmit", "cd ./sub && tsc --noEmit", "npx --no-install tsc --noEmit"]) {
+			if (command.startsWith("npx")) continue; // needs node_modules/.bin below the folder: covered with the entry's own cases
+			assert.equal(at(plain, command).rule, "parts", command);
+		}
+		for (const key of ["incremental", "composite", "tsBuildInfoFile", "outDir", "outFile", "declarationDir", "OUTDIR", "Incremental"]) {
+			for (const name of ["tsconfig.json", "tsconfig.build.json", "tsconfig.app.json"]) {
+				const dir = mk(`ts-${key}-${name}`, { "tsconfig.json": "{}", [name]: `{"compilerOptions":{"${key}":true}}`, "sub/a.ts": "x\n" });
+				for (const command of ["tsc --noEmit", "cd ./sub && tsc --noEmit", "tsc --noEmit src"]) assert.notEqual(at(dir, command).verdict, "allow", `${key} in ${name}: ${command}`);
+			}
+		}
+		// a key in a comment or a string counts too (plain text match), and so does an unreadable tsconfig (a folder of that name)
+		assert.notEqual(at(mk("ts-comment", { "tsconfig.json": '{ /* outDir */ }' }), "tsc --noEmit").verdict, "allow");
+		const dirName = mk("ts-dir", { "sub/a.ts": "x\n" });
+		mkdirSync(join(dirName, "tsconfig.x.json"));
+		assert.notEqual(at(dirName, "tsc --noEmit").verdict, "allow");
+		// the part's own folder alone, and the root alone
+		const sub = mk("ts-sub", { "sub/tsconfig.json": '{"compilerOptions":{"incremental":true}}', "sub/a.ts": "x\n", "other/a.ts": "x\n" });
+		assert.notEqual(at(sub, "cd ./sub && tsc --noEmit").verdict, "allow");
+		assert.equal(at(sub, "cd ./other && tsc --noEmit").rule, "parts", "a tsconfig in a sibling folder is not read");
+	});
+	test("tsc: `--noEmit` is required as its own word; build mode and the emit or file-writing options are unlisted, in any case", () => {
+		const plain = mk("ts-opts", { "tsconfig.json": "{}" });
+		for (const command of ["tsc", "tsc -p .", "tsc -b", "tsc --build", "tsc --noEmit -b", "tsc --noEmit --build", "tsc --noEmit false", "tsc --noEmit=true", "tsc --NoEmit", "tsc --noEmit --init", "tsc --noEmit --incremental", "tsc --noEmit --OUTDIR x", "tsc --noEmit --outDir=x", "tsc --noEmit --declarationMap", "tsc --noEmit --sourceMap", "tsc --noEmit --emitDeclarationOnly", "tsc --noEmit --generateCpuProfile p", "tsc --noEmit -p ../x", "tsc --noEmit -p cfg/ci.json", "npx --no-install tsc"]) assert.notEqual(at(plain, command).verdict, "allow", command);
+		assert.equal(at(plain, "tsc --noEmit --strict --skipLibCheck").rule, "parts");
+	});
+	test("ruff with `fix = true` in ruff.toml: ruff always walks, so a Tier 2 file below the folder makes every form unlisted; the same config in a folder with no Tier 2 file is listed (the walk is the guard)", () => {
+		const tier2 = mk("ruff-t2", { "ruff.toml": "fix = true\n", "package.json": "{}", "src/a.py": "x\n" });
+		const clean = mk("ruff-clean", { "ruff.toml": "fix = true\n", "src/a.py": "x\n" });
+		for (const command of ["ruff check", "ruff check .", "ruff check src", "ruff check --select E", "ruff format", "ruff format --check", "ruff format --diff src", "ruff", "ruff --version"]) {
+			assert.notEqual(at(tier2, command).verdict, "allow", command);
+			assert.equal(at(clean, command).rule, "parts", command);
+		}
+	});
+	/** One Pi step through the gate: its marker (before_agent_start) and one bash call, with a Jev that rates everything safe. */
+	async function observe(command: string, e: Env, tools: { name: string; sourceInfo: { path: string } }[] = [], cwd = proj) {
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+		const log = join(root, "r4.log");
+		writeFileSync(log, "");
+		const ctx = {
+			cwd, hasUI: false, ui: { select: async () => "No" }, signal: undefined,
+			modelRegistry: { findOfType: () => ({}), classify: async () => ({ stopReason: "stop", answers: { destructive: { type: "bool", probability: 0 } } }) },
+		};
+		const saved = { ...process.env };
+		for (const k of Object.keys(process.env)) if (SECRET_ENV.test(k) || LOGIN_ACCESS.test(k) || /^(CREW_|CDPATH$|BASH_ENV$|GIT_CONFIG_)/.test(k)) delete process.env[k];
+		Object.assign(process.env, { CREW_ROLE: "worker", CREW_HOME: crewHome, CREW_COMMAND_RULES: rules(), CREW_GATE_LOG: log, PATH: SAFE_PATH, ...NO_GIT_LOGIN, ...e });
+		try {
+			gate({ on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => { handlers.set(name, fn); }, getAllTools: () => tools } as never);
+			const marker = (handlers.get("before_agent_start")!({}, ctx) as { message: { details: { listClasses: string[] } } }).message.details;
+			const out = (await handlers.get("tool_call")!({ toolName: "bash", toolCallId: "t1", input: { command } }, ctx)) as { block?: boolean } | undefined;
+			const line = JSON.parse(readFileSync(log, "utf8").trim().split("\n").pop()!) as { decision: string; rule: string };
+			return { classes: marker.listClasses.join(""), decision: line.decision, rule: line.rule, blocked: out?.block === true };
+		} finally {
+			for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+			Object.assign(process.env, saved);
+		}
+	}
+	const settings = join(agentDir, "settings.json");
+	const own = { name: "bash", sourceInfo: { path: fileURLToPath(new URL("../extensions/sandbox-bash.ts", import.meta.url)) } };
+	const ps = { name: "powershell", sourceInfo: { path: join(root, "ps-extension.ts") } };
+	const X_ON = { classes: "RTX", decision: "allow", rule: "parts", blocked: false };
+	const X_OFF = { classes: "RT", decision: "judge-allow", rule: "env-not-scrubbed", blocked: false };
+	test("a foreign powershell extension with CREW_SANDBOX: the marker leaves X out and the per-call path agrees (the part is judged, not allowed)", async () => {
+		const box = { CREW_SANDBOX: "box" };
+		assert.deepEqual(await observe("npm test", box, [own]), X_ON);
+		assert.deepEqual(await observe("npm test", box, [own, { name: "powershell", sourceInfo: { path: "builtin:powershell" } }]), X_ON, "Pi's own powershell is no extension");
+		assert.deepEqual(await observe("npm test", box, [own, ps]), { classes: "RT", decision: "judge-allow", rule: "jev", blocked: false });
+		assert.deepEqual(await observe("uname -s; npm test", box, [own, ps]), { classes: "RT", decision: "judge-allow", rule: "jev", blocked: false });
+		assert.deepEqual(await observe("uname -s", box, [own, ps]), { classes: "RT", decision: "allow", rule: "parts", blocked: false }, "R and T still apply");
+	});
+	test("Pi's shellCommandPrefix, or a shellPath that is not bash, or settings that cannot be read: X unlisted in the marker and per call, rule env-not-scrubbed; bash and no setting: listed", async () => {
+		try {
+			assert.deepEqual(await observe("npm test", {}), X_ON);
+			for (const ok of [{ shellPath: "/usr/bin/bash" }, { shellPath: "C:\\Program Files\\Git\\bin\\bash.exe" }, { shellPath: "bash" }, { editor: "x" }]) {
+				writeFileSync(settings, JSON.stringify(ok));
+				assert.deepEqual(await observe("npm test", {}), X_ON, JSON.stringify(ok));
+			}
+			for (const bad of ['{"shellCommandPrefix":"export A=1"}', '{"shellCommandPrefix":"source ~/.bashrc"}', '{"shellPath":"/bin/zsh"}', '{"shellPath":"C:\\\\Windows\\\\System32\\\\cmd.exe"}', '{"shellPath":"/usr/bin/bashx"}', '{"shellPath":"/usr/bin/bash","shellCommandPrefix":"x"}', "{", "[]", '{"shellPath":5}', '{"shellCommandPrefix":false}']) {
+				writeFileSync(settings, bad);
+				assert.deepEqual(await observe("npm test", {}), X_OFF, bad);
+				assert.deepEqual(await observe("uname -s", {}), { classes: "RT", decision: "allow", rule: "parts", blocked: false }, `${bad}: R and T still apply`);
+			}
+			// with CREW_SANDBOX too: the prefix is Pi's, so no step is cleaner for it
+			writeFileSync(settings, '{"shellCommandPrefix":"x"}');
+			assert.deepEqual(await observe("npm test", { CREW_SANDBOX: "box" }, [own]), X_OFF);
+		} finally {
+			rmSync(settings, { force: true });
+		}
+	});
+	test("a project file .pi/settings.json with a prefix is read too (it can only make the gate stricter)", async () => {
+		const pi = join(root, "pi-proj");
+		mkdirSync(join(pi, ".pi"), { recursive: true });
+		writeFileSync(join(pi, "package.json"), JSON.stringify({ scripts: {} }));
+		writeFileSync(join(pi, ".pi", "settings.json"), '{"shellCommandPrefix":"x"}');
+		const call = (command: string) => observe(command, {}, [], pi);
+		assert.deepEqual([(await call("npm test")).rule, (await call("npm test")).decision], ["env-not-scrubbed", "judge-allow"]);
+	});
+	test("commandVerdict and gateMarker take the same fact: piShellChanged unlists X with rule env-not-scrubbed; absent changes nothing", () => {
+		const v = (piShellChanged?: boolean) => commandVerdict({ tool: "bash", input: { command: "npm test" }, cwd: proj, role: "worker", env: env(), piShellChanged });
+		assert.deepEqual([v().rule, v(false).rule, v(true).verdict, v(true).rule], ["parts", "parts", "judge", "env-not-scrubbed"]);
+		assert.deepEqual([classXBlocker({ list: 1, run: 1 } as never, env(), false, true), classXBlocker({ list: 1, run: 1 } as never, env({ CREW_SANDBOX: "b" }), true, true)], ["env-not-scrubbed", "env-not-scrubbed"]);
+		assert.deepEqual(gateMarker(env() as NodeJS.ProcessEnv, false, true).listClasses, ["R", "T"]);
+		assert.deepEqual(gateMarker(env() as NodeJS.ProcessEnv, false, false).listClasses, ["R", "T", "X"]);
 	});
 });
 

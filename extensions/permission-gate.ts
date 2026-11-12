@@ -56,7 +56,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GATE_MARKER, markOncePerSession, sandboxVerdict } from "./lib/markers.ts";
 import { piShells } from "./lib/pi-shell.ts";
-import { FS_BUDGET, GATE_RULES_SCHEMA, LIST_CLASSES, RealPaths, classXBlocker, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, deadOutsideRows, isTier2Path, parseAllowedCommands, perPartBlocker, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, GATE_RULES_SCHEMA, LIST_CLASSES, RealPaths, classXBlocker, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandName, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, deadOutsideRows, isTier2Path, parseAllowedCommands, perPartBlocker, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
 import { appendGateLog, gateLogLine, logRating } from "./lib/gate-log.ts";
 
 const JEV_THRESHOLD = 0.3;
@@ -137,6 +137,9 @@ function packageVersion(): string {
 	}
 }
 
+/** Pi's shell settings in either view (`piShells`) that class X cannot trust: a `shellCommandPrefix` (runs before every command), a `shellPath` that is not bash, or settings that cannot be read. */
+const piShellChanged = (cwd: string) => piShells(cwd).some((shell) => !shell || !!shell.shellCommandPrefix || (!!shell.shellPath && commandName(shell.shellPath) !== "bash"));
+
 /** What the gate read of one variable crew sends: whether it is set, how many entries it held and how many were accepted (never the values). */
 function listVar(raw: string | undefined, accepted: (raw: string | undefined) => string[]) {
 	let sent: number | null = null;
@@ -159,7 +162,7 @@ const shadowOnly = (v: 0 | 1 | "shadow" | undefined) => (v === undefined ? null 
  * (`PATH` with an empty, relative or project-internal entry, `CDPATH` set, or `BASH_ENV`, `SHELLOPTS`, `BASHOPTS` or an exported function set), else null.
  * `vars` is what the gate reads of the other variables. Crew refuses a step that sent a field this marker does not echo.
  */
-export function gateMarker(env: NodeJS.ProcessEnv, sandboxBash = false) {
+export function gateMarker(env: NodeJS.ProcessEnv, sandboxBash = false, piShell = false) {
 	const read = crewCommandRules(env);
 	const r = read.status === "ok" ? read.rules : undefined;
 	const path = r?.list === 1 ? perPartBlocker(env, process.cwd(), new RealPaths(FS_BUDGET)) ?? null : null;
@@ -174,7 +177,7 @@ export function gateMarker(env: NodeJS.ProcessEnv, sandboxBash = false) {
 		list: r?.list ?? null,
 		run: r?.run ?? null,
 		listLive: r?.list === 1 && path === null,
-		listClasses: r?.list === 1 && path === null ? [...LIST_CLASSES, ...(classXBlocker(r, env, sandboxBash) ? [] : ["X" as const])] : [],
+		listClasses: r?.list === 1 && path === null ? [...LIST_CLASSES, ...(classXBlocker(r, env, sandboxBash, piShell) ? [] : ["X" as const])] : [],
 		exposes: shadowOnly(r?.exposes),
 		runsCode: shadowOnly(r?.runsCode),
 		rows: r?.sent.rows ? { block: count("block"), ask: count("ask"), allow: count("allow") } : null,
@@ -204,11 +207,13 @@ type Blocked = { block: true; reason: string } | undefined;
 /** One bash or powershell call: the sandbox check, the order function, and Jev for what the rules leave to it. */
 async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: Record<string, unknown> }, ctx: ExtensionContext, role: string | undefined): Promise<{ result: Blocked; decision: "allow" | "refuse" | "judge-allow" | "judge-ask"; rule: string; jev?: number | "unavailable"; exposes?: number | null; runsCode?: boolean; parts?: string[] }> {
 	const tool = event.toolName as "bash" | "powershell";
+	let active = false;
 	if (process.env.CREW_SANDBOX) {
 		// powershell: sandbox-bash registers none, so any powershell tool runs on the host.
 		let why: string | undefined = tool === "powershell" ? "powershell tools run on the host, not in the sandbox" : undefined;
 		try {
 			const v = tool === "bash" ? sandboxVerdict(pi, SIBLING_SANDBOX_BASH) : undefined;
+			active = v?.active === true; // a foreign powershell extension makes this false, as in the marker: class X is then unlisted per call too
 			if (v && (v.reason === "no-bash-tool" || v.reason === "bash-not-sandbox")) why = `the active bash tool is ${v.source ?? "missing"}, not sandbox-bash`;
 		} catch (e) {
 			why = `the active bash tool could not be checked (${e instanceof Error ? e.message : String(e)})`;
@@ -216,8 +221,8 @@ async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: R
 		if (why) return { result: { block: true, reason: ruleNote(`bash-not-sandbox: blocked, ${why}: this step must run in the sandbox`, "bash-not-sandbox") }, decision: "refuse", rule: "bash-not-sandbox" };
 	}
 	const v = commandVerdict({
-		// With CREW_SANDBOX a bash call gets here only after the check above found sandbox-bash active.
-		tool, input: event.input, cwd: ctx.cwd, role, env: process.env, sandboxBash: !!process.env.CREW_SANDBOX && tool === "bash",
+		// `active`: sandbox-bash is the one bash and no foreign powershell exists (the marker's fact); class X needs it with CREW_SANDBOX.
+		tool, input: event.input, cwd: ctx.cwd, role, env: process.env, sandboxBash: !!process.env.CREW_SANDBOX && tool === "bash" && active, piShellChanged: piShellChanged(ctx.cwd),
 		// Pi's shell settings decide too, a project file only to be stricter (#75); bash's `*` matches no dotfile (#66).
 		skipsDotfiles: (command) => piShells(ctx.cwd).every((shell) => bashSkipsDotfiles(command, shell)),
 	});
@@ -249,7 +254,7 @@ export default function (pi: ExtensionAPI) {
 			return false;
 		}
 	};
-	if (process.env.CREW_ROLE) markOncePerSession(pi, GATE_MARKER, () => gateMarker(process.env, !!process.env.CREW_SANDBOX && sandboxBash()), gateMarkerFailed);
+	if (process.env.CREW_ROLE) markOncePerSession(pi, GATE_MARKER, () => gateMarker(process.env, !!process.env.CREW_SANDBOX && sandboxBash(), piShellChanged(process.cwd())), gateMarkerFailed);
 	pi.on("tool_call", async (event, ctx) => {
 		const role = process.env.CREW_ROLE;
 		if (event.toolName === "bash" || event.toolName === "powershell") {

@@ -2802,7 +2802,7 @@ const MAX_OUTBOUND_DEPTH = 4;
 /** In the fallback only the rare words, so `cd crew && npm run build` still runs. */
 const CREW_PERSON_RARE = ["merge", "pr-ready", "approve", "fix-pr", "publish"];
 
-function commandName(word: string): string {
+export function commandName(word: string): string {
 	return word.replace(/\\/g, "/").split("/").pop()!.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
 }
 
@@ -5032,7 +5032,7 @@ export const ALLOW_LIST: readonly ListEntry[] = [
 	xEntry("pytest", PYTEST_REFUSED),
 	xEntry("python -m pytest", PYTEST_REFUSED, "python-pytest"),
 	xEntry("python3 -m pytest", PYTEST_REFUSED, "python3-pytest"),
-	...["test", "vet", "build"].map((sub) => xEntry(`go ${sub}`, "-exec -toolexec -C")),
+	...["test", "vet", "build"].map((sub) => xEntry(`go ${sub}`, "-exec -toolexec -C -fix")),
 	...["test", "check", "clippy", "build", "fmt"].map((sub) => xEntry(`cargo ${sub}`, "--config -Z -C --manifest-path")),
 	xEntry("rustfmt"),
 	xEntry("tsc"),
@@ -5065,7 +5065,7 @@ export const GATE_ROWS: readonly GateRow[] = [
 	{ id: "tier2:product-pack", kind: "tier2", reason: "product-pack.yml (the CI allow list) can never be changed by a step", locked: true },
 	{ id: "tier2:git", kind: "tier2", reason: "a hook or config in .git runs at the next host git command", locked: true },
 	{ id: "bash-not-sandbox", kind: "sandbox", reason: "with CREW_SANDBOX, bash must be sandbox-bash and powershell is refused", locked: true },
-	{ id: "env-not-scrubbed", kind: "environment", reason: "on a host step class X is listed only when the step's environment holds no secret by name and no git login (ADR 0008 decision 4.5)", locked: true },
+	{ id: "env-not-scrubbed", kind: "environment", reason: "on a host step class X is listed only when the step's environment holds no secret by name and no git login, and Pi's settings hold no shellCommandPrefix and no shellPath other than bash (ADR 0008 decision 4.5)", locked: true },
 	// The allow list (decision 4.4): off makes the part unlisted, so it goes to Jev.
 	...ALLOW_LIST.map((e): GateRow => ({ id: e.id, kind: "list", reason: e.class === "R" ? `${e.cmd} with the options the gate knows only reads` : e.class === "T" ? `${e.cmd} formats files inside the project` : `${e.id === "list:yarn" ? "yarn <script>" : e.cmd} runs the repo's own code: only with run: 1`, locked: false })),
 ];
@@ -5122,6 +5122,8 @@ export interface CommandGateInput {
 	skipsDotfiles?: (command: string) => boolean;
 	/** With CREW_SANDBOX set: the caller checked that the active `bash` tool is sandbox-bash (decision 6 item 3). Absent or false: class X is unlisted on a sandboxed step. */
 	sandboxBash?: boolean;
+	/** The caller read Pi's shell settings (`piShells`) and found a `shellCommandPrefix`, a `shellPath` that is not bash, or settings it cannot read: class X is unlisted (rule `env-not-scrubbed`: the prefix runs before every command and can add names the environment check never sees). Absent: no change. */
+	piShellChanged?: boolean;
 }
 
 /**
@@ -5224,7 +5226,7 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	const asked = rules && rowHit(command, cwd, rules.rows.filter((r) => r.do === "ask"));
 	if (asked) return { verdict: "refuse", rule: `row:${asked.id}`, note: ruleNote(settingText(asked), `row:${asked.id}`), ask: { title: `Your setting asks first: ${asked.id}${asked.note ? ` (${asked.note})` : ""}`, detail: command } };
 	// 9. the parts of a command: read-only, a `cd` into the project, an owner's row or an allow-list entry (class X only with `run: 1` and its own checks). Not over an environment reader, which step 10 refuses.
-	const x: ClassX = { off: rules ? classXBlocker(rules, env, i.sandboxBash) : "run" };
+	const x: ClassX = { off: rules ? classXBlocker(rules, env, i.sandboxBash, i.piShellChanged) : "run" };
 	if (rules?.list === 1 && tool === "bash" && !readsEnvironment(command) && link === undefined && !perPartBlocker(env, cwd, fsr)) {
 		const parts = allowedParts(command, cwd, rules, fsr, platform, extraTier2, env, x);
 		if (parts) return { verdict: "allow", rule: "parts", parts };
@@ -6057,8 +6059,9 @@ export function unscrubbedName(env: Readonly<Record<string, string | undefined>>
  * Why class X does not apply, or undefined when it does (decision 4.5): `run` (not `list: 1` with `run: 1`), `bash-not-sandbox` (CREW_SANDBOX is set and the caller did not
  * confirm that the active bash is sandbox-bash), `env-not-scrubbed` (a host step whose environment `unscrubbedName` names). `env` is the step's bash environment, never read from the process here.
  */
-export function classXBlocker(rules: CommandRules, env: Readonly<Record<string, string | undefined>>, sandboxBash = false): "run" | "bash-not-sandbox" | "env-not-scrubbed" | undefined {
+export function classXBlocker(rules: CommandRules, env: Readonly<Record<string, string | undefined>>, sandboxBash = false, piShellChanged = false): "run" | "bash-not-sandbox" | "env-not-scrubbed" | undefined {
 	if (rules.list !== 1 || rules.run !== 1) return "run";
+	if (piShellChanged) return "env-not-scrubbed";
 	if (env.CREW_SANDBOX) return sandboxBash ? undefined : "bash-not-sandbox";
 	return unscrubbedName(env) === undefined ? undefined : "env-not-scrubbed";
 }
@@ -6088,6 +6091,25 @@ const MAKE_TARGET = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
 const X_WRITES = /^(--(write|fix|fix-only|add-noqa)(=|$)|-[A-Za-z]*w)/;
 /** Entries that can write files whatever their words are (config files, `--fix=true`, `--add-noqa`, `ruff.toml` `fix = true`, `cargo fmt` over the whole crate): they always walk their folder. */
 const X_WRITERS = new Set(["list:prettier", "list:eslint", "list:ruff", "list:cargo-fmt", "list:rustfmt"]);
+/** tsc options that write files or run another mode (read in lower case: tsc takes option names in any case): build mode, `--init`, emit and build-info files, traces. A `=value` spelling is read the same. */
+const TSC_WRITES = /^--?(build|b|init|incremental|composite|tsbuildinfofile|outdir|outfile|declarationdir|declaration|declarationmap|emitdeclarationonly|sourcemap|generatetrace|generatecpuprofile)(=|$)/;
+/** A key of a `tsconfig*.json` that makes `tsc --noEmit` write anyway (a `.tsbuildinfo`) or names an output folder: plain text match, so a comment or a string that holds the word also counts (fail closed). */
+const TSCONFIG_WRITES = /incremental|composite|tsBuildInfoFile|outDir|outFile|declarationDir/i;
+
+/** Whether `tsc` is only a type check: `--noEmit` as its own word (no `false` word, no emit or build option), `-p` naming `.` or a `tsconfig*.json` of `dir`, and no `tsconfig*.json` in `dir` or the project root `cwd` that holds a `TSCONFIG_WRITES` word. */
+function tscChecksOnly(rest: ListWord[], dir: string, cwd: string): boolean {
+	const t = rest.map((w) => w.text.toLowerCase());
+	if (!rest.some((w) => w.text === "--noEmit") || t.includes("false") || t.some((w) => TSC_WRITES.test(w))) return false;
+	const p = t.findIndex((w) => /^--?p(roject)?$/.test(w));
+	if (p >= 0 && !(rest[p + 1] && !rest[p + 1].glob && (rest[p + 1].text === "." || /^tsconfig[^/\\]*\.json$/i.test(rest[p + 1].text)))) return false;
+	if (t.some((w) => /^--?p(roject)?=/.test(w))) return false;
+	try {
+		return [...new Set([dir, cwd])].every((d) => readdirSync(d).filter((n) => /^tsconfig.*\.json$/i.test(n)).every((n) => !TSCONFIG_WRITES.test(readRegularFile(join(d, n)))));
+	} catch {
+		return false;
+	}
+}
+
 /** The short flags of npm, pnpm and yarn that a one-dash word of several letters (`-dd`, `-sq`) may spell. Any other such word is read as a long option (npm's nopt takes `-prefix=x`) and is refused or unlisted. */
 const PM_SHORT = /^-[sdqvhgwfyalnS]+$/;
 
@@ -6123,6 +6145,7 @@ function listedX(e: ListEntry, rest: ListWord[], dir: string, cwd: string, rules
 		id = entry?.id ?? id;
 		rest = rest.slice(1);
 	}
+	if (id === "list:tsc" && !tscChecksOnly(rest, dir, resolve(cwd))) return false;
 	if (e.id === "list:yarn" && (rest[0]?.glob || !yarnScript(rest[0]?.text, dir))) return false;
 	if (e.id === "list:make" && (rules.rows.some((r) => r.do !== "allow") || rest.some((w) => w.glob || (!w.text.startsWith("-") && !MAKE_TARGET.test(w.text))))) return false;
 	const pm = /^list:(npm|pnpm|yarn)/.test(e.id);
