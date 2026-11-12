@@ -4899,7 +4899,7 @@ function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] 
 }
 
 /** Version of what this file decides (ADR 0008); the gate marker sends it so crew can see whether the gate's copy is the one crew tested. Raise it with a rule change crew must know of. */
-export const GATE_RULES_SCHEMA = 4;
+export const GATE_RULES_SCHEMA = 5;
 
 // ---- ADR 0008 phase 2a: rule ids, GATE_ROWS and the one order function (no change to any verdict) ----
 
@@ -4957,8 +4957,8 @@ const dangerRule = (command: string, off: readonly string[] = []) => {
 export interface ListEntry {
 	/** `list:<name>`: the part's rule, and what an owner puts in `off` to remove the entry. */
 	id: string;
-	/** R reads and writes nothing; T formats files inside the project. Both apply with `list: 1`. */
-	class: "R" | "T";
+	/** R reads and writes nothing; T formats files inside the project. Both apply with `list: 1`. X runs the repo's own code and applies only with `list: 1` and `run: 1` (`classXBlocker`). */
+	class: "R" | "T" | "X";
 	/** The command words as typed (`docker context ls`): no path, no glob, no option between them. */
 	cmd: string;
 	/** Options that take no value. A one-letter one may sit in a cluster (`-aq`) unless `exact`. */
@@ -4978,13 +4978,18 @@ export interface ListEntry {
 	writes?: string;
 	/** Variables that make the program read another config, reach another host or run another program: with one set (in the step's environment or the process) the entry is unlisted. */
 	env?: string[];
+	/** Class X only: the options that make the part unlisted (`refusedFlag`). Every other plain flag is accepted (decision 1): the entry runs the worker's code anyway. */
+	refuse?: string[];
 }
 /** With one of these set, the docker CLI reads another config folder (and runs each `docker-*` file in its `cli-plugins` at `docker info`) or talks to another daemon. */
 const DOCKER_ENV = ["DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"];
 const listEntry = (cls: "R" | "T", cmd: string, flags = "", values = "", more: Partial<ListEntry> = {}): ListEntry => ({ id: `list:${cmd.replace(/ /g, "-")}`, class: cls, cmd, flags: flags.split(" ").filter(Boolean), values: values.split(" ").filter(Boolean), ...more });
+const xEntry = (cmd: string, refuse = "", name = cmd.replace(/ /g, "-")): ListEntry => ({ id: `list:${name}`, class: "X", cmd, flags: [], values: [], refuse: refuse.split(" ").filter(Boolean) });
+/** npm, pnpm and yarn: another folder, another config file, another script shell, options for node. `--config` also stands for pnpm's `--config.<key>=`. */
+const PM_REFUSED = "-C --prefix --dir --cwd --userconfig --globalconfig --script-shell --node-options --use-yarnrc --config";
 
 /**
- * The allow list, v1, classes R and T (class X is phase 3c). The programs `isReadOnly` allows keep their own rule (`readonly`, step 5, which no owner can turn off) and are not repeated here.
+ * The allow list, v1. Classes R and T first, then class X (phase 3c, `listedX`): the repo's scripts, test runners and the tools whose repo config can run code or write elsewhere. The programs `isReadOnly` allows keep their own rule (`readonly`, step 5, which no owner can turn off) and are not repeated here.
  * Only options with the same meaning and arity in GNU and BSD tools are named (or that one of the two refuses). Not listed, because the pin fails: `black` (a planted `pyproject.toml` `include`
  * makes it print a line of any file it then fails to parse) and `dart format` (an `include` in a planted `analysis_options.yaml` makes it print a line of the included file). Not listed, because
  * no pin run was seen on a CI machine: `column`, `sw_vers`, `shfmt`. No `xargs` form is listed (a name from input can be a link or a file the direct form refuses). `tests/gate-allow-list.test.ts` pins every entry.
@@ -5018,8 +5023,24 @@ export const ALLOW_LIST: readonly ListEntry[] = [
 	listEntry("R", "docker volume ls", "-q --quiet", "-f --filter --format", { max: 0, env: DOCKER_ENV }),
 	listEntry("R", "docker network ls", "-q --quiet --no-trunc", "-f --filter --format", { max: 0, env: DOCKER_ENV }),
 	listEntry("T", "gofmt", "-l -d -w -s -e", "", { operands: "walk", exact: true, writes: "-w" }),
+	...["npm", "pnpm", "yarn"].flatMap((pm) => [xEntry(`${pm} test`, PM_REFUSED), xEntry(`${pm} run`, PM_REFUSED)]),
+	xEntry("yarn", PM_REFUSED), // `yarn <script>`: only a script of `package.json` that is no yarn command (`yarnScript`); after `yarn test` and `yarn run`, which match first
+	xEntry("npx --no-install", "", "npx"), // only a tool of `NPX_TOOLS` that `node_modules/.bin` holds
+	xEntry("make", "-f -C -E -I --file --makefile --directory --eval --include-dir"), // plain target words only, and unlisted while a block or ask row exists
+	xEntry("pytest", "-p"),
+	xEntry("python -m pytest", "-p", "python-pytest"),
+	xEntry("python3 -m pytest", "-p", "python3-pytest"),
+	...["test", "vet", "build"].map((sub) => xEntry(`go ${sub}`, "-exec -toolexec -C")),
+	...["test", "check", "clippy", "build", "fmt"].map((sub) => xEntry(`cargo ${sub}`, "--config -Z -C")),
+	xEntry("rustfmt"),
+	xEntry("tsc"),
+	...["flutter", "dart"].flatMap((p) => [xEntry(`${p} test`), xEntry(`${p} analyze`)]),
+	xEntry("eslint", "--rulesdir --resolve-plugins-relative-to"),
+	xEntry("prettier"),
+	xEntry("mypy"),
+	xEntry("ruff"),
 ];
-/** The classes of `ALLOW_LIST` that apply with `list: 1` (the gate marker's `listClasses`). */
+/** The classes of `ALLOW_LIST` that apply with `list: 1` alone (the gate marker's `listClasses`, which adds `"X"` when `classXBlocker` gives none). */
 export const LIST_CLASSES: readonly ("R" | "T")[] = ["R", "T"];
 
 /** Every built-in row of the gate with a stable id (`^[A-Za-z0-9._:-]{1,64}$`). An owner may turn off only the rows with `locked: false` (ADR 0008 decision 4.4, ruling 2). */
@@ -5042,14 +5063,15 @@ export const GATE_ROWS: readonly GateRow[] = [
 	{ id: "tier2:product-pack", kind: "tier2", reason: "product-pack.yml (the CI allow list) can never be changed by a step", locked: true },
 	{ id: "tier2:git", kind: "tier2", reason: "a hook or config in .git runs at the next host git command", locked: true },
 	{ id: "bash-not-sandbox", kind: "sandbox", reason: "with CREW_SANDBOX, bash must be sandbox-bash and powershell is refused", locked: true },
+	{ id: "env-not-scrubbed", kind: "environment", reason: "on a host step class X is listed only when the step's environment holds no secret by name and no git login (ADR 0008 decision 4.5)", locked: true },
 	// The allow list (decision 4.4): off makes the part unlisted, so it goes to Jev.
-	...ALLOW_LIST.map((e): GateRow => ({ id: e.id, kind: "list", reason: e.class === "R" ? `${e.cmd} with the options the gate knows only reads` : `${e.cmd} formats files inside the project`, locked: false })),
+	...ALLOW_LIST.map((e): GateRow => ({ id: e.id, kind: "list", reason: e.class === "R" ? `${e.cmd} with the options the gate knows only reads` : e.class === "T" ? `${e.cmd} formats files inside the project` : `${e.id === "list:yarn" ? "yarn <script>" : e.cmd} runs the repo's own code: only with run: 1`, locked: false })),
 ];
 
 /** What the order function and the gate return for one call (ADR 0008, "Order of checks"). */
 export interface GateVerdict {
 	verdict: "allow" | "refuse" | "judge";
-	/** The rule that decided (decision 7): `readonly`, `grant`, `allowed`, `danger:<row>`, `crew-state`, `outbound`, `outside`, `tier2`, `credential`, `environment`, `unchecked`, `jev`... */
+	/** The rule that decided (decision 7): `readonly`, `grant`, `allowed`, `danger:<row>`, `crew-state`, `outbound`, `outside`, `tier2`, `credential`, `environment`, `unchecked`, `jev`... A `judge` has `jev`, or `env-not-scrubbed` when a class X part was unlisted only because the host step's environment is not scrubbed. */
 	rule: string;
 	/** A refusal: what a gate with no one to ask returns. It ends with ` [rule <id>]`, so crew's `Refusals` can read the rule. */
 	note?: string;
@@ -5096,6 +5118,8 @@ export interface CommandGateInput {
 	fsr?: RealPaths;
 	/** Whether the shell settings leave `*` matching no dotfile for this command (Pi's shell files are the caller's to read, #75). Absent: dotfiles match. */
 	skipsDotfiles?: (command: string) => boolean;
+	/** With CREW_SANDBOX set: the caller checked that the active `bash` tool is sandbox-bash (decision 6 item 3). Absent or false: class X is unlisted on a sandboxed step. */
+	sandboxBash?: boolean;
 }
 
 /**
@@ -5197,9 +5221,10 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	// 8. owner ask rows: a person decides
 	const asked = rules && rowHit(command, cwd, rules.rows.filter((r) => r.do === "ask"));
 	if (asked) return { verdict: "refuse", rule: `row:${asked.id}`, note: ruleNote(settingText(asked), `row:${asked.id}`), ask: { title: `Your setting asks first: ${asked.id}${asked.note ? ` (${asked.note})` : ""}`, detail: command } };
-	// 9. the parts of a command: read-only, a `cd` into the project, an owner's row or an allow-list entry of class R or T (class X is the next PR). Not over an environment reader, which step 10 refuses.
+	// 9. the parts of a command: read-only, a `cd` into the project, an owner's row or an allow-list entry (class X only with `run: 1` and its own checks). Not over an environment reader, which step 10 refuses.
+	const x: ClassX = { off: rules ? classXBlocker(rules, env, i.sandboxBash) : "run" };
 	if (rules?.list === 1 && tool === "bash" && !readsEnvironment(command) && link === undefined && !perPartBlocker(env, cwd, fsr)) {
-		const parts = allowedParts(command, cwd, rules, fsr, platform, extraTier2, env);
+		const parts = allowedParts(command, cwd, rules, fsr, platform, extraTier2, env, x);
 		if (parts) return { verdict: "allow", rule: "parts", parts };
 	}
 	// 10. What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
@@ -5207,7 +5232,7 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	// 10a. an unlisted code runner on a host step with no `run`: shadow only in this phase, logged and never acted on (`exposes` the same, asked by the caller)
 	if (!rules) return { verdict: "judge", rule: "jev" };
 	const shadowed = (v: 0 | 1 | "shadow" | undefined) => v === "shadow" || v === 1;
-	return { verdict: "judge", rule: "jev", shadow: { exposes: shadowed(rules.exposes), runsCode: shadowed(rules.runsCode) && !env.CREW_SANDBOX && !rules.run && runsCode(command) } };
+	return { verdict: "judge", rule: x.unscrubbed ? "env-not-scrubbed" : "jev", shadow: { exposes: shadowed(rules.exposes), runsCode: shadowed(rules.runsCode) && !env.CREW_SANDBOX && !rules.run && runsCode(command) } };
 }
 
 
@@ -5799,13 +5824,13 @@ const statSafe = (p: string) => {
 };
 
 /**
- * ADR 0008 step 9 for `list: 1` (phases 3a and 3b): the rule of each part when EVERY part is a `cd` into the project (decision 1), a part that is plainly read-only by `isReadOnly` (run in the folder
- * the earlier `cd`s lead to, after a harmless `NAME=value` prefix), an owner's exact allow row, or an allow-list entry of class R or T (`listedPart`); undefined for anything else, which stays `judge`. Steps 1 to 3 and 6 ran on the whole text.
+ * ADR 0008 step 9 for `list: 1` (phases 3a to 3c; `x`: whether class X applies): the rule of each part when EVERY part is a `cd` into the project (decision 1), a part that is plainly read-only by `isReadOnly` (run in the folder
+ * the earlier `cd`s lead to, after a harmless `NAME=value` prefix), an owner's exact allow row, or an allow-list entry (`listedPart`); undefined for anything else, which stays `judge`. Steps 1 to 3 and 6 ran on the whole text.
  * A `#` outside quotes may hide the rest of the line from bash, so it is not read. A `cd` counts only where a failing `cd` stops everything after it: it follows `;`, `&&` or nothing, the joiner after it is `&&`, and every
  * later joiner is `&&` or `|`, so no part can run in the folder before the `cd`. A git part runs only in the project root itself (a folder the worker made can
  * pass for a git directory, and its config runs a program).
  */
-export function allowedParts(command: string, cwd: string, rules: CommandRules, fsr: RealPaths, platform: NodeJS.Platform, tier2: Tier2Extra = [], env: Readonly<Record<string, string | undefined>> = {}): string[] | undefined {
+export function allowedParts(command: string, cwd: string, rules: CommandRules, fsr: RealPaths, platform: NodeJS.Platform, tier2: Tier2Extra = [], env: Readonly<Record<string, string | undefined>> = {}, x: ClassX = { off: "run" }): string[] | undefined {
 	const text = dropHarmless(command);
 	if (/(^|[\s;&|])#/.test(blankQuoted(text))) return undefined;
 	const parts = readOnlyParts(text);
@@ -5834,7 +5859,7 @@ export function allowedParts(command: string, cwd: string, rules: CommandRules, 
 			used[k] = "readonly";
 			continue;
 		}
-		const entry = listedPart(bare, dir, cwd, rules, fsr, tier2, env);
+		const entry = listedPart(bare, dir, cwd, rules, fsr, tier2, env, x);
 		if (!entry) return undefined;
 		used[k] = entry;
 	}
@@ -5939,14 +5964,19 @@ function sedArgs(words: ListWord[]): ListArgs | undefined {
  * File operands pass the checks `cat`'s do (`listFilesOk`). What cannot be checked (a budget, an error) is unlisted. Steps 1 and 6 ran on the whole text first, so a `~` word, a path outside
  * the project, a Tier 2 path, a credential file in the home folder and a git config with a token never get here: those rules are not repeated.
  */
-function listedPart(part: string, dir: string, cwd: string, rules: CommandRules, fsr: RealPaths, tier2: Tier2Extra, env: Readonly<Record<string, string | undefined>>): string | undefined {
+function listedPart(part: string, dir: string, cwd: string, rules: CommandRules, fsr: RealPaths, tier2: Tier2Extra, env: Readonly<Record<string, string | undefined>>, x: ClassX): string | undefined {
 	if (NOT_PLAIN.test(part)) return undefined;
 	const words = listWords(part);
 	const e = ALLOW_LIST.find((x) => x.cmd.split(" ").every((w, i) => words[i]?.text === w));
 	if (!e || rules.off.includes(e.id) || e.env?.some((n) => env[n] ?? process.env[n])) return undefined;
+	if (e.class === "X" && x.off) {
+		x.unscrubbed ||= x.off === "env-not-scrubbed";
+		return undefined;
+	}
 	try {
 		if (globMayExpandToOption(dir, part, fsr)) return undefined;
 		const rest = words.slice(e.cmd.split(" ").length);
+		if (e.class === "X") return listedX(e, rest, dir, cwd, rules, fsr, tier2) ? e.id : undefined;
 		const args = e.id === "list:find" ? findArgs(e, rest) : e.id === "list:sed" ? sedArgs(rest) : listArgs(e, rest);
 		if (!args || args.operands.length < (e.min ?? 0) || args.operands.length > (e.max ?? (e.operands ? Infinity : 0)) || args.operands.some((o) => e.operand && !e.operand.test(o.text))) return undefined;
 		const files = e.operands === "text" ? [] : args.operands.map((o) => o.text);
@@ -6001,4 +6031,96 @@ function listWalkHit(abs: string, rel: string, globs: { test(path: string): bool
 		if (d.isSymbolicLink() || (globs.length > 0 && (git || globs.some((g) => g.test(at) || g.test(`${at}/`))))) return true;
 		return d.isDirectory() && !git && listWalkHit(join(abs, d.name), at, globs, left);
 	});
+}
+
+// ---- ADR 0008 phase 3c: class X (runs the repo's code), behind `list: 1` and `run: 1`, and the scrubbed-environment check of a host step ----
+
+/** Crew's secret-name pattern, copied verbatim from crew `src/run.ts` (`SECRET_ENV`: what `scrubbedEnv` drops). A crew test keeps the two equal. */
+export const SECRET_ENV = /TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_KEY/i;
+/** Crew's no-git-login variables, copied verbatim from crew `src/engine.ts` (`NO_GIT_LOGIN`: what `withoutGitLogin` and `stepEnv` set). A crew test keeps the two equal. */
+export const NO_GIT_LOGIN = { GIT_CONFIG_PARAMETERS: "'credential.helper=' 'core.askPass=' 'http.extraHeader='", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
+/** Names `SECRET_ENV` matches that crew itself sets for a step, which the step needs (crew `stepEnv`: the Jev broker's token). No other `CREW_*` name crew sets matches the pattern. */
+const SCRUB_KEEPS = new Set(["CREW_JEV_TOKEN"]);
+
+/** The first name in `env` (the step's bash environment) that shows it is not scrubbed as crew's own test run is (decision 4.5), or undefined: a name `SECRET_ENV` matches, or a `NO_GIT_LOGIN` variable that is missing or has another value. */
+export function unscrubbedName(env: Readonly<Record<string, string | undefined>>): string | undefined {
+	return Object.keys(env).find((k) => env[k] !== undefined && SECRET_ENV.test(k) && !SCRUB_KEEPS.has(k)) ?? Object.entries(NO_GIT_LOGIN).find(([k, v]) => env[k] !== v)?.[0];
+}
+
+/**
+ * Why class X does not apply, or undefined when it does (decision 4.5): `run` (not `list: 1` with `run: 1`), `bash-not-sandbox` (CREW_SANDBOX is set and the caller did not
+ * confirm that the active bash is sandbox-bash), `env-not-scrubbed` (a host step whose environment `unscrubbedName` names). `env` is the step's bash environment, never read from the process here.
+ */
+export function classXBlocker(rules: CommandRules, env: Readonly<Record<string, string | undefined>>, sandboxBash = false): "run" | "bash-not-sandbox" | "env-not-scrubbed" | undefined {
+	if (rules.list !== 1 || rules.run !== 1) return "run";
+	if (env.CREW_SANDBOX) return sandboxBash ? undefined : "bash-not-sandbox";
+	return unscrubbedName(env) === undefined ? undefined : "env-not-scrubbed";
+}
+
+/** Class X for one command: `off` is `classXBlocker`'s answer; `unscrubbed` is set when a part named a class X entry that only `env-not-scrubbed` kept off the list (the gate log's rule). */
+export interface ClassX {
+	off?: "run" | "bash-not-sandbox" | "env-not-scrubbed";
+	unscrubbed?: boolean;
+}
+
+/**
+ * Whether `text` is an option of `refuse` (a class X entry's refused set), read wide so that a miss is never an allow: a one-letter option anywhere in a one-dash word (`-kf`, `-fx`);
+ * a `--long` option by its name, any shorter spelling of it (npm and GNU getopt take `--pre`, `--f`), with `=value`, or as `--name.key`; a one-dash long option (go's `-exec`) with one dash or two.
+ */
+function refusedFlag(text: string, refuse: string[]): boolean {
+	if (!text.startsWith("-") || text === "-" || text === "--") return false;
+	const name = text.split("=")[0];
+	return refuse.some((r) => (r.length === 2 ? !name.startsWith("--") && name.slice(1).includes(r[1]) : r.startsWith("--") ? name.startsWith("--") && (r.startsWith(name) || name.startsWith(`${r}.`)) : name.replace(/^--/, "-") === r));
+}
+
+/** The tools `npx --no-install` may run: each must be a file of `node_modules/.bin`, so npx can never download a package of that name (decision 1). */
+const NPX_TOOLS = ["eslint", "prettier", "tsc", "vitest", "jest"];
+/** yarn's own commands (classic and berry): `yarn <name>` runs these, never a script of that name, and several run or fetch code (`exec`, `dlx`, `node`, `add`). */
+const YARN_COMMANDS = new Set("add audit autoclean bin cache check config constraints create dedupe dlx exec explain generate-lock-entry global help import info init install licenses link list login logout node npm outdated owner pack patch patch-commit plugin policies publish rebuild remove run search set stage tag team test unlink unplug up upgrade upgrade-interactive version versions why workspace workspaces".split(" "));
+const MAKE_TARGET = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
+/** Options that make a class X tool write the files it is given (`prettier --write`, `eslint --fix`, `ruff check --fix`, `-w`). */
+const X_WRITES = ["--write", "--fix", "--fix-only"]; // and `-w` in a cluster (`-wc`), read wide: a false walk only unlists
+
+/** Whether `name` is a script of the `package.json` in `dir` that `yarn <name>` runs: no yarn command, and a key of `scripts`. An unreadable file: no. */
+function yarnScript(name: string | undefined, dir: string): boolean {
+	if (!name || YARN_COMMANDS.has(name) || !/^[A-Za-z0-9_][\w:.-]*$/.test(name)) return false;
+	try {
+		const scripts = (JSON.parse(readRegularFile(join(dir, "package.json"))) as { scripts?: Record<string, unknown> }).scripts;
+		return !!scripts && Object.hasOwn(scripts, name) && typeof scripts[name] === "string";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether the words after a class X entry's command (`rest`, typed in `dir`) keep the part listed (decision 1, "Class X takes plain flags except a per-entry refused set"). Unlisted: an option of the
+ * entry's refused set, an `@file` response file (typed, or a name an unquoted glob may expand to), a `make` word that is no plain target (`VAR=value`, a glob) or any `make` while a block or ask row exists,
+ * `yarn <name>` that is no script, `npx` without one of its tools in `node_modules/.bin` of `dir` (a folder reached through no link, the tool's file inside the project). After `--` npm, pnpm and yarn pass
+ * every word to the script, so those words are plain. Every word that is no option, and every `--name=value` value, passes the file checks of `listFilesOk` (links, credential names, the environment file,
+ * inside the project). A tool's part that writes (`X_WRITES`; `cargo fmt`, `rustfmt` and `ruff format` without `--check` or `--diff`) walks its folders for Tier 2 as a class T formatter does, and the part's folder when it names none.
+ */
+function listedX(e: ListEntry, rest: ListWord[], dir: string, cwd: string, rules: CommandRules, fsr: RealPaths, tier2: Tier2Extra): boolean {
+	let refuse = e.refuse ?? [];
+	if (e.id === "list:npx") {
+		const tool = rest[0]?.text ?? "";
+		const bin = resolve(dir, "node_modules", ".bin");
+		const realRoot = fsr.real(resolve(cwd));
+		if (rest[0]?.glob || !NPX_TOOLS.includes(tool) || !statSafe(join(bin, tool))?.isFile()) return false;
+		if (relative(join(realRoot, relative(resolve(cwd), bin)), fsr.real(bin)) !== "" || !isUnder(fsr.real(join(bin, tool)), realRoot)) return false;
+		refuse = ALLOW_LIST.find((t) => t.cmd === tool)?.refuse ?? [];
+		rest = rest.slice(1);
+	}
+	if (e.id === "list:yarn" && (rest[0]?.glob || !yarnScript(rest[0]?.text, dir))) return false;
+	if (e.id === "list:make" && (rules.rows.some((r) => r.do !== "allow") || rest.some((w) => w.glob || (!w.text.startsWith("-") && !MAKE_TARGET.test(w.text))))) return false;
+	const pm = /^list:(npm|pnpm|yarn)/.test(e.id);
+	const end = pm ? rest.findIndex((w) => w.text === "--") : -1;
+	if ((end < 0 ? rest : rest.slice(0, end)).some((w) => w.text.startsWith("@") || refusedFlag(w.text, refuse))) return false;
+	// `tsc *` with a file named `@args`: bash gives the tool a response file
+	if (rest.some((w) => w.glob && GLOB_CHARS.test(w.text[0])) && readdirSync(dir).some((n) => n.startsWith("@"))) return false;
+	const files = rest.flatMap((w) => (!w.text.startsWith("-") ? [w.text] : w.text.includes("=") ? [w.text.slice(w.text.indexOf("=") + 1)] : [])).filter(Boolean);
+	// A script or a Makefile writes what its own code says, whatever the words: no walk can bound it. A formatter with `--check` or `--diff` writes nothing.
+	const formats = (e.id === "list:cargo-fmt" || e.id === "list:rustfmt" || (e.id === "list:ruff" && files.includes("format"))) && !rest.some((w) => w.text === "--check" || w.text === "--diff");
+	const writes = !pm && e.id !== "list:make" && (formats || rest.some((w) => X_WRITES.includes(w.text) || /^-[A-Za-z]*w/.test(w.text)));
+	if (writes && !files.some((f) => statSafe(resolve(dir, f)))) files.push(".");
+	return listFilesOk({ ...e, operands: writes ? "walk" : "name" }, files, writes, dir, cwd, fsr, tier2);
 }
