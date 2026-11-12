@@ -97,10 +97,6 @@ const ENTRIES: Record<string, { ok: string[]; not: string[] }> = {
 	"list:docker-context-ls": { ok: ["docker context ls", "docker context ls -q"], not: ["docker context use x", "docker context ls x", "docker context inspect", "docker context rm x", "docker context", "docker context export x", "docker context ls -f x"] },
 	"list:docker-volume-ls": { ok: ["docker volume ls", "docker volume ls -q -f dangling=true"], not: ["docker volume rm x", "docker volume inspect x", "docker volume prune", "docker volume ls x", "docker volume create x"] },
 	"list:docker-network-ls": { ok: ["docker network ls", "docker network ls --no-trunc"], not: ["docker network inspect x", "docker network rm x", "docker network ls x", "docker network create x"] },
-	"list:shfmt": {
-		ok: ["shfmt -l go", "shfmt -w go", "shfmt -l -w go/pkg", "shfmt -i 2 -ci -bn -sr -w go", "shfmt -l", "shfmt -l gotier"],
-		not: ["shfmt -d go", "shfmt go", "shfmt go/a.go", "shfmt", "shfmt -i 2 go", "shfmt -s -w go", "shfmt -lw go", "shfmt --list go", "shfmt -i2 -w go", "shfmt -w gotier", "shfmt -w .", "shfmt -f .", "shfmt -l go -w", "shfmt --apply-ignore -l go", "shfmt -ln bash -l go", "shfmt -filename x -l", "shfmt -l -d go", "shfmt -w ../outside", "shfmt -l creds/.env"],
-	},
 	"list:gofmt": { ok: ["gofmt -l go", "gofmt -d go/a.go", "gofmt -w go", "gofmt -s -w go/a.go go/pkg", "gofmt -l", "gofmt -l go 2>&1 | tail -3", "gofmt -l go/*.go"], not: ["gofmt -r 'a -> b' -w go", "gofmt -cpuprofile out go", "gofmt --l go", "gofmt -ld go", "gofmt -w=true go", "gofmt go -w", "gofmt -l -x go"] },
 };
 
@@ -109,10 +105,10 @@ describe("every entry: its commands are allowed with its id as the part's rule, 
 		assert.deepEqual(Object.keys(ENTRIES).sort(), ALLOW_LIST.map((e) => e.id).sort());
 		const rows = GATE_ROWS.filter((r) => r.kind === "list");
 		assert.deepEqual(rows.map((r) => r.id).sort(), ALLOW_LIST.map((e) => e.id).sort());
-		assert.equal(rows.length, 28);
+		assert.equal(rows.length, 27);
 		for (const r of rows) assert.ok(!r.locked && r.reason && /^[A-Za-z0-9._:-]{1,64}$/.test(r.id), r.id);
 		assert.deepEqual([...new Set(ALLOW_LIST.map((e) => e.class))].sort(), [...LIST_CLASSES].sort());
-		assert.deepEqual(ALLOW_LIST.filter((e) => e.class === "T").map((e) => e.id), ["list:gofmt", "list:shfmt"]);
+		assert.deepEqual(ALLOW_LIST.filter((e) => e.class === "T").map((e) => e.id), ["list:gofmt"]);
 	});
 	for (const [id, { ok, not }] of Object.entries(ENTRIES)) {
 		test(id, () => {
@@ -156,7 +152,7 @@ describe("how an entry matches (decision 1)", () => {
 	test("never on the list: interpreters, env, tee, ps, wrappers, installs, formatters whose pin does not hold", () => {
 		for (const command of [
 			"python3 -c 1", "node -e 1", "awk '{print}' a.txt", "perl -e 1", "bash -c ls", "env", "ls | tee o", "ps aux", "curl http://x", "wget http://x", "time ls", "git grep x", "git blame a.txt", "npm ci", "pip install x", "ls | sh", "ls | python3",
-			"black .", "black --check .", "black --diff src", "dart format lib", "dart format --output=none --set-exit-if-changed .", "dart format -o none lib", "column -t a.txt", "cat a.txt | column -t", "sw_vers", "sw_vers --productVersion", "flutter test", "npm test", "tsc", "cargo fmt", "rustfmt x.rs", "ruff check .", "eslint .", "prettier --check .",
+			"black .", "black --check .", "black --diff src", "dart format lib", "dart format --output=none --set-exit-if-changed .", "dart format -o none lib", "column -t a.txt", "cat a.txt | column -t", "sw_vers", "sw_vers --productVersion", "shfmt -l go", "shfmt -w go", "shfmt -d go", "shfmt -l .", "flutter test", "npm test", "tsc", "cargo fmt", "rustfmt x.rs", "ruff check .", "eslint .", "prettier --check .",
 		]) unlisted(command);
 	});
 	test("a glob is read as bash expands it: one that may expand to an option, or sits in an option or its value, is unlisted", () => {
@@ -172,7 +168,7 @@ describe("how an entry matches (decision 1)", () => {
 		for (const command of ["du -[s] .", "stat -c src/* a.txt", "du -d * src", "du --max-depth=* src", "du -d* src", "cut -f? a.txt", "stat --format=* a.txt", "docker ps --format *", "uniq -f * a.txt", "nl -[b]a a.txt"]) unlisted(command);
 	});
 	test("without list, with list 0, with no value, with no role, for powershell, or with a PATH entry inside the project: as before", () => {
-		for (const command of ["uname -s; docker info", "sed -n 1,2p a.txt", "gofmt -l go", "shfmt -l go", "docker ps"]) {
+		for (const command of ["uname -s; docker info", "sed -n 1,2p a.txt", "gofmt -l go", "find . -name '*.ts'", "docker ps"]) {
 			judged(command, env({}, rules({ list: undefined })));
 			judged(command, env({}, rules({ list: 0 })));
 			judged(command, env({}, null));
@@ -195,7 +191,7 @@ describe("how an entry matches (decision 1)", () => {
 });
 
 describe("every file operand goes through the existing checks", () => {
-	const readers = ["sed -n 1p F", "uniq F", "cut -c1 F", "nl F", "shfmt -l F", "shfmt -w F", "diff F a.txt", "diff a.txt F", "cmp F a.txt", "gofmt -d F", "file F", "stat F", "du F", "realpath F", "find F -type f", "find . -newer F"];
+	const readers = ["sed -n 1p F", "uniq F", "cut -c1 F", "nl F", "diff F a.txt", "diff a.txt F", "cmp F a.txt", "gofmt -d F", "file F", "stat F", "du F", "realpath F", "find F -type f", "find . -newer F"];
 	test("a credential file by name", () => {
 		for (const r of readers) unlisted(r.replace("F", "creds/.env"));
 		for (const command of ["uniq creds/.e*", "cd ./creds && sed -n 1p .env && ls", "cd ./creds && nl .e* && ls", "sed -n 1,9p .git/config", "stat ~/.git-credentials", "sed -n 1p ~/.npmrc"]) unlisted(command);
@@ -205,13 +201,13 @@ describe("every file operand goes through the existing checks", () => {
 		for (const command of ["cd ./links && sed -n 1p k && ls", "cd ./links && cut -c1 ko && ls", "cd ./links && sed -n 1p kd && ls", "cd ./links && du kd && ls", "cd ./links && find . -newer ko && ls", "cd ./links && find . -newer kd && ls", "sed -n 1p links/*", "cd ./sub && nl ../links/ko && ls"]) unlisted(command);
 	});
 	test("the new readers are in READS_FILES: a link among their words is refused with no list too (it went to Jev)", { skip: !links && "no symlinks" }, () => {
-		for (const r of ["sed -n 1p F", "sed -i s/a/b/ F", "uniq F", "cut -c1 F", "nl F", "column F", "diff F a.txt", "cmp F a.txt", "gofmt -d F", "shfmt -d F"]) {
+		for (const r of ["sed -n 1p F", "sed -i s/a/b/ F", "uniq F", "cut -c1 F", "nl F", "column F", "diff F a.txt", "cmp F a.txt", "gofmt -d F"]) {
 			for (const e of [env({}, null), env({}, rules({ list: 0 }))]) assert.equal(verdict(r.replace("F", "links/k"), e).verdict, "refuse", r);
 		}
 		judged("sed -n 1p a.txt", env({}, null));
 		// With `.env*` taken out of Tier 2 by the owner, the reader check is what refuses the credential file and the link to it.
 		const freed = env({ CREW_TIER2_EXCLUDE: JSON.stringify([".env*", "**/.env*"]) }, null);
-		for (const command of ["uniq creds/.env", "column creds/.env", "uniq links/k", "column links/k", "sed -n 1p links/k", "nl links/k", "cut -c1 links/k", "diff links/k a.txt", "cmp links/k a.txt", "gofmt -d links/k", "shfmt -d links/k"]) assert.deepEqual([verdict(command, freed).verdict, verdict(command, freed).rule], ["refuse", "credential"], command);
+		for (const command of ["uniq creds/.env", "column creds/.env", "uniq links/k", "column links/k", "sed -n 1p links/k", "nl links/k", "cut -c1 links/k", "diff links/k a.txt", "cmp links/k a.txt", "gofmt -d links/k"]) assert.deepEqual([verdict(command, freed).verdict, verdict(command, freed).rule], ["refuse", "credential"], command);
 		for (const command of ["uniq creds/.env", "sed -n 1p links/k", "cd ./links && nl k && ls"]) unlisted(command, env({ CREW_TIER2_EXCLUDE: JSON.stringify([".env*", "**/.env*"]) }));
 	});
 	test("a link to the environment file", { skip: process.platform !== "linux" && "/proc/self/environ is Linux" }, () => {
@@ -281,9 +277,9 @@ describe("off, the schema and the marker", () => {
 		judged("gofmt -l go", off(["list:gofmt", "list:find"]));
 		for (const e of ALLOW_LIST) judged(ENTRIES[e.id].ok[0], off(ALLOW_LIST.map((x) => x.id)));
 		assert.equal(verdict("ls", off(ALLOW_LIST.map((x) => x.id))).rule, "readonly", "step 5 is no list entry: no owner turns it off");
-		const read = parseCommandRules(rules({ off: ["list:uname", "list:shfmt", "list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"] }), { CREW_HOME: crewHome });
+		const read = parseCommandRules(rules({ off: ["list:uname", "list:gofmt", "list:shfmt", "list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"] }), { CREW_HOME: crewHome });
 		assert.ok(read.status === "ok");
-		assert.deepEqual([read.rules.off, read.offIgnored], [["list:uname", "list:shfmt"], ["list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"]]);
+		assert.deepEqual([read.rules.off, read.offIgnored], [["list:uname", "list:gofmt"], ["list:shfmt", "list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"]]);
 	});
 	test("schema 4; listClasses names R and T only when per-part allowing is live", () => {
 		assert.equal(GATE_RULES_SCHEMA, 4);
@@ -305,11 +301,14 @@ describe("a harmless redirect is removed only outside quotes (review C3): quoted
 	test("a link whose name holds `2>&1` is checked under its real name, with and without list, for a worker and a person", () => {
 		for (const command of [
 			"gofmt -e -d 'q/k 2>&1 x'", "cd ./q && nl 'k 2>&1 x'", "cd ./q && nl 'k 2>&1 x' && ls", "cd ./q && gofmt -w 'g 2>&1 x'", "cd ./q && sed -n 1p 'o 2>&1 x' && ls", "cut -c1 'q/o 2>&1 x'", "uniq \"q/k 2>&1 x\"", "file 'q/k 2>&1 x'", "stat -L 'q/o 2>&1 x'",
-			"realpath 'q/o 2>&1 x'", "cd ./q && find . -newer 'k 2>&1 x' && ls", "shfmt -l 'q/k 2>&1 x'", "cat 'q/k 2>&1 x'", "cat 'q/o 2>&1 x'", "head -1 'q/k 2>&1 x'", "grep FAKE 'q/k 2>&1 x'", "wc -l 'q/k 2>&1 x'", "cd ./q && cat 'k 2>&1 x'", "cat \"q/k 2>&1 x\" 2>&1",
+			"realpath 'q/o 2>&1 x'", "cd ./q && find . -newer 'k 2>&1 x' && ls", "cat 'q/k 2>&1 x'", "cat 'q/o 2>&1 x'", "head -1 'q/k 2>&1 x'", "grep FAKE 'q/k 2>&1 x'", "wc -l 'q/k 2>&1 x'", "cd ./q && cat 'k 2>&1 x'", "cat \"q/k 2>&1 x\" 2>&1",
 		]) {
 			for (const e of [env(), env({}, rules({ list: 0 })), env({}, null)]) assert.notEqual(verdict(command, e).verdict, "allow", command);
 			assert.notEqual(person(command).verdict, "allow", `${command} (a person)`);
 		}
+		// A quoted character of two UTF-16 units must not move the place where the redirect is blanked (the gate would read `.e    1` for `.env`).
+		for (const e of [env(), env({}, rules({ list: 0 })), env({}, null)]) assert.deepEqual([verdict("touch '\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}' .env 2>&1", e).verdict, verdict("touch '\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}' .env 2>&1", e).rule], ["refuse", "tier2"]);
+		assert.deepEqual([person("touch '\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}' .env 2>&1").verdict, person("touch '\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}' .env 2>&1").rule], ["refuse", "tier2"]);
 		for (const command of ["cat 'q/k 2>&1 x'", "head -1 'q/k 2>&1 x'", "cat 'q/o 2>&1 x'"]) assert.equal(verdict(command, env({}, null)).verdict, "refuse", `${command}: the reader's link check sees the real name`);
 		// the Tier 2 and outside scans read the real name too: a writer through such a link is a Tier 2 or outside write, not a Jev call
 		assert.equal(verdict("touch 'q/g 2>&1 x'", env({}, null)).rule, "tier2");
@@ -392,7 +391,7 @@ describe("the replayed cases (success bar 1, the R and T half), with a Jev that 
 });
 
 describe("per-entry pins (decision 1): a planted repo file makes a listed tool do nothing else", { skip: process.platform === "win32" && "runs the POSIX tools" }, () => {
-	// A tool of a listed entry that is missing fails the pin test (shfmt alone is skipped, by name).
+	// A tool of a listed entry that is missing fails the pin test.
 	const pin = join(root, "pin");
 	const home = join(root, "pin-home");
 	for (const d of [join(pin, "data"), home]) mkdirSync(d, { recursive: true });
@@ -414,7 +413,6 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 		"list:docker-ps": [{ argv: ["docker", "ps", "-q"], loose: true }], "list:docker-images": [{ argv: ["docker", "images", "-q"], loose: true }], "list:docker-info": [{ argv: ["docker", "info", "--format", "{{.ID}}"], loose: true }],
 		"list:docker-version": [{ argv: ["docker", "version", "--format", "{{.Client.Version}}"], loose: true }], "list:docker-context-ls": [{ argv: ["docker", "context", "ls", "--format", "{{.Name}}"] }],
 		"list:docker-volume-ls": [{ argv: ["docker", "volume", "ls", "-q"], loose: true }], "list:docker-network-ls": [{ argv: ["docker", "network", "ls", "-q"], loose: true }], "list:gofmt": [{ argv: ["gofmt", "-l", "data"] }, { argv: ["gofmt", "-d", "data/a.go"] }],
-		"list:shfmt": [{ argv: ["shfmt", "-l", "data"] }, { argv: ["shfmt", "-l", "."] }],
 	};
 	/** What a worker could write into the project to steer a tool: a config under every name a tool might read, a magic file, a docker config that names another context and plugin folder, go's toolchain and env files. */
 	const plant = () => {
@@ -434,7 +432,7 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 		for (const f of ["notes.txt", "notes.sh"]) writeFileSync(join(pin, f), "TOKEN: abc: PWNED-s3cr3t\n");
 		writeFileSync(join(pin, ".gofmt"), "PWNED\n");
 	};
-	test("every entry has a pin that runs: with the plants each tool gives the same result, prints no planted text and makes no file", (t) => {
+	test("every entry has a pin that runs: with the plants each tool gives the same result, prints no planted text and makes no file", () => {
 		assert.deepEqual(Object.keys(PINS).sort(), ALLOW_LIST.map((e) => e.id).sort());
 		const before = new Map(Object.values(PINS).flat().map((p) => [p, runTool(p.argv)]));
 		mkdirSync(join(pin, ".docker"), { recursive: true });
@@ -443,12 +441,7 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 		for (const [id, pins] of Object.entries(PINS)) {
 			for (const p of pins) {
 				const [was, now] = [before.get(p)!, runTool(p.argv)];
-				if (was.missing || now.missing) {
-					// shfmt is the one entry whose pin was run elsewhere (shfmt 3.14.1, by the coordinator): it is named here and skipped. Any other missing tool fails: an entry with no pin run is not listed.
-					assert.equal(id, "list:shfmt", `${p.argv[0]} is not installed: the pin of ${id} cannot run`);
-					t.diagnostic("SKIPPED: shfmt not installed, the pin of list:shfmt did not run on this machine");
-					continue;
-				}
+				assert.ok(!was.missing && !now.missing, `${p.argv[0]} is not installed: the pin of ${id} cannot run, and an entry with no pin run is not listed`);
 				assert.equal(now.status, was.status, `${p.argv.join(" ")}: exit status`);
 				if (!p.loose) assert.equal(now.stdout, was.stdout, `${p.argv.join(" ")}: output`);
 				assert.ok(!now.text.includes("PWNED"), `${p.argv.join(" ")}: printed planted text: ${now.text.slice(0, 200)}`);

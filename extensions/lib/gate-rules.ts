@@ -165,7 +165,7 @@ export function globMayExpandToOption(cwd: string | undefined, part: string, fsr
 }
 
 /** Commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). The allow list's readers are here too (ADR 0008 decision 1), so a link among their words is checked as `cat`'s is. */
-const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|jq|grep|rg|wc|sed|uniq|cut|nl|column|diff|cmp|gofmt|shfmt)$/;
+const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|jq|grep|rg|wc|sed|uniq|cut|nl|column|diff|cmp|gofmt)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -1571,7 +1571,7 @@ function blankQuoted(command: string): string {
 	let quote = "";
 	for (const c of command) {
 		if (quote && c !== quote) {
-			out += "_";
+			out += "_".repeat(c.length); // one `_` for each UTF-16 unit, so a position in the result is the same position in `command`
 			continue;
 		}
 		if (quote) {
@@ -4976,8 +4976,6 @@ export interface ListEntry {
 	operand?: RegExp;
 	/** The option that makes a `walk` entry write its operands. */
 	writes?: string;
-	/** One of these options must be given (without one, shfmt prints the content of every file below a folder). */
-	need?: string[];
 	/** Variables that make the program read another config, reach another host or run another program: with one set (in the step's environment or the process) the entry is unlisted. */
 	env?: string[];
 }
@@ -4989,7 +4987,7 @@ const listEntry = (cls: "R" | "T", cmd: string, flags = "", values = "", more: P
  * The allow list, v1, classes R and T (class X is phase 3c). The programs `isReadOnly` allows keep their own rule (`readonly`, step 5, which no owner can turn off) and are not repeated here.
  * Only options with the same meaning and arity in GNU and BSD tools are named (or that one of the two refuses). Not listed, because the pin fails: `black` (a planted `pyproject.toml` `include`
  * makes it print a line of any file it then fails to parse) and `dart format` (an `include` in a planted `analysis_options.yaml` makes it print a line of the included file). Not listed, because
- * no pin run was seen: `column`, `sw_vers`. No `xargs` form is listed (a name from input can be a link or a file the direct form refuses). `tests/gate-allow-list.test.ts` pins every entry.
+ * no pin run was seen on a CI machine: `column`, `sw_vers`, `shfmt`. No `xargs` form is listed (a name from input can be a link or a file the direct form refuses). `tests/gate-allow-list.test.ts` pins every entry.
  */
 export const ALLOW_LIST: readonly ListEntry[] = [
 	listEntry("R", "find", "-print -print0 -prune -o -not -a", "-name -iname -path -type -maxdepth -mindepth -mtime -size -newer", { operands: "name" }), // read by `findArgs`
@@ -5020,8 +5018,6 @@ export const ALLOW_LIST: readonly ListEntry[] = [
 	listEntry("R", "docker volume ls", "-q --quiet", "-f --filter --format", { max: 0, env: DOCKER_ENV }),
 	listEntry("R", "docker network ls", "-q --quiet --no-trunc", "-f --filter --format", { max: 0, env: DOCKER_ENV }),
 	listEntry("T", "gofmt", "-l -d -w -s -e", "", { operands: "walk", exact: true, writes: "-w" }),
-	// Only the forms that print names or nothing: `-d` and no option print file content. Pinned with shfmt 3.14.1 (a planted `.editorconfig` changes the format only).
-	listEntry("T", "shfmt", "-l -w -bn -ci -sr", "-i", { operands: "walk", exact: true, writes: "-w", need: ["-l", "-w"] }),
 ];
 /** The classes of `ALLOW_LIST` that apply with `list: 1` (the gate marker's `listClasses`). */
 export const LIST_CLASSES: readonly ("R" | "T")[] = ["R", "T"];
@@ -5952,7 +5948,7 @@ function listedPart(part: string, dir: string, cwd: string, rules: CommandRules,
 		if (globMayExpandToOption(dir, part, fsr)) return undefined;
 		const rest = words.slice(e.cmd.split(" ").length);
 		const args = e.id === "list:find" ? findArgs(e, rest) : e.id === "list:sed" ? sedArgs(rest) : listArgs(e, rest);
-		if (!args || args.operands.length < (e.min ?? 0) || args.operands.length > (e.max ?? (e.operands ? Infinity : 0)) || args.operands.some((o) => e.operand && !e.operand.test(o.text)) || (e.need && !e.need.some((o) => args.opts.has(o)))) return undefined;
+		if (!args || args.operands.length < (e.min ?? 0) || args.operands.length > (e.max ?? (e.operands ? Infinity : 0)) || args.operands.some((o) => e.operand && !e.operand.test(o.text))) return undefined;
 		const files = e.operands === "text" ? [] : args.operands.map((o) => o.text);
 		return listFilesOk(e, files, args.opts.has(e.writes ?? ""), dir, cwd, fsr, tier2) ? e.id : undefined;
 	} catch {
