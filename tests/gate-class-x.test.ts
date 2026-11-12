@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate, { gateMarker } from "../extensions/permission-gate.ts";
-import { ALLOW_LIST, GATE_ROWS, GATE_RULES_SCHEMA, NO_GIT_LOGIN, SECRET_ENV, classXBlocker, commandVerdict, parseCommandRules, unscrubbedName } from "../extensions/lib/gate-rules.ts";
+import { ALLOW_LIST, GATE_ROWS, GATE_RULES_SCHEMA, LOGIN_ACCESS, NO_GIT_LOGIN, SECRET_ENV, classXBlocker, commandVerdict, parseCommandRules, unscrubbedName } from "../extensions/lib/gate-rules.ts";
 import { bashTrace } from "./bash-trace.ts";
 
 /** ADR 0008 phase 3c: class X of the allow list (runs the repo's code), behind `list: 1` and `run: 1`, and the scrubbed-environment check of a host step. */
@@ -13,9 +13,12 @@ const proj = join(root, "proj");
 const crewHome = join(root, "crew-home");
 const agentDir = join(root, "agent");
 const outside = join(root, "outside");
+/** A project with no Tier 2 file below it: a writing entry always walks its folder, so its allowed forms run here. */
+const cl = join(root, "cl");
 for (const d of ["app", "lib", "test", "src", "fmt/sub", "t2/auth", "at", "nopkg", "badpkg", "linkbin", "lnk", "node_modules/.bin", ".git"]) mkdirSync(join(proj, d), { recursive: true });
-for (const d of [crewHome, agentDir, join(outside, "nm", ".bin")]) mkdirSync(d, { recursive: true });
-writeFileSync(join(proj, "package.json"), JSON.stringify({ scripts: { build: "tsc", lint: "eslint .", test: "node --test", add: "x", "dev:watch": "tsc -w", n: 1 } }));
+for (const d of [crewHome, agentDir, join(outside, "nm", ".bin"), join(cl, "src"), join(cl, "fmt/sub"), join(cl, "node_modules/.bin")]) mkdirSync(d, { recursive: true });
+for (const f of ["src/a.ts", "src/b.ts", "fmt/a.rs", "fmt/sub/b.py", "node_modules/.bin/eslint", "node_modules/.bin/prettier", "node_modules/.bin/tsc", "node_modules/.bin/vitest"]) writeFileSync(join(cl, f), "x\n");
+writeFileSync(join(proj, "package.json"), JSON.stringify({ scripts: { build: "tsc", lint: "eslint .", test: "node --test", add: "x", access: "x", generateLockEntry: "x", lockfile: "x", prune: "x", upgradeInteractive: "x", "dev:watch": "tsc -w", n: 1 } }));
 writeFileSync(join(proj, "badpkg", "package.json"), "{");
 for (const f of ["src/a.ts", "src/b.ts", "fmt/a.rs", "fmt/sub/b.py", "t2/ok.ts", "t2/auth/x.ts", "at/a.ts", "at/@resp", "lnk/a.ts", "node_modules/.bin/eslint", "node_modules/.bin/tsc", "node_modules/.bin/prettier", "node_modules/.bin/vitest", "node_modules/.bin/cowsay"]) writeFileSync(join(proj, f), "x\n");
 writeFileSync(join(proj, ".git", "config"), "[core]\n");
@@ -37,10 +40,10 @@ type Env = Record<string, string | undefined>;
 /** A scrubbed host step: crew's no-git-login values, and no secret by name. */
 const env = (over: Env = {}, r: string | null = rules()): Env => ({ CREW_HOME: crewHome, PATH: SAFE_PATH, ...NO_GIT_LOGIN, ...(r === null ? {} : { CREW_COMMAND_RULES: r }), ...over });
 /** Every command a test asserts as allowed under the default rules and environment: the differential test at the end runs each one against real bash. */
-const seen = new Set<string>();
-const verdict = (command: string, e?: Env, sandboxBash?: boolean) => {
-	const v = commandVerdict({ tool: "bash", input: { command }, cwd: proj, role: "worker", env: e ?? env(), sandboxBash });
-	if (e === undefined && v.verdict === "allow") seen.add(command);
+const seen = new Map<string, string>();
+const verdict = (command: string, e?: Env, sandboxBash?: boolean, cwd = proj) => {
+	const v = commandVerdict({ tool: "bash", input: { command }, cwd, role: "worker", env: e ?? env(), sandboxBash });
+	if (e === undefined && v.verdict === "allow") seen.set(command, cwd);
 	return v;
 };
 const outcome = (command: string, e?: Env, sandboxBash?: boolean) => {
@@ -50,10 +53,10 @@ const outcome = (command: string, e?: Env, sandboxBash?: boolean) => {
 const unlisted = (command: string, e?: Env) => assert.notEqual(verdict(command, e).verdict, "allow", command);
 const judged = (command: string, e?: Env, rule = "jev") => assert.deepEqual(outcome(command, e), ["judge", rule], command);
 
-const PM_NOT = (cmd: string) => [`${cmd} --prefix x`, `${cmd} --prefix=x`, `${cmd} --pre x`, `${cmd} -C x`, `${cmd} -sC x`, `${cmd} --dir x`, `${cmd} --cwd=x`, `${cmd} --userconfig x`, `${cmd} --userc=x`, `${cmd} --globalconfig=x`, `${cmd} --script-shell=sh`, `${cmd} --scr sh`, `${cmd} --node-options=--require=./x.js`, `${cmd} --use-yarnrc x`, `${cmd} --config.script-shell=sh`, `${cmd} --config x`, `${cmd} @x`];
+const PM_NOT = (cmd: string) => [`${cmd} --prefix x`, `${cmd} --prefix=x`, `${cmd} --pre x`, `${cmd} -C x`, `${cmd} -sC x`, `${cmd} --dir x`, `${cmd} --cwd=x`, `${cmd} --userconfig x`, `${cmd} --userc=x`, `${cmd} --globalconfig=x`, `${cmd} --script-shell=sh`, `${cmd} --scr sh`, `${cmd} --node-options=--require=./x.js`, `${cmd} --use-yarnrc x`, `${cmd} --config.script-shell=sh`, `${cmd} --config x`, `${cmd} @x`, ...[`-node-options=--inspect=0.0.0.0:9229`, `-node-options=--require=./x.js`, `-node-opt=x`, `-script-shell=python3`, `-scr=x`, `-userconfig=src/a.ts`, `-userconfig x`, `-globalconfig=x`, `-prefix=app`, `-prefix app`, `-pre=app`, `-dir x`, `-cwd=x`, `-use-yarnrc x`, `-config x`, `-zz`, `-nodeoptions=x`].map((o) => `${cmd} ${o}`)];
 /** For each class X entry: commands it allows (its id is the rule of one part) and commands that stay unlisted, each refused option among them. */
-const ENTRIES: Record<string, { ok: string[]; not: string[] }> = {
-	"list:npm-test": { ok: ["npm test", "npm test --silent", "npm test -- --watch", "npm test -- --prefix x -C @y --node-options=z", "CI=1 npm test 2>&1 | tail -20", "npm test && npm run lint"], not: [...PM_NOT("npm test"), "npm --silent test", "npm t", "npm tst", "npm install", "npm ci", "npm exec tsc", "npm x tsc", "npm install-test", "npm 'test x'", "FOO=1 npm test", "npm_config_script_shell=sh npm test", "./npm test", "npm test > out"] },
+const ENTRIES: Record<string, { ok: string[]; not: string[]; cl?: true; clNot?: string[] }> = {
+	"list:npm-test": { ok: ["npm test", "npm test --silent", "npm test -- --watch", "npm test -- --prefix x -C @y --node-options=z", "npm test -- -node-options=x -prefix=y", "npm test -dd", "npm test -sq", "CI=1 npm test 2>&1 | tail -20", "npm test && npm run lint"], not: [...PM_NOT("npm test"), "npm --silent test", "npm t", "npm tst", "npm install", "npm ci", "npm exec tsc", "npm x tsc", "npm install-test", "npm 'test x'", "FOO=1 npm test", "npm_config_script_shell=sh npm test", "./npm test", "npm test > out"] },
 	"list:npm-run": { ok: ["npm run build", "npm run", "npm run lint -- --fix .", "npm run dev:watch --if-present", "npm run build 2>&1"], not: [...PM_NOT("npm run build"), "npm run-script build", "npm run @scope/x", "npm rum build"] },
 	"list:pnpm-test": { ok: ["pnpm test", "pnpm test -- -t name"], not: [...PM_NOT("pnpm test"), "pnpm -C x test", "pnpm dlx x", "pnpm exec tsc", "pnpm install", "pnpm t"] },
 	"list:pnpm-run": { ok: ["pnpm run build", "pnpm run lint --fix"], not: [...PM_NOT("pnpm run build"), "pnpm build", "pnpm --filter x run build"] },
@@ -61,34 +64,35 @@ const ENTRIES: Record<string, { ok: string[]; not: string[] }> = {
 	"list:yarn-run": { ok: ["yarn run build", "yarn run lint -- --fix"], not: [...PM_NOT("yarn run build")] },
 	"list:yarn": {
 		ok: ["yarn build", "yarn lint --fix", "yarn dev:watch", "yarn build -- --prefix x"],
-		not: [...PM_NOT("yarn build"), "yarn", "yarn nope", "yarn add", "yarn add left-pad", "yarn exec tsc", "yarn dlx x", "yarn node x.js", "yarn install", "yarn n", "yarn toString", "yarn constructor", "yarn __proto__", "yarn bui*", "yarn --silent build", "yarn tsc", "cd ./nopkg && yarn build", "cd ./badpkg && yarn build", "cd ./app && yarn build"],
+		not: [...PM_NOT("yarn build"), "yarn", "yarn nope", "yarn access", "yarn generateLockEntry", "yarn lockfile", "yarn prune", "yarn upgradeInteractive", "yarn add", "yarn add left-pad", "yarn exec tsc", "yarn dlx x", "yarn node x.js", "yarn install", "yarn n", "yarn toString", "yarn constructor", "yarn __proto__", "yarn bui*", "yarn --silent build", "yarn tsc", "cd ./nopkg && yarn build", "cd ./badpkg && yarn build", "cd ./app && yarn build"],
 	},
 	"list:npx": {
 		ok: ["npx --no-install tsc --noEmit", "npx --no-install eslint src", "npx --no-install prettier --check src", "npx --no-install vitest run", "npx --no-install eslint --fix src"],
-		not: ["npx tsc", "npx -y tsc", "npx --no-install", "npx --no-install cowsay hi", "npx --no-install mocha", "npx --no-install -p tsc tsc", "npx --no-install -c 'tsc'", "npx --no tsc", "npx --no-install=true tsc", "npx tsc --no-install", "npx --no-install ts?", "npx --no-install ./tsc", "npx --no-install typescript", "cd ./app && npx --no-install tsc", "cd ./linkbin && npx --no-install tsc", "npx --no-install eslint --rulesdir x", "npx --no-install eslint --resolve-plugins-relative-to=x", "npx --no-install tsc @resp", "npx --no-install eslint --fix .", "npx --no-install eslint --fix t2"],
+		cl: true,
+		not: ["npx tsc", "npx -y tsc", "npx --no-install", "npx --no-install cowsay hi", "npx --no-install mocha", "npx --no-install -p tsc tsc", "npx --no-install -c 'tsc'", "npx --no tsc", "npx --no-install=true tsc", "npx tsc --no-install", "npx --no-install ts?", "npx --no-install ./tsc", "npx --no-install typescript", "cd ./app && npx --no-install tsc", "cd ./linkbin && npx --no-install tsc", "npx --no-install eslint --rulesdir x", "npx --no-install eslint --resolve-plugins-relative-to=x", "npx --no-install tsc @resp", "npx --no-install eslint --fix .", "npx --no-install eslint --fix t2", "npx --no-install eslint src", "npx --no-install prettier --write=true t2"], clNot: ["npx --no-install eslint --rulesdir x", "npx --no-install eslint --inspect-config", "npx --no-install tsc @resp", "npx --no-install prettier @x"],
 	},
 	"list:make": { ok: ["make", "make build test", "make -j4 build", "make -k -j 4 lib/x.o", "make -n build"], not: ["make -f x", "make -fx", "make -kf x", "make --file=x", "make --file x", "make --f=x", "make --makefile=x", "make -C app", "make --directory=app", "make --dir app", "make --eval=x", "make --ev x", "make -E x", "make -I x", "make --include-dir=x", "make V=1", "make build CC=./x", "make SHELL=./x", "make @x", "make b*", "make 'a b'", "make ../x", "gmake", "make -- V=1"] },
-	"list:pytest": { ok: ["pytest", "pytest -q test", "pytest -x -k 'not slow' test/test_a.py::test_b", "pytest --tb=short -vv", "pytest --rootdir=. -c pytest.ini"], not: ["pytest -p x", "pytest -px", "pytest -xp x", "pytest -p no:cacheprovider", "pytest @args", "py.test"] },
-	"list:python-pytest": { ok: ["python -m pytest", "python -m pytest -x test"], not: ["python -m pytest -p x", "python -m pytest @args", "python -m http.server", "python -m pip install x", "python -c 'import pytest'", "python -mpytest", "python -m unittest", "python -X dev -m pytest", "python x.py"] },
-	"list:python3-pytest": { ok: ["python3 -m pytest", "python3 -m pytest -q"], not: ["python3 -m pytest -p x", "python3 -m venv x", "python3.12 -m pytest", "python3 -I -m pytest"] },
+	"list:pytest": { ok: ["pytest", "pytest -q test", "pytest -x -k 'not slow' test/test_a.py::test_b", "pytest --tb=short -vv", "pytest --rootdir=. -c pytest.ini"], not: ["pytest -o addopts=-pfoo", "pytest -oaddopts=x", "pytest -xo x=y", "pytest --override-ini=addopts=-px", "pytest --override-ini x=y", "pytest --over=x", "pytest --basetemp=x", "pytest --basetemp x", "pytest --basetemp=.", "pytest --pastebin=all", "pytest -p x", "pytest -px", "pytest -xp x", "pytest -p no:cacheprovider", "pytest @args", "py.test"] },
+	"list:python-pytest": { ok: ["python -m pytest", "python -m pytest -x test"], not: ["python -m pytest -p x", "python -m pytest -o x=y", "python -m pytest --basetemp=x", "python -m pytest --pastebin=all", "python -m pytest @args", "python -m http.server", "python -m pip install x", "python -c 'import pytest'", "python -mpytest", "python -m unittest", "python -X dev -m pytest", "python x.py"] },
+	"list:python3-pytest": { ok: ["python3 -m pytest", "python3 -m pytest -q"], not: ["python3 -m pytest -p x", "python3 -m pytest -o x=y", "python3 -m pytest --basetemp=x", "python3 -m pytest --pastebin=all", "python3 -m venv x", "python3.12 -m pytest", "python3 -I -m pytest"] },
 	"list:go-test": { ok: ["go test ./...", "go test -run TestX -count=1 -v ./lib", "go test -race -coverprofile=c.out ./..."], not: ["go test -exec x ./...", "go test -exec=x", "go test --exec x", "go test -toolexec x", "go test --toolexec=x", "go test -C app", "go test @x", "go -C app test", "go run .", "go generate ./...", "go install x@latest", "go get x", "go tool x", "go env"] },
 	"list:go-vet": { ok: ["go vet ./..."], not: ["go vet -vettool=x -exec y", "go vet -toolexec x ./...", "go vet -C app"] },
 	"list:go-build": { ok: ["go build ./...", "go build -o lib/x ./src"], not: ["go build -toolexec x", "go build -exec x", "go build -C app"] },
-	"list:cargo-test": { ok: ["cargo test", "cargo test --release -- --nocapture", "cargo test --manifest-path app/Cargo.toml"], not: ["cargo test --config x", "cargo test --config=x", "cargo test --conf x", "cargo test -Z unstable-options", "cargo test -Zx", "cargo test -C x", "cargo test @x", "cargo --config x test", "cargo +nightly test", "cargo run", "cargo install x", "cargo fetch", "cargo publish", "cargo t"] },
+	"list:cargo-test": { ok: ["cargo test", "cargo test --release -- --nocapture"], not: ["cargo test --manifest-path app/Cargo.toml", "cargo test --manifest-path=x", "cargo test --manifest x", "cargo --manifest-path x test", "cargo check --manifest-path x", "cargo clippy --manifest-path=x", "cargo build --manifest-path x", "cargo test -- --manifest-path x", "cargo test --config x", "cargo test --config=x", "cargo test --conf x", "cargo test -Z unstable-options", "cargo test -Zx", "cargo test -C x", "cargo test @x", "cargo --config x test", "cargo +nightly test", "cargo run", "cargo install x", "cargo fetch", "cargo publish", "cargo t"] },
 	"list:cargo-check": { ok: ["cargo check", "cargo check --all-targets"], not: ["cargo check --config x", "cargo check -Z x"] },
-	"list:cargo-clippy": { ok: ["cargo clippy", "cargo clippy -- -D warnings"], not: ["cargo clippy --config x", "cargo clippy -Zx", "cargo clippy --fix"] },
+	"list:cargo-clippy": { ok: ["cargo clippy", "cargo clippy -- -D warnings"], not: ["cargo clippy --fix", "cargo clippy --fix=true", "cargo clippy --fix --allow-dirty", "cargo clippy --config x", "cargo clippy -Zx"] },
 	"list:cargo-build": { ok: ["cargo build", "cargo build --release"], not: ["cargo build --config x", "cargo build -Z x"] },
-	"list:cargo-fmt": { ok: ["cargo fmt --check", "cargo fmt -- --check", "cd ./fmt && cargo fmt", "cd ./fmt && cargo fmt --all"], not: ["cargo fmt", "cargo fmt --all", "cargo fmt --config x", "cargo fmt -Z x", "cd ./t2 && cargo fmt"] },
-	"list:rustfmt": { ok: ["rustfmt fmt/a.rs", "rustfmt --check fmt/a.rs", "rustfmt --edition 2021 fmt/a.rs", "rustfmt --check fmt"], not: ["rustfmt", "rustfmt @x", "rustfmt fmt/a.rs @x", "cd ./t2 && rustfmt"] },
+	"list:cargo-fmt": { ok: ["cargo fmt --check", "cargo fmt -- --check", "cd ./fmt && cargo fmt", "cd ./fmt && cargo fmt --all"], cl: true, clNot: ["cargo fmt --config x", "cargo fmt -Z x", "cargo fmt --manifest-path Cargo.toml", "cargo fmt --manifest x", "cargo fmt @x", "cargo fmt -- @x"], not: ["cargo fmt -- src/a.ts", "cargo fmt --manifest-path Cargo.toml", "cargo fmt --manifest-path=Cargo.toml --check", "cargo fmt --manifest x", "cargo fmt --check", "cargo fmt", "cargo fmt --all", "cargo fmt --config x", "cargo fmt -Z x", "cd ./t2 && cargo fmt"] },
+	"list:rustfmt": { ok: ["rustfmt fmt/a.rs", "rustfmt --check fmt/a.rs", "rustfmt --edition 2021 fmt/a.rs", "rustfmt --check fmt"], cl: true, clNot: ["rustfmt @x", "rustfmt fmt/a.rs @x"], not: ["rustfmt --check fmt/a.rs", "rustfmt fmt/a.rs", "rustfmt", "rustfmt @x", "rustfmt fmt/a.rs @x", "cd ./t2 && rustfmt"] },
 	"list:tsc": { ok: ["tsc", "tsc --noEmit", "tsc -p . --noEmit", "tsc --noEmit 2>&1 | head -20", "tsc -b", "tsc src/*.ts", "tsc --noEmit at/*"], not: ["tsc @resp", "tsc --noEmit @resp", "cd ./at && tsc *", "cd ./at && tsc ?resp", "tsc -w", "./node_modules/.bin/tsc", "node_modules/.bin/tsc", "tsc.cmd"] },
 	"list:flutter-test": { ok: ["flutter test", "cd ./app && flutter test", "flutter test --coverage test/a_test.dart", "flutter test 2>&1"], not: ["flutter test @x", "flutter run", "flutter build apk", "flutter pub get", "flutter pub run x", "flutter drive", "flutter -d x test", "flutter"] },
 	"list:flutter-analyze": { ok: ["flutter analyze", "flutter analyze lib"], not: ["flutter analyze @x", "flutter format lib"] },
 	"list:dart-test": { ok: ["dart test", "dart test test/a_test.dart -r expanded"], not: ["dart test @x", "dart run", "dart run x", "dart pub get", "dart compile exe x", "dart x.dart", "dart format lib", "dart format lib test 2>&1 | tail -3", "dart fix --apply"] },
 	"list:dart-analyze": { ok: ["dart analyze", "dart analyze --fatal-infos lib"], not: ["dart analyze @x"] },
-	"list:eslint": { ok: ["eslint .", "eslint src --ext .ts", "eslint --fix src", "eslint -c eslint.config.js src", "eslint 'src/**/*.ts'", "eslint --max-warnings=0 src 2>&1 | tail -5"], not: ["eslint --rulesdir x .", "eslint --rulesdir=x .", "eslint --rules x", "eslint --resolve-plugins-relative-to x .", "eslint --resolve-plugins-relative-to=x", "eslint --res x", "eslint @x", "eslint --fix .", "eslint --fix", "eslint --fix t2", "eslint --fix src t2", "eslint --fix 'src/**/*.ts'"] },
-	"list:prettier": { ok: ["prettier --check .", "prettier -c src", "prettier --write src", "prettier -w src/a.ts", "prettier --write src fmt"], not: ["prettier --write .", "prettier --write", "prettier -w t2", "prettier -wc t2", "prettier -cw t2", "prettier --write src t2", "prettier @x", "prettier --check @x"] },
-	"list:mypy": { ok: ["mypy src", "mypy --strict .", "mypy --config-file=mypy.ini src"], not: ["mypy @args", "mypy src @args"] },
-	"list:ruff": { ok: ["ruff check .", "ruff check --fix fmt", "ruff format fmt", "ruff format --check", "ruff format --diff .", "ruff check --select E501 src", "ruff --version", "cd ./fmt && ruff format", "cd ./fmt && ruff check --fix"], not: ["ruff format", "ruff format .", "ruff check --fix", "ruff check --fix .", "ruff check --fix-only .", "ruff check --fix t2", "ruff format t2", "ruff @x", "ruff check @x"] },
+	"list:eslint": { ok: ["eslint .", "eslint src --ext .ts", "eslint --fix src", "eslint -c eslint.config.js src", "eslint 'src/**/*.ts'", "eslint --max-warnings=0 src 2>&1 | tail -5"], cl: true, clNot: ["eslint --rulesdir x src", "eslint --rulesdir=x src", "eslint --rules x src", "eslint --resolve-plugins-relative-to x src", "eslint --res x", "eslint --inspect-config", "eslint --inspect-config src", "eslint --inspect x", "eslint @x"], not: ["eslint src", "eslint .", "eslint --fix -c eslint.config.js", "eslint --fix=true t2", "eslint --inspect-config", "eslint --inspect x", "eslint --rulesdir x .", "eslint --rulesdir=x .", "eslint --rules x", "eslint --resolve-plugins-relative-to x .", "eslint --resolve-plugins-relative-to=x", "eslint --res x", "eslint @x", "eslint --fix .", "eslint --fix", "eslint --fix t2", "eslint --fix src t2", "eslint --fix 'src/**/*.ts'"] },
+	"list:prettier": { ok: ["prettier --check .", "prettier -c src", "prettier --write src", "prettier -w src/a.ts", "prettier --write src fmt"], cl: true, clNot: ["prettier @x src", "prettier --check @x"], not: ["prettier --check src", "prettier --write=true t2", "prettier --write=1 t2", "prettier --write=true src", "prettier --write .", "prettier --write", "prettier -w t2", "prettier -wc t2", "prettier -cw t2", "prettier --write src t2", "prettier @x", "prettier --check @x"] },
+	"list:mypy": { ok: ["mypy src", "mypy --strict .", "mypy --config-file=mypy.ini src"], not: ["mypy --install-types", "mypy --install-types --non-interactive src", "mypy --install-t src", "mypy @args", "mypy src @args"] },
+	"list:ruff": { ok: ["ruff check .", "ruff check --fix fmt", "ruff format fmt", "ruff format --check", "ruff format --diff .", "ruff check --select E501 src", "ruff --version", "cd ./fmt && ruff format", "cd ./fmt && ruff check --fix"], cl: true, clNot: ["ruff @x", "ruff check @x"], not: ["ruff check src", "ruff --version", "ruff check --add-noqa t2", "ruff check --add-noqa src", "ruff check --fix --config ruff.toml", "ruff format --config=ruff.toml", "ruff check --fix --exclude src", "ruff check --fix t2/ok.ts --config ruff.toml", "ruff format", "ruff format .", "ruff check --fix", "ruff check --fix .", "ruff check --fix-only .", "ruff check --fix t2", "ruff format t2", "ruff @x", "ruff check @x"] },
 };
 const X = ALLOW_LIST.filter((e) => e.class === "X");
 const firstOk = X.map((e) => ENTRIES[e.id].ok[0]);
@@ -109,10 +113,12 @@ describe("every class X entry: allowed with `list: 1` and `run: 1` on a scrubbed
 	for (const [id, { ok, not }] of Object.entries(ENTRIES)) {
 		test(id, () => {
 			for (const command of ok) {
-				const v = verdict(command);
+				const v = verdict(command, undefined, undefined, ENTRIES[id].cl ? cl : proj);
 				assert.deepEqual([v.verdict, v.rule, v.parts?.includes(id)], ["allow", "parts", true], `${command}: ${JSON.stringify(v)}`);
 			}
 			for (const command of not) unlisted(command);
+			// a writer is unlisted at the root whatever its words: its refused options are tested in the clean project, where the same words without them are listed
+			for (const command of ENTRIES[id].clNot ?? []) assert.notEqual(verdict(command, undefined, undefined, cl).verdict, "allow", command);
 		});
 	}
 	test("the rule of each part, in order", () => {
@@ -174,6 +180,11 @@ describe("when class X applies (decision 4.5): never without `list: 1` and `run:
 				judged("npm test", env({ [name]: v }), "env-not-scrubbed");
 			}
 		}
+		for (const name of ["SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS", "VSCODE_GIT_ASKPASS_MAIN", "VSCODE_GIT_IPC_HANDLE", "VSCODE_IPC_HOOK_CLI", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_12", "GCM_FOO", "gcm_credential_store", "git_askpass"]) {
+			assert.equal(unscrubbedName(env({ [name]: "x" })), name);
+			for (const command of [...firstOk, "uname -s; npm test"]) judged(command, env({ [name]: "x" }), "env-not-scrubbed");
+			judged("npm test", env({ [name]: "" }), "env-not-scrubbed");
+		}
 		judged("npm test", { CREW_HOME: crewHome, PATH: SAFE_PATH, CREW_COMMAND_RULES: rules() }, "env-not-scrubbed");
 		assert.equal(unscrubbedName(env()), undefined);
 		// what crew sets for the step itself, and names the pattern does not match
@@ -210,8 +221,9 @@ describe("when class X applies (decision 4.5): never without `list: 1` and `run:
 		// the sandbox fact is no pass on a host step
 		assert.deepEqual(outcome("npm test", env({ GITHUB_TOKEN: "x" }), true), ["judge", "env-not-scrubbed"]);
 	});
-	test("the copies of crew's SECRET_ENV (src/run.ts) and NO_GIT_LOGIN (src/engine.ts) are exported, verbatim", () => {
+	test("the copies of crew's SECRET_ENV (src/run.ts), NO_GIT_LOGIN (src/engine.ts) and LOGIN_ACCESS (src/engines/secrets.ts) are exported, verbatim", () => {
 		assert.deepEqual([SECRET_ENV.source, SECRET_ENV.flags], ["TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_KEY", "i"]);
+		assert.deepEqual([LOGIN_ACCESS.source, LOGIN_ACCESS.flags], ["^(SSH_AUTH_SOCK|GIT_SSH_COMMAND|VSCODE_GIT_IPC_HANDLE|VSCODE_IPC_HOOK_CLI|GIT_CONFIG_(COUNT|KEY_\\d+|VALUE_\\d+|PARAMETERS))$|ASKPASS|^GCM_", "i"]);
 		assert.deepEqual(NO_GIT_LOGIN, { GIT_CONFIG_PARAMETERS: "'credential.helper=' 'core.askPass=' 'http.extraHeader='", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" });
 	});
 });
@@ -233,20 +245,25 @@ describe("the earlier steps still win over a class X part", () => {
 	});
 	test("a file word that is a link out of the project, or a fixer's folder with a link below it: unlisted", { skip: !links && "no file symlinks" }, () => {
 		for (const command of ["eslint lnk/out.ts", "pytest lnk/out.ts", "eslint -c lnk/out.ts src", "mypy --config-file=lnk/out.ts src", "eslint --fix lnk", "prettier --write lnk", "npx --no-install jest"]) unlisted(command);
-		assert.deepEqual(outcome("eslint lnk"), ["list:eslint"], "a check-only form walks nothing");
+		assert.deepEqual(outcome("tsc lnk"), ["list:tsc"], "a form that is no writer walks nothing");
 	});
 });
 
-describe("writing forms walk their folders as a class T formatter does", () => {
-	test("a Tier 2 path below a folder operand, or below the part's folder when it names none, makes the part unlisted", () => {
-		for (const command of ["eslint --fix t2", "prettier --write t2", "prettier -w t2", "ruff check --fix t2", "ruff check --fix-only t2", "ruff format t2", "rustfmt t2", "cd ./t2 && cargo fmt", "cd ./t2 && eslint --fix", "cd ./t2 && ruff format", "npx --no-install prettier --write t2", "eslint --fix src t2"]) judged(command);
-		for (const command of ["eslint t2", "prettier --check t2", "ruff check t2", "ruff format --check t2", "ruff format --diff t2", "cd ./t2 && cargo fmt --check", "eslint --fix t2/ok.ts", "eslint --fix src fmt"]) assert.equal(verdict(command).rule, "parts", command);
+describe("a writing entry always walks its folder and every file or folder word, whatever its options", () => {
+	test("the project root holds Tier 2 files: no form of a writer is listed there, the review's spellings of a write flag included", () => {
+		const writers = ["eslint", "prettier", "ruff check", "ruff format", "ruff", "cargo fmt", "rustfmt", "npx --no-install eslint", "npx --no-install prettier"];
+		for (const w of writers) for (const tail of ["", " src", " t2", " --check", " --check src", " --diff t2", " src/a.ts"]) judged(`${w}${tail}`);
+		for (const command of ["prettier --write=true t2", "prettier --write=1 t2", "eslint --fix=true t2", "ruff check --add-noqa t2", "npx --no-install prettier --write=true t2", "eslint --fix -c eslint.config.js", "ruff check --fix --config ruff.toml", "ruff format --config=ruff.toml", "ruff check --fix --exclude src", "eslint --fix --cache-location src", "cargo fmt -- src/a.ts", "cd ./t2 && eslint", "cd ./t2 && cargo fmt --check", "cd ./t2 && ruff --version"]) judged(command);
+	});
+	test("a clean folder: the same forms are listed, also after a cd; a Tier 2 file below a folder word still makes the part unlisted", () => {
+		for (const command of ["eslint src", "prettier --check src", "ruff format --check", "ruff --version", "cargo fmt --check", "rustfmt --check fmt/a.rs", "cd ./src && eslint", "cd ./fmt && cargo fmt", "eslint --fix=true src", "prettier --write=true src", "ruff check --add-noqa src", "npx --no-install eslint --fix=true src"]) assert.equal(verdict(command, undefined, undefined, cl).rule, "parts", command);
+		for (const command of ["eslint ../proj/t2", "prettier --write ../proj", "cd ../proj && eslint"]) assert.notEqual(verdict(command, undefined, undefined, cl).verdict, "allow", command);
 	});
 	test("crew's own Tier 2 globs count, and a script's words start no walk", () => {
 		const extra = env({ CREW_TIER2_GLOBS: JSON.stringify(["fmt/sub/**"]) });
-		judged("ruff format fmt", extra);
-		judged("eslint --fix fmt", extra);
-		assert.deepEqual(outcome("ruff format src", extra), ["list:ruff"]);
+		const inCl = (command: string) => verdict(command, extra, undefined, cl);
+		assert.equal(inCl("cd ./src && ruff format").rule, "parts");
+		for (const command of ["ruff format fmt", "eslint --fix fmt", "cd ./fmt && ruff format"]) assert.deepEqual([inCl(command).verdict, inCl(command).rule], ["judge", "jev"], command);
 		assert.deepEqual(outcome("npm run lint -- --fix", extra), ["list:npm-run"]);
 		assert.deepEqual(outcome("make -w build"), ["list:make"]);
 	});
@@ -310,7 +327,7 @@ describe("the replayed cases (success bar 1, the X half), through the gate with 
 		gate({ on: (name: string, fn: typeof h) => { if (name === "tool_call") h = fn; }, getAllTools: () => tools ?? [] } as never);
 		// The gate reads the step's environment from its own process: scrub it as crew does for a host step with run 1, and restore it after.
 		const saved = { ...process.env };
-		for (const k of Object.keys(process.env)) if (SECRET_ENV.test(k) || /^(CREW_|CDPATH$|BASH_ENV$|GIT_CONFIG_)/.test(k)) delete process.env[k];
+		for (const k of Object.keys(process.env)) if (SECRET_ENV.test(k) || LOGIN_ACCESS.test(k) || /^(CREW_|CDPATH$|BASH_ENV$|GIT_CONFIG_)/.test(k)) delete process.env[k];
 		Object.assign(process.env, { CREW_ROLE: "worker", CREW_HOME: crewHome, CREW_COMMAND_RULES: rules(), PATH: SAFE_PATH, ...NO_GIT_LOGIN, ...e });
 		for (const [k, v] of Object.entries(e)) if (v === undefined) delete process.env[k];
 		try {
@@ -359,9 +376,9 @@ describe("the replayed cases (success bar 1, the X half), through the gate with 
 });
 
 describe("splitter differential (decision 5): every class X command this file asserts as allowed, against real bash", { skip: process.platform === "win32" && "needs bash and POSIX argv-printing stubs" }, () => {
-	const { agrees } = bashTrace(root, proj);
+	const traces = new Map([proj, cl].map((d) => [d, bashTrace(root, d).agrees]));
 	test("bash runs exactly the parts the gate allowed, with the words the gate read", () => {
 		assert.ok(seen.size >= 100, `only ${seen.size} commands collected`);
-		for (const command of seen) assert.ok(agrees(command, (c) => verdict(c).verdict === "allow"), command);
+		for (const [command, dir] of seen) assert.ok(traces.get(dir)!(command, (c) => verdict(c, undefined, undefined, dir).verdict === "allow"), command);
 	});
 });

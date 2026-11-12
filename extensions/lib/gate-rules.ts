@@ -4986,6 +4986,8 @@ const DOCKER_ENV = ["DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CE
 const listEntry = (cls: "R" | "T", cmd: string, flags = "", values = "", more: Partial<ListEntry> = {}): ListEntry => ({ id: `list:${cmd.replace(/ /g, "-")}`, class: cls, cmd, flags: flags.split(" ").filter(Boolean), values: values.split(" ").filter(Boolean), ...more });
 const xEntry = (cmd: string, refuse = "", name = cmd.replace(/ /g, "-")): ListEntry => ({ id: `list:${name}`, class: "X", cmd, flags: [], values: [], refuse: refuse.split(" ").filter(Boolean) });
 /** npm, pnpm and yarn: another folder, another config file, another script shell, options for node. `--config` also stands for pnpm's `--config.<key>=`. */
+/** pytest: a plugin by name (`-p`), an ini override that can add one (`addopts`), a folder it deletes, an upload. */
+const PYTEST_REFUSED = "-p -o --override-ini --basetemp --pastebin";
 const PM_REFUSED = "-C --prefix --dir --cwd --userconfig --globalconfig --script-shell --node-options --use-yarnrc --config";
 
 /**
@@ -5027,17 +5029,17 @@ export const ALLOW_LIST: readonly ListEntry[] = [
 	xEntry("yarn", PM_REFUSED), // `yarn <script>`: only a script of `package.json` that is no yarn command (`yarnScript`); after `yarn test` and `yarn run`, which match first
 	xEntry("npx --no-install", "", "npx"), // only a tool of `NPX_TOOLS` that `node_modules/.bin` holds
 	xEntry("make", "-f -C -E -I --file --makefile --directory --eval --include-dir"), // plain target words only, and unlisted while a block or ask row exists
-	xEntry("pytest", "-p"),
-	xEntry("python -m pytest", "-p", "python-pytest"),
-	xEntry("python3 -m pytest", "-p", "python3-pytest"),
+	xEntry("pytest", PYTEST_REFUSED),
+	xEntry("python -m pytest", PYTEST_REFUSED, "python-pytest"),
+	xEntry("python3 -m pytest", PYTEST_REFUSED, "python3-pytest"),
 	...["test", "vet", "build"].map((sub) => xEntry(`go ${sub}`, "-exec -toolexec -C")),
-	...["test", "check", "clippy", "build", "fmt"].map((sub) => xEntry(`cargo ${sub}`, "--config -Z -C")),
+	...["test", "check", "clippy", "build", "fmt"].map((sub) => xEntry(`cargo ${sub}`, "--config -Z -C --manifest-path")),
 	xEntry("rustfmt"),
 	xEntry("tsc"),
 	...["flutter", "dart"].flatMap((p) => [xEntry(`${p} test`), xEntry(`${p} analyze`)]),
-	xEntry("eslint", "--rulesdir --resolve-plugins-relative-to"),
+	xEntry("eslint", "--rulesdir --resolve-plugins-relative-to --inspect-config"),
 	xEntry("prettier"),
-	xEntry("mypy"),
+	xEntry("mypy", "--install-types"),
 	xEntry("ruff"),
 ];
 /** The classes of `ALLOW_LIST` that apply with `list: 1` alone (the gate marker's `listClasses`, which adds `"X"` when `classXBlocker` gives none). */
@@ -6041,10 +6043,12 @@ export const SECRET_ENV = /TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIV
 export const NO_GIT_LOGIN = { GIT_CONFIG_PARAMETERS: "'credential.helper=' 'core.askPass=' 'http.extraHeader='", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
 /** Names `SECRET_ENV` matches that crew itself sets for a step, which the step needs (crew `stepEnv`: the Jev broker's token). No other `CREW_*` name crew sets matches the pattern. */
 const SCRUB_KEEPS = new Set(["CREW_JEV_TOKEN"]);
+/** Crew's login-access names, copied verbatim from crew `src/engines/secrets.ts` (`LOGIN_ACCESS`: what `isLoginAccess` drops from every step). A crew test keeps the two equal. */
+export const LOGIN_ACCESS = /^(SSH_AUTH_SOCK|GIT_SSH_COMMAND|VSCODE_GIT_IPC_HANDLE|VSCODE_IPC_HOOK_CLI|GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS))$|ASKPASS|^GCM_/i;
 
-/** The first name in `env` (the step's bash environment) that shows it is not scrubbed as crew's own test run is (decision 4.5), or undefined: a name `SECRET_ENV` matches, or a `NO_GIT_LOGIN` variable that is missing or has another value. */
+/** The first name in `env` (the step's bash environment) that shows it is not scrubbed as crew's own test run is (decision 4.5), or undefined: a name `SECRET_ENV` matches, a `LOGIN_ACCESS` name that is no `NO_GIT_LOGIN` name (those are checked by value), or a `NO_GIT_LOGIN` variable that is missing or has another value. */
 export function unscrubbedName(env: Readonly<Record<string, string | undefined>>): string | undefined {
-	return Object.keys(env).find((k) => env[k] !== undefined && SECRET_ENV.test(k) && !SCRUB_KEEPS.has(k)) ?? Object.entries(NO_GIT_LOGIN).find(([k, v]) => env[k] !== v)?.[0];
+	return Object.keys(env).find((k) => env[k] !== undefined && ((SECRET_ENV.test(k) && !SCRUB_KEEPS.has(k)) || (LOGIN_ACCESS.test(k) && !(k in NO_GIT_LOGIN)))) ?? Object.entries(NO_GIT_LOGIN).find(([k, v]) => env[k] !== v)?.[0];
 }
 
 /**
@@ -6076,10 +6080,14 @@ function refusedFlag(text: string, refuse: string[]): boolean {
 /** The tools `npx --no-install` may run: each must be a file of `node_modules/.bin`, so npx can never download a package of that name (decision 1). */
 const NPX_TOOLS = ["eslint", "prettier", "tsc", "vitest", "jest"];
 /** yarn's own commands (classic and berry): `yarn <name>` runs these, never a script of that name, and several run or fetch code (`exec`, `dlx`, `node`, `add`). */
-const YARN_COMMANDS = new Set("add audit autoclean bin cache check config constraints create dedupe dlx exec explain generate-lock-entry global help import info init install licenses link list login logout node npm outdated owner pack patch patch-commit plugin policies publish rebuild remove run search set stage tag team test unlink unplug up upgrade upgrade-interactive version versions why workspace workspaces".split(" "));
+const YARN_COMMANDS = new Set("access add audit autoclean bin cache check config constraints create dedupe dlx exec explain generate-lock-entry generateLockEntry global help import info init install licenses link list lockfile login logout node npm outdated owner pack patch patch-commit plugin policies prune publish rebuild remove run search set stage tag team test unlink unplug up upgrade upgrade-interactive upgradeInteractive version versions why workspace workspaces".split(" "));
 const MAKE_TARGET = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
-/** Options that make a class X tool write the files it is given (`prettier --write`, `eslint --fix`, `ruff check --fix`, `-w`). */
-const X_WRITES = ["--write", "--fix", "--fix-only"]; // and `-w` in a cluster (`-wc`), read wide: a false walk only unlists
+/** Options that make any other class X tool write the files it is given (`cargo clippy --fix`, `tsc -w`), with or without `=value` (`--write=true`), and `-w` in a cluster (`-wc`): read wide, a false walk only unlists. */
+const X_WRITES = /^(--(write|fix|fix-only|add-noqa)(=|$)|-[A-Za-z]*w)/;
+/** Entries that can write files whatever their words are (config files, `--fix=true`, `--add-noqa`, `ruff.toml` `fix = true`, `cargo fmt` over the whole crate): they always walk their folder. */
+const X_WRITERS = new Set(["list:prettier", "list:eslint", "list:ruff", "list:cargo-fmt", "list:rustfmt"]);
+/** The short flags of npm, pnpm and yarn that a one-dash word of several letters (`-dd`, `-sq`) may spell. Any other such word is read as a long option (npm's nopt takes `-prefix=x`) and is refused or unlisted. */
+const PM_SHORT = /^-[sdqvhgwfyalnS]+$/;
 
 /** Whether `name` is a script of the `package.json` in `dir` that `yarn <name>` runs: no yarn command, and a key of `scripts`. An unreadable file: no. */
 function yarnScript(name: string | undefined, dir: string): boolean {
@@ -6097,30 +6105,35 @@ function yarnScript(name: string | undefined, dir: string): boolean {
  * entry's refused set, an `@file` response file (typed, or a name an unquoted glob may expand to), a `make` word that is no plain target (`VAR=value`, a glob) or any `make` while a block or ask row exists,
  * `yarn <name>` that is no script, `npx` without one of its tools in `node_modules/.bin` of `dir` (a folder reached through no link, the tool's file inside the project). After `--` npm, pnpm and yarn pass
  * every word to the script, so those words are plain. Every word that is no option, and every `--name=value` value, passes the file checks of `listFilesOk` (links, credential names, the environment file,
- * inside the project). A tool's part that writes (`X_WRITES`; `cargo fmt`, `rustfmt` and `ruff format` without `--check` or `--diff`) walks its folders for Tier 2 as a class T formatter does, and the part's folder when it names none.
+ * inside the project). A tool's part that can write (`X_WRITERS`, whatever its words; or a word of `X_WRITES`) walks every file and folder word and the part's folder for Tier 2, as a class T formatter does.
  */
 function listedX(e: ListEntry, rest: ListWord[], dir: string, cwd: string, rules: CommandRules, fsr: RealPaths, tier2: Tier2Extra): boolean {
 	let refuse = e.refuse ?? [];
+	let id = e.id;
 	if (e.id === "list:npx") {
 		const tool = rest[0]?.text ?? "";
 		const bin = resolve(dir, "node_modules", ".bin");
 		const realRoot = fsr.real(resolve(cwd));
 		if (rest[0]?.glob || !NPX_TOOLS.includes(tool) || !statSafe(join(bin, tool))?.isFile()) return false;
 		if (relative(join(realRoot, relative(resolve(cwd), bin)), fsr.real(bin)) !== "" || !isUnder(fsr.real(join(bin, tool)), realRoot)) return false;
-		refuse = ALLOW_LIST.find((t) => t.cmd === tool)?.refuse ?? [];
+		const entry = ALLOW_LIST.find((t) => t.cmd === tool);
+		refuse = entry?.refuse ?? [];
+		id = entry?.id ?? id;
 		rest = rest.slice(1);
 	}
 	if (e.id === "list:yarn" && (rest[0]?.glob || !yarnScript(rest[0]?.text, dir))) return false;
 	if (e.id === "list:make" && (rules.rows.some((r) => r.do !== "allow") || rest.some((w) => w.glob || (!w.text.startsWith("-") && !MAKE_TARGET.test(w.text))))) return false;
 	const pm = /^list:(npm|pnpm|yarn)/.test(e.id);
 	const end = pm ? rest.findIndex((w) => w.text === "--") : -1;
-	if ((end < 0 ? rest : rest.slice(0, end)).some((w) => w.text.startsWith("@") || refusedFlag(w.text, refuse))) return false;
+	const opts = end < 0 ? rest : rest.slice(0, end);
+	if (opts.some((w) => w.text.startsWith("@") || refusedFlag(w.text, refuse))) return false;
+	// npm's parser reads `-node-options=x` as `--node-options=x` (and any abbreviation of it): read a one-dash word of several letters as the long option it names
+	if (pm && opts.some((w) => /^-[^-].+/.test(w.text) && (refusedFlag(`-${w.text}`, refuse) || !PM_SHORT.test(w.text.split("=")[0])))) return false;
 	// `tsc *` with a file named `@args`: bash gives the tool a response file
 	if (rest.some((w) => w.glob && GLOB_CHARS.test(w.text[0])) && readdirSync(dir).some((n) => n.startsWith("@"))) return false;
 	const files = rest.flatMap((w) => (!w.text.startsWith("-") ? [w.text] : w.text.includes("=") ? [w.text.slice(w.text.indexOf("=") + 1)] : [])).filter(Boolean);
-	// A script or a Makefile writes what its own code says, whatever the words: no walk can bound it. A formatter with `--check` or `--diff` writes nothing.
-	const formats = (e.id === "list:cargo-fmt" || e.id === "list:rustfmt" || (e.id === "list:ruff" && files.includes("format"))) && !rest.some((w) => w.text === "--check" || w.text === "--diff");
-	const writes = !pm && e.id !== "list:make" && (formats || rest.some((w) => X_WRITES.includes(w.text) || /^-[A-Za-z]*w/.test(w.text)));
-	if (writes && !files.some((f) => statSafe(resolve(dir, f)))) files.push(".");
+	// A script or a Makefile writes what its own code says, whatever the words: no walk can bound it. A writer walks its folder always: no option can say it writes nothing.
+	const writes = !pm && id !== "list:make" && (X_WRITERS.has(id) || rest.some((w) => X_WRITES.test(w.text)));
+	if (writes) files.push(".");
 	return listFilesOk({ ...e, operands: writes ? "walk" : "name" }, files, writes, dir, cwd, fsr, tier2);
 }
