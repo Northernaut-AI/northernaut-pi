@@ -2601,6 +2601,9 @@ function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths, detail
  * word with more than 64 expansions is reported instead of left as it is, and globs are matched through `fsr` (folders listed
  * once, within its budget) as bash matches them; for a person they go to node's globSync, as before.
  */
+/** With Windows name rules a word with no `.` or `/` may still name a file: its 8.3 short name (`GITATT~1` is `.gitattributes`), which `RealPaths.real` expands (#97). */
+const mayBeShortName = (w: string, fsr: RealPaths) => fsr.platform === "win32" && /~\d/.test(w);
+
 function pathsInCommand(cwd: string, command: string, checkPath: (path: string) => string | undefined, attached = false, crew = false, fsr = new RealPaths(), notPaths = new Set<string>(), text = TEXT_OPTIONS): string[] {
 	// Over the brace limit a crew role is refused; a person's word stays as it is, as before brace expansion was added.
 	// A word that is no path (`notPaths`) becomes empty rather than dropped, so an option before it does not take the next word as its value.
@@ -2617,7 +2620,7 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
 		}
 		const glob = /[*?[]/.test(w);
 		// A bare `*` names no path, unless the shell matches dotfiles (`bash -O dotglob -c 'cat *'`): then it reaches a `.env` (#75 review C3).
-		const bare = !/[./\\]/.test(w);
+		const bare = !/[./\\]/.test(w) && !mayBeShortName(w, fsr);
 		if (bare && !(glob && !fsr.skipDotfiles)) return;
 		if (glob) {
 			let matches: string[] = [];
@@ -3680,7 +3683,7 @@ export function tier2PathsAfterCds(cwd: string, segments: string[][], extra: Tie
 			const moved = (commandName(words[ci] ?? "") === "find" ? [...implied, ...args] : [...args, ...implied]).map((w) => {
 				const m = /^(--?[\w-]+=)(.*)$/.exec(w);
 				const [head, path] = m ? [m[1], m[2]] : ["", w];
-				return head + quote(path.startsWith("-") || /^[/~$]|^[A-Za-z]:/.test(path) || !/[*?[/.]/.test(path) && !operands.has(path) && !bareFolders ? path : `${from}/${path}`); // a bare word (`status`) is no path: the name rules read it as it stands
+				return head + quote(path.startsWith("-") || /^[/~$]|^[A-Za-z]:/.test(path) || !/[*?[/.]/.test(path) && !mayBeShortName(path, fsr) && !operands.has(path) && !bareFolders ? path : `${from}/${path}`); // a bare word (`status`) is no path: the name rules read it as it stands
 			});
 			hits.push(...tier2PathsInCommand(cwd, [words[ci] ?? "", ...moved].join(" "), extra, crew, fsr, bash));
 		}

@@ -25,7 +25,7 @@ const TOKEN_CONFIG = '[remote "origin"]\n\turl = https://user:FAKETOKEN@example.
 const diff = (name: string) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+y\n`;
 /** A project with a risk-map.yml that lists `lib/auth/**`. */
 const proj = tree("proj", {
-	"risk-map.yml": "tier2:\n  - lib/auth/**\n  - my docs/**\n",
+	"risk-map.yml": "tier2:\n  - lib/auth/**\n  - my docs/**\n  - src/gen.ts\n", "src/gen.ts": "x\n",
 	"rel.patch": diff("auth/x.ts"), "lib/rel.patch": diff("auth/x.ts"),
 	"spaced.patch": "diff --git a/src/a.ts b/my docs/a.ts\nsimilarity index 100%\nrename from src/a.ts\nrename to my docs/a.ts\n",
 	"lib/auth/x.ts": "x\n", "lib/ok.ts": "x\n", "src/a.ts": "x\n", "out/o.txt": "x\n", "list.txt": "a\n", ".env": "FAKE=1\n", "release.sh": "terraform apply\n",
@@ -128,6 +128,13 @@ describe("#101: the gate marker's counts", () => {
 		assert.deepEqual(outcome("rm -rf out", rules({ off: sent }))[1], "jev", "a duplicated id still turns its row off");
 	});
 	test("an outside allow row that is dead at the gate is named in rowsIgnored and not counted", (t) => {
+		// The home folder is a folder of this test: on Windows the temp folder lies inside the real one, and every allow row there is dead.
+		const saved = [process.env.HOME, process.env.USERPROFILE];
+		mkdirSync(join(root, "home"));
+		[process.env.HOME, process.env.USERPROFILE] = [join(root, "home"), join(root, "home")];
+		t.after(() => {
+			for (const [k, v] of [["HOME", saved[0]], ["USERPROFILE", saved[1]]] as const) v === undefined ? delete process.env[k] : (process.env[k] = v);
+		});
 		const dead = join(root, "row-into-crew-home");
 		const live = join(root, "row-live");
 		mkdirSync(join(root, "shared"));
@@ -224,6 +231,21 @@ describe("#97: Windows aliases of a Tier 2 path are Tier 2", () => {
 		assert.equal(isTier2Path(plain, "src/a.ts.", [], win()), undefined);
 		assert.deepEqual(outcome("echo x > .gitattributes.", undefined, { cwd: plain, fsr: win() }), ["refuse", "tier2"]);
 		assert.deepEqual(outcome("echo x > src/b.ts.", undefined, { cwd: plain, fsr: win() }), ["judge", "jev"]);
+	});
+	test("a bare 8.3 short name as a command's write target goes through the same check (a resolver that expands it, Windows name rules)", () => {
+		/** `GITATT~1` in any folder is `.gitattributes`, as NTFS resolves a short name. */
+		class ShortNames extends RealPaths {
+			real(abs: string) {
+				return super.real(abs).replace(/GITATT~1(?=$|[\\/])/, ".gitattributes").replace(/GEN~1$/, "gen.ts");
+			}
+		}
+		const short = () => new ShortNames(FS_BUDGET, "win32");
+		assert.ok(isTier2Path(plain, "GITATT~1", [], short()));
+		for (const c of ["echo x > GITATT~1", "echo x >> GITATT~1", "cp src/a.ts GITATT~1", "sed -i s/a/b/ GITATT~1", "cd src && echo x > GITATT~1", "echo x > GITATT~1."]) assert.deepEqual(outcome(c, undefined, { cwd: plain, fsr: short() }), ["refuse", "tier2"], c);
+		assert.deepEqual(outcome("echo x > OTHER~1", undefined, { cwd: plain, fsr: short() }), ["judge", "jev"], "a short name of another file");
+		assert.deepEqual(outcome("cd src && touch GEN~1", undefined, { fsr: short() }), ["refuse", "tier2"], "after a cd the short name is read from that folder");
+		assert.deepEqual(outcome("touch GEN~1", undefined, { fsr: short() }), ["judge", "jev"]);
+		assert.deepEqual(outcome("echo x > GITATT~1", undefined, { cwd: plain, fsr: new ShortNames(FS_BUDGET, "linux") }), ["judge", "jev"], "with Linux rules a bare word is no path, as before");
 	});
 	test("on Windows: the 8.3 short name of an existing Tier 2 file is Tier 2", { skip: process.platform !== "win32" && "8.3 short names exist on Windows only" }, (t) => {
 		const dir = tree("short", { ".gitattributes": "* text\n", "src/a.ts": "x\n" });
