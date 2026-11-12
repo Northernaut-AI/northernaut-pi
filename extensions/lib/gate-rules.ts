@@ -6,7 +6,7 @@
 import { type Dirent, readFileSync, statSync, closeSync, constants, existsSync, fstatSync, globSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DANGEROUS: RegExp[] = [
@@ -1569,7 +1569,7 @@ function blankQuoted(command: string): string {
 }
 
 /** A command's parts at `&&`, `||`, `;` and `|` outside quotes; undefined for an empty part, `&`, `|&`, an open quote or other syntax. */
-function readOnlyParts(command: string): string[] | undefined {
+export function readOnlyParts(command: string): string[] | undefined {
 	const parts: string[] = [];
 	let cur = "";
 	let quote = "";
@@ -4861,6 +4861,8 @@ export interface GateVerdict {
 	note?: string;
 	/** A refusal a person may approve in a session with a UI: the title and the detail they are shown. Absent: never asked. */
 	ask?: { title: string; detail: string };
+	/** `allow` by rule `parts` (ADR 0008 phase 3a): the rule of each part in order (`cd`, `readonly`, `row:<id>`), for the gate log. */
+	parts?: string[];
 	/** `judge` with CREW_COMMAND_RULES read: what the shadow fields ask for (ADR 0008, phase 2b). `exposes`: ask Jev's second question and log it. `runsCode`: a part would be refused as `runs-code`. Neither changes a verdict. */
 	shadow?: { exposes: boolean; runsCode: boolean };
 }
@@ -4903,10 +4905,10 @@ export interface CommandGateInput {
 }
 
 /**
- * The gate's decision for a bash or powershell command: the checks in the order of ADR 0008 (steps 1 to 8, 10, 11) and the rule that
+ * The gate's decision for a bash or powershell command: the checks in the order of ADR 0008 (steps 1 to 9, 10, 11) and the rule that
  * decided. `judge` means every rule passed and Jev rates it (step 11); the caller asks. Phase 2b reads CREW_COMMAND_RULES (crew roles): `off` in step 3,
  * block rows in step 4, outside rows in step 6, exact allow rows in step 7, ask rows in step 8, and the shadow `exposes` and `runsCode` fields at 10a
- * (reported in `shadow`, never acted on). Step 9 (the allow list) is phase 3. With no value the order is today's.
+ * (reported in `shadow`, never acted on). Step 9 judges a compound command part by part, only with `list: 1` (phase 3a). With no value the order is today's.
  * A refusal with `ask` is one a person may approve in a session with a UI; the rest are never asked. An error thrown by a scanner outside the
  * first `try` is not caught, as before.
  */
@@ -5000,7 +5002,11 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	// 8. owner ask rows: a person decides
 	const asked = rules && rowHit(command, cwd, rules.rows.filter((r) => r.do === "ask"));
 	if (asked) return { verdict: "refuse", rule: `row:${asked.id}`, note: ruleNote(settingText(asked), `row:${asked.id}`), ask: { title: `Your setting asks first: ${asked.id}${asked.note ? ` (${asked.note})` : ""}`, detail: command } };
-	// 9 (the allow list): phase 3
+	// 9. the parts of a compound command (phase 3a; the allow list's R, T and X entries are the next PR). Not over an environment reader, which step 10 refuses.
+	if (rules?.list === 1 && tool === "bash" && !readsEnvironment(command) && link === undefined && !perPartBlocker(env, cwd, fsr)) {
+		const parts = allowedParts(command, cwd, rules, fsr, platform);
+		if (parts) return { verdict: "allow", rule: "parts", parts };
+	}
 	// 10. What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
 	if (readsEnvironment(command) || link !== undefined) return askVerdict("Unchecked command", command, "environment");
 	// 10a. an unlisted code runner on a host step with no `run`: shadow only in this phase, logged and never acted on (`exposes` the same, asked by the caller)
@@ -5494,4 +5500,105 @@ export function runsCode(command: string): boolean {
 		const sub = RUNS_CODE_CLASS_X[name];
 		return RUNS_CODE_ALWAYS.has(name) || (RUNS_CODE_INTERPRETERS.has(name) && args.some((a) => !/^(--version|--help|-V|-h|-v)$/.test(a))) || sub === true || (Array.isArray(sub) && sub.includes(args.find((a) => !a.startsWith("-")) ?? ""));
 	});
+}
+
+
+// ---- ADR 0008 phase 3a: a compound command judged part by part (behind `list: 1`) ----
+
+/** The environment words a part may start with (decision 1), each with a plain unquoted value: they change no program that is read-only. */
+const HARMLESS_ASSIGNMENTS = /^\s*(?:(?:CI|NODE_ENV|FORCE_COLOR|NO_COLOR|TZ|LANG|LC_ALL)=(?![/:])(?![^ \t]*\.\.)[A-Za-z0-9._:+,/-]*[ \t]+)+/;
+
+/**
+ * Why part-by-part allowing is off, or undefined: `PATH` has an empty, relative or project-internal entry (a bare name would run a worker's file), or `CDPATH` is set
+ * (`cd x` may go elsewhere), or `BASH_ENV`, `SHELLOPTS`, `BASHOPTS` or an exported function is set (bash would run or read something else). Read from `env`, then the process. The gate marker reports it (`path`, decision 6 item 4).
+ */
+export function perPartBlocker(env: Readonly<Record<string, string | undefined>>, cwd: string, fsr: RealPaths): string | undefined {
+	if (env.CDPATH || process.env.CDPATH) return "CDPATH";
+	// bash runs BASH_ENV before a `-c` command, an exported function replaces a program name, and exported shell options change how the text is read
+	const shell = Object.keys({ ...process.env, ...env }).find((n) => /^(BASH_ENV|SHELLOPTS|BASHOPTS)$|^BASH_FUNC_/.test(n) && (env[n] ?? process.env[n]));
+	if (shell) return shell.slice(0, 80);
+	const path = env.PATH ?? process.env.PATH;
+	if (path === undefined) return undefined;
+	const real = fsr.real(resolve(cwd));
+	const projectInside = (dir: string) => isUnder(resolve(cwd, dir), resolve(cwd)) || isUnder(fsr.real(resolve(cwd, dir)), real);
+	for (const entry of path.split(delimiter)) {
+		if (!entry) return "PATH: empty entry";
+		if (!isAbsolute(entry) && !(process.platform === "win32" && entry.startsWith("/"))) return `PATH: relative entry ${entry.slice(0, 80)}`;
+		if (projectInside(entry)) return `PATH: project entry ${entry.slice(0, 80)}`;
+	}
+	return undefined;
+}
+
+/** The operators between the parts of `text` (`readOnlyParts` cuts it into contiguous pieces, so each operator follows its part): `;`, `&&`, `||` or `|`; `""` after the last. */
+function partSeparators(text: string, parts: string[]): string[] {
+	let at = 0;
+	return parts.map((p) => {
+		at += p.length;
+		const op = /^(;|&&|\|\||\|)/.exec(text.slice(at))?.[0] ?? "";
+		at += op.length;
+		return op;
+	});
+}
+
+/**
+ * The folder a `cd` part leads to, or undefined when it cannot be followed: exactly one operand and no option; absolute or `./` or `../` (bash looks a bare name up in `CDPATH`);
+ * an existing folder inside the project, reached through no link (a link a worker can write could be repointed). `dir`: where the part runs.
+ */
+function cdInside(words: string[], dir: string, cwd: string, fsr: RealPaths): string | undefined {
+	const to = words[1];
+	if (words.length !== 2 || !(isAbsolute(to) || /^\.{1,2}([\\/]|$)/.test(to)) || /[@$*?[\]{}~]|file:|[^\x20-\x7e]/.test(to)) return undefined;
+	// bash makes `a/../b` canonical and falls back to a physical chdir that may fail: only leading `.` and `..` segments (and the operand `.` or `..` itself) are followed.
+	const segments = to.split(/[\\/]+/).filter(Boolean);
+	let lead = 0;
+	while (!isAbsolute(to) && (segments[lead] === "." || segments[lead] === "..")) lead++;
+	if (segments.slice(lead).some((x) => x === "." || x === "..")) return undefined;
+	const next = resolve(dir, to);
+	const rel = relative(resolve(cwd), next);
+	if (rel.startsWith("..") || isAbsolute(rel) || !statSafe(next)?.isDirectory()) return undefined;
+	return relative(join(fsr.real(resolve(cwd)), rel), fsr.real(next)) === "" ? next : undefined;
+}
+const statSafe = (p: string) => {
+	try {
+		return statSync(p);
+	} catch {
+		return undefined;
+	}
+};
+
+/**
+ * ADR 0008 step 9 for `list: 1` (phase 3a): the rule of each part when EVERY part is a `cd` into the project (decision 1), a part that is plainly read-only by `isReadOnly` (run in the folder
+ * the earlier `cd`s lead to, after a harmless `NAME=value` prefix), or an owner's exact allow row; undefined for anything else, which stays `judge`. Steps 1 to 3 and 6 ran on the whole text.
+ * A `#` outside quotes may hide the rest of the line from bash, so it is not read. A `cd` counts only where a failing `cd` stops everything after it: it follows `;`, `&&` or nothing, the joiner after it is `&&`, and every
+ * later joiner is `&&` or `|`, so no part can run in the folder before the `cd`. A git part runs only in the project root itself (a folder the worker made can
+ * pass for a git directory, and its config runs a program).
+ */
+export function allowedParts(command: string, cwd: string, rules: CommandRules, fsr: RealPaths, platform: NodeJS.Platform): string[] | undefined {
+	const text = command.replace(HARMLESS_REDIRECT, " ");
+	if (/(^|[\s;&|])#/.test(blankQuoted(text))) return undefined;
+	const parts = readOnlyParts(text);
+	if (!parts) return undefined;
+	const seps = partSeparators(text, parts);
+	const used: string[] = [];
+	let dir = cwd;
+	for (const [k, part] of parts.entries()) {
+		const words = shellWords(part);
+		if (words[0] === "cd") {
+			const placed = [";", "&&"].includes(seps[k - 1] ?? ";") && seps[k] === "&&" && seps.slice(k + 1).every((s) => s === "&&" || s === "|" || s === "");
+			const next = placed ? cdInside(words, dir, cwd, fsr) : undefined;
+			if (!next) return undefined;
+			[dir, used[k]] = [next, "cd"];
+			continue;
+		}
+		if (commandName(words[commandIndex(words)] ?? "") === "git" && fsr.real(dir) !== fsr.real(resolve(cwd))) return undefined;
+		const owned = ownerAllowHit(part, rules);
+		if (owned) {
+			used[k] = `row:${owned.id}`;
+			continue;
+		}
+		const bare = part.replace(HARMLESS_ASSIGNMENTS, "");
+		const walked = walkWrappers(shellWords(bare));
+		if (walked.index !== 0 || walked.unknown || walked.wrappers.length || !isReadOnly(bare, dir, true, platform, fsr, true)) return undefined;
+		used[k] = "readonly";
+	}
+	return used;
 }

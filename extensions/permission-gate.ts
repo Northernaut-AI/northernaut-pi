@@ -54,7 +54,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GATE_MARKER, markOncePerSession, sandboxVerdict } from "./lib/markers.ts";
 import { piShells } from "./lib/pi-shell.ts";
-import { FS_BUDGET, GATE_RULES_SCHEMA, RealPaths, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, isTier2Path, parseAllowedCommands, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, GATE_RULES_SCHEMA, RealPaths, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, isTier2Path, parseAllowedCommands, perPartBlocker, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
 import { appendGateLog, gateLogLine, logRating } from "./lib/gate-log.ts";
 
 const JEV_THRESHOLD = 0.3;
@@ -153,12 +153,14 @@ const shadowOnly = (v: 0 | 1 | "shadow" | undefined) => (v === undefined ? null 
 /**
  * The `northernaut.gate` marker (ADR 0008 decision 6 item 4). `rules`: `ok`, `unreadable` (`why` says what; nothing but a read-only command runs) or `absent`.
  * With `ok`, the echo of what crew sent and the gate read: `rows` by `do`, `outside` and `off` (accepted) counts, `list`, `run`, `exposes`, `runsCode` (null when not sent),
- * and `offIgnored` (unknown or locked `off` ids). `listLive` is false: the allow list is phase 3, so `list` and `run` change nothing yet. `path` stays null until then.
+ * and `offIgnored` (unknown or locked `off` ids). `listLive` is true only when `list` is 1 and part-by-part allowing is really active (phase 3a: a compound command whose parts are all read-only or an owner's exact row); `path` then names why it is off
+ * (`PATH` with an empty, relative or project-internal entry, `CDPATH` set, or `BASH_ENV`, `SHELLOPTS`, `BASHOPTS` or an exported function set), else null. `run` still changes nothing.
  * `vars` is what the gate reads of the other variables. Crew refuses a step that sent a field this marker does not echo.
  */
 export function gateMarker(env: NodeJS.ProcessEnv) {
 	const read = crewCommandRules(env);
 	const r = read.status === "ok" ? read.rules : undefined;
+	const path = r?.list === 1 ? perPartBlocker(env, process.cwd(), new RealPaths(FS_BUDGET)) ?? null : null;
 	const count = (d: "block" | "ask" | "allow") => r?.rows.filter((row) => row.do === d).length ?? 0;
 	return {
 		v: 1,
@@ -168,13 +170,13 @@ export function gateMarker(env: NodeJS.ProcessEnv) {
 		why: read.status === "unreadable" ? read.why : null,
 		list: r?.list ?? null,
 		run: r?.run ?? null,
-		listLive: false,
+		listLive: r?.list === 1 && path === null,
 		exposes: shadowOnly(r?.exposes),
 		runsCode: shadowOnly(r?.runsCode),
 		rows: r?.sent.rows ? { block: count("block"), ask: count("ask"), allow: count("allow") } : null,
 		outside: r?.sent.outside ? r.outside.length : null,
 		off: r?.sent.off ? r.off.length : null,
-		path: null,
+		path,
 		offIgnored: read.status === "ok" ? read.offIgnored : ([] as string[]),
 		vars: {
 			CREW_HOME: { set: !!env.CREW_HOME },
@@ -195,7 +197,7 @@ export function gateMarkerFailed(message: string) {
 type Blocked = { block: true; reason: string } | undefined;
 
 /** One bash or powershell call: the sandbox check, the order function, and Jev for what the rules leave to it. */
-async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: Record<string, unknown> }, ctx: ExtensionContext, role: string | undefined): Promise<{ result: Blocked; decision: "allow" | "refuse" | "judge-allow" | "judge-ask"; rule: string; jev?: number | "unavailable"; exposes?: number | null; runsCode?: boolean }> {
+async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: Record<string, unknown> }, ctx: ExtensionContext, role: string | undefined): Promise<{ result: Blocked; decision: "allow" | "refuse" | "judge-allow" | "judge-ask"; rule: string; jev?: number | "unavailable"; exposes?: number | null; runsCode?: boolean; parts?: string[] }> {
 	const tool = event.toolName as "bash" | "powershell";
 	if (process.env.CREW_SANDBOX) {
 		// powershell: sandbox-bash registers none, so any powershell tool runs on the host.
@@ -213,7 +215,7 @@ async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: R
 		// Pi's shell settings decide too, a project file only to be stricter (#75); bash's `*` matches no dotfile (#66).
 		skipsDotfiles: (command) => piShells(ctx.cwd).every((shell) => bashSkipsDotfiles(command, shell)),
 	});
-	if (v.verdict === "allow") return { result: undefined, decision: "allow", rule: v.rule };
+	if (v.verdict === "allow") return { result: undefined, decision: "allow", rule: v.rule, ...(v.parts ? { parts: v.parts } : {}) };
 	if (v.verdict === "refuse") return { result: await refuse(ctx, v), decision: "refuse", rule: v.rule };
 	const command = String(event.input.command ?? "");
 	// Shadow fields (ADR 0008, phase 2b): logged, never acted on.
@@ -238,7 +240,7 @@ export default function (pi: ExtensionAPI) {
 		const role = process.env.CREW_ROLE;
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const call = await commandCall(pi, event, ctx, role);
-			if (role) appendGateLog(process.env.CREW_GATE_LOG, () => gateLogLine(event.toolCallId, event.toolName, event.input, { decision: call.decision, rule: call.rule, reason: call.result?.reason, jev: call.jev, exposes: call.exposes, runsCode: call.runsCode }));
+			if (role) appendGateLog(process.env.CREW_GATE_LOG, () => gateLogLine(event.toolCallId, event.toolName, event.input, { decision: call.decision, rule: call.rule, reason: call.result?.reason, jev: call.jev, exposes: call.exposes, runsCode: call.runsCode, parts: call.parts }));
 			return call.result;
 		}
 		// Any tool, not only bash: a read of the panel token is enough to approve or merge through the panel.

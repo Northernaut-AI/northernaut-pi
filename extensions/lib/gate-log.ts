@@ -9,13 +9,13 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, writeSync } from 
 /** The file stops growing here: a line that would pass it is not written. */
 export const GATE_LOG_MAX_BYTES = 1024 * 1024;
 
-/** The shape of crew's Claude Code `GateLogLine` (`decision` widened), plus `rule` and `parts` (null until phase 3 splits a command). */
+/** The shape of crew's Claude Code `GateLogLine` (`decision` widened), plus `rule` and `parts` (null unless a compound command was allowed part by part: each part's rule, in order). */
 export interface GateLogLine {
 	tool_use_id: string;
 	tool: string;
 	decision: "allow" | "refuse" | "judge-allow" | "judge-ask";
 	rule: string;
-	parts: null;
+	parts: string[] | null;
 	reason?: string;
 	/** The command trimmed and cut to 120 characters; `tooLong`: longer than the 2000 a person may grant. */
 	command: string;
@@ -49,10 +49,10 @@ function cutKeepingRule(reason: string, rule: string): string {
 	return reason.endsWith(suffix) ? reason.slice(0, -suffix.length).slice(0, 300) + suffix : reason.slice(0, 300);
 }
 
-export function gateLogLine(id: string, tool: string, input: Record<string, unknown>, r: { decision: GateLogLine["decision"]; rule: string; reason?: string; jev?: number | "unavailable"; exposes?: number | null; runsCode?: boolean }): GateLogLine {
+export function gateLogLine(id: string, tool: string, input: Record<string, unknown>, r: { decision: GateLogLine["decision"]; rule: string; reason?: string; jev?: number | "unavailable"; exposes?: number | null; runsCode?: boolean; parts?: string[] }): GateLogLine {
 	const command = String(input.command ?? "").trim();
 	return {
-		tool_use_id: id, tool, decision: r.decision, rule: r.rule, parts: null,
+		tool_use_id: id, tool, decision: r.decision, rule: r.rule, parts: r.parts ?? null,
 		...(r.reason !== undefined ? { reason: cutKeepingRule(r.reason, r.rule) } : {}),
 		command: command.slice(0, 120), tooLong: command.length > 2000,
 		...(r.jev !== undefined ? { jev: r.jev } : {}), ...(r.exposes !== undefined ? { exposes: r.exposes } : {}), ...(r.runsCode ? { runsCode: true as const } : {}), input: inputDigest(input),
