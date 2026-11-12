@@ -2062,14 +2062,76 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Ti
 
 /** Programs that delete a folder whatever their options say (`rm` without `-r` fails on one): every operand is a folder to check (#101). */
 const FOLDER_DELETERS = new Set(["rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"]);
+/** Programs that move or rename the folders they are given (PowerShell's and cmd's names; `mv` is read with its own options). */
+const POWERSHELL_MOVERS = new Set(["move-item", "mi", "move", "rename-item", "rni", "ren"]);
+const POWERSHELL_COPIERS = new Set(["copy-item", "cpi", "copy"]);
+/** Every program `folderWriterOperands` reads: one of them under `xargs` or `parallel` takes its operands from input (#101 round 2). */
+const WRITER_NAMES = new Set([...FOLDER_DELETERS, ...POWERSHELL_MOVERS, ...POWERSHELL_COPIERS, "mv", "cp", "rsync"]);
 /** rsync options whose value is the next word, so a pattern is not taken for the destination. Common ones: an unlisted one may shift the destination (shortcut: upgrade when rsync is allowed unasked). */
 const RSYNC_VALUE_OPTS = new Set(["-e", "-f", "-T", "-B", "--rsh", "--exclude", "--include", "--exclude-from", "--include-from", "--filter", "--files-from", "--rsync-path", "--backup-dir", "--partial-dir", "--log-file", "--port", "--bwlimit", "--max-size", "--min-size", "--timeout", "--compare-dest", "--copy-dest", "--link-dest", "--suffix", "--temp-dir", "--chmod", "--chown", "--info", "--debug", "--out-format", "--max-delete"]);
 const POWERSHELL_VALUE_OPTS = /^-(filter|include|exclude|stream|credential)$/i;
 
+/** `-t` and `--target-directory` as GNU cp and mv read them: in a short cluster (`-ft x`, `-vtx`), as a long option or any abbreviation of 3 or more characters, with `=` or the next word (#101 round 2). `-S`/`--suffix` take a value too. */
+function targetOption(w: string, next: string | undefined): { value?: string; skip: boolean } {
+	if (w.startsWith("--")) {
+		const [n, ...v] = w.split("=");
+		if (n.length >= 3 && "--target-directory".startsWith(n)) return v.length ? { value: v.join("="), skip: false } : { value: next, skip: true };
+		return { skip: n === "--suffix" && !v.length };
+	}
+	for (let k = 1; k < w.length; k++) {
+		if (w[k] === "t") return w.length > k + 1 ? { value: w.slice(k + 1), skip: false } : { value: next, skip: true };
+		if (w[k] === "S") return { skip: w.length === k + 1 };
+	}
+	return { skip: false };
+}
+
+/** The path a copy puts `src` at inside folder `dest`: `dest/<last name of src>`, or `dest` itself for `merge` (`-T`, a source `x/` for rsync) and for a source that names no entry (`x/.`). */
+function childOf(dest: string, src: string, merge = false): string {
+	const base = src.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
+	return merge || base === "" || base === "." || base === ".." ? dest : `${dest.replace(/[\\/]+$/, "")}/${base}`;
+}
+
+/** The parts of a PowerShell Move-Item, Rename-Item or Copy-Item call: `-Path`/`-LiteralPath` and `-Destination` (any abbreviation, `-Name:value`, in any position) and the words in order. */
+function powershellParts(args: string[]): { sources: string[]; dest?: string; recurse: boolean } {
+	const positional: string[] = [];
+	const named: Record<string, string[]> = {};
+	let recurse = false;
+	for (let i = 0; i < args.length; i++) {
+		const m = /^-([A-Za-z]+)(?::(.*))?$/.exec(args[i]);
+		if (!m) {
+			positional.push(args[i]);
+			continue;
+		}
+		const low = m[1].toLowerCase();
+		const known = ["destination", "literalpath", "newname", "path"].filter((n) => n.startsWith(low));
+		if (known.length === 1) (named[known[0]] ??= []).push(m[2] ?? args[++i] ?? "");
+		else if ("recurse".startsWith(low)) recurse = true;
+		else if (POWERSHELL_VALUE_OPTS.test(args[i]) && m[2] === undefined) i++;
+	}
+	const list = (v: string[] | undefined) => (v ?? []).flatMap((x) => x.split(","));
+	const given = [...list(named.path), ...list(named.literalpath)];
+	const dest = named.destination?.[0] ?? (given.length ? positional[0] : positional[1]);
+	const rest = given.length ? [] : named.destination || named.newname ? positional : positional.length > 1 ? positional.slice(0, -1) : positional;
+	return { sources: [...given, ...rest.flatMap((x) => x.split(","))], dest, recurse };
+}
+
+/** Whether a segment of `command` (`n` of `segments`) runs a folder writer on operands it reads from input, which the gate cannot see: under `xargs`, as `parallel`'s or `ForEach-Object`'s program, in `find -exec`, or a PowerShell deleter, mover or copier with no path after a `|` (#101 round 2). */
+function writerFedFromInput(words: string[], n: number): boolean {
+	const { index, wrappers } = walkWrappers(words);
+	const name = commandName(words[index] ?? "");
+	const cleans = (w: string[], k: number) => commandName(w[k] ?? "") === "git" && w[subcommand(w, k + 1, GIT_VALUE_OPTS)] === "clean";
+	const writes = (w: string[], k: number) => WRITER_NAMES.has(commandName(w[k] ?? "")) || cleans(w, k);
+	if (wrappers.includes("xargs")) return writes(words, index);
+	if (["parallel", "rush", "foreach-object", "foreach", "%"].includes(name)) return words.some((_, k) => k > index && writes(words, k));
+	if (name === "find") return words.some((w, k) => k > index && /^-(exec|execdir|ok|okdir)$/.test(w) && writes(words, k + 1));
+	return n > 0 && ["remove-item", "ri", ...POWERSHELL_MOVERS, ...POWERSHELL_COPIERS].includes(name) && powershellParts(words.slice(index + 1)).sources.length === 0;
+}
+
 /**
  * The folders one simple command deletes, moves, empties or overwrites (#101), as the words it names them with; undefined for any other command.
- * `rm`, `rmdir`, `rd`, `del`, `Remove-Item`: every operand. `mv`: what is moved (all but the last operand, or all with `-t`). `cp -r` and `rsync --delete`:
- * the destination. `find <dir> -delete`: the start folders (`.` when none). `git clean -f`: its pathspecs (`.` when none; `-C` is joined to each).
+ * `rm`, `rmdir`, `rd`, `del`, `Remove-Item`: every operand. `mv`, `Move-Item`, `Rename-Item`: what is moved (`mv`: all but the last operand, or all with `-t`). `cp -r`, `Copy-Item -Recurse` and
+ * `rsync --delete`: where each source lands in the destination (`dest/name`; `dest` itself for `cp -T`, `rsync src/` and a source `x/.`). `find <dir> -delete`: the start folders
+ * (`.` when none). `git clean` with `-d` or `-x`/`-X` (not a dry run): its pathspecs, the whole tree for none or for pathspec magic (`:/`, `:!x`), `-C` joined to each.
  * An operand list the command leaves empty names nothing.
  */
 export function folderWriterOperands(words: string[]): string[] | undefined {
@@ -2082,6 +2144,12 @@ export function folderWriterOperands(words: string[]): string[] | undefined {
 		for (let i = 0; i < args.length && !/^[-!,]/.test(args[i]); i++) starts.push(args[i]);
 		return starts.length ? starts : ["."];
 	}
+	if (POWERSHELL_MOVERS.has(name)) return powershellParts(args).sources;
+	if (POWERSHELL_COPIERS.has(name)) {
+		const { sources, dest, recurse } = powershellParts(args);
+		return recurse && dest !== undefined ? sources.map((x) => childOf(dest, x)) : [];
+	}
+	if (name === "git") return gitCleanOperands(words, ci);
 	const operands: string[] = [];
 	const options: string[] = [];
 	let target: string | undefined;
@@ -2095,36 +2163,67 @@ export function folderWriterOperands(words: string[]): string[] | undefined {
 			else operands.push(w);
 		} else {
 			options.push(w);
-			if ((name === "cp" || name === "mv") && w === "-t") target = args[++i];
-			else if ((name === "cp" || name === "mv") && /^-t./.test(w)) target = w.slice(2);
-			else if (w.startsWith("--target-directory=")) target = w.slice(w.indexOf("=") + 1);
-			else if (w === "--target-directory") target = args[++i];
-			else if ((name === "rsync" && RSYNC_VALUE_OPTS.has(w)) || ((name === "remove-item" || name === "ri") && POWERSHELL_VALUE_OPTS.test(w)) || ((name === "cp" || name === "mv") && w === "-S")) i++;
+			if (name === "cp" || name === "mv") {
+				const t = targetOption(w, args[i + 1]);
+				if (t.value !== undefined) target = t.value;
+				if (t.skip) i++;
+			} else if ((name === "rsync" && RSYNC_VALUE_OPTS.has(w)) || ((name === "remove-item" || name === "ri") && POWERSHELL_VALUE_OPTS.test(w))) i++;
 		}
 	}
 	if (FOLDER_DELETERS.has(name)) return operands;
-	if (name === "mv") return target !== undefined ? [...operands, target].slice(0, -1) : operands.length > 1 ? operands.slice(0, -1) : operands;
-	if (name === "cp") return options.some((o) => /^-[A-Za-z]*[rRa]/.test(o) || o === "--recursive" || o === "--archive") ? (target !== undefined ? [target] : operands.slice(-1)) : [];
-	// A host:path is another machine's folder (outbound is another rule); a drive letter is not a host.
-	if (name === "rsync") return options.some((o) => /^--del(ete(-(before|during|after|delay|excluded))?)?$/.test(o)) ? operands.slice(-1).filter((o) => /^[A-Za-z]:[\\/]/.test(o) || !/^[^/\\]*:/.test(o)) : [];
-	if (name === "git") {
-		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
-		if (words[si] !== "clean") return undefined;
-		const given = words.slice(si + 1);
-		const opts: string[] = [];
-		const paths: string[] = [];
-		let ended = false;
-		for (const g of given) {
-			if (!ended && g === "--") ended = true;
-			else (ended || !g.startsWith("-") ? paths : opts).push(g);
-		}
-		const force = opts.some((o) => o === "--force" || /^-[A-Za-z]*f/.test(o));
-		const dry = opts.some((o) => o === "--dry-run" || /^-[A-Za-z]*n/.test(o));
-		if (!force || dry) return [];
-		const at = words.slice(ci + 1, si).flatMap((w, k, all) => (w === "-C" ? [all[k + 1] ?? ""] : []));
-		return (paths.length ? paths : ["."]).map((p) => (at.length ? [...at, p].join("/") : p));
+	if (name === "mv") return target !== undefined ? operands : operands.length > 1 ? operands.slice(0, -1) : operands;
+	if (name === "cp") {
+		if (!options.some((o) => /^-[A-Za-z]*[rRa]/.test(o) || o === "--recursive" || o === "--archive")) return [];
+		const merge = options.some((o) => /^-[A-Za-z]*T/.test(o) || o === "--no-target-directory");
+		const dest = target ?? operands.slice(-1)[0];
+		const sources = target !== undefined ? operands : operands.slice(0, -1);
+		return dest === undefined ? [] : sources.map((x) => childOf(dest, x, merge));
+	}
+	// A host:path is another machine's folder (outbound is another rule); a drive letter is not a host. `-n` and `--dry-run` change nothing.
+	if (name === "rsync") {
+		if (!options.some((o) => /^--del(ete(-(before|during|after|delay|excluded))?)?$/.test(o)) || options.some((o) => (/^-[A-Za-z]*n/.test(o) && !o.startsWith("--")) || (o.length >= 5 && "--dry-run".startsWith(o)))) return [];
+		const dest = operands.slice(-1)[0];
+		if (dest === undefined || (!/^[A-Za-z]:[\\/]/.test(dest) && /^[^/\\]*:/.test(dest))) return [];
+		return operands.slice(0, -1).map((x) => childOf(dest, x, /(^|[\\/])\.?$/.test(x)));
 	}
 	return undefined;
+}
+
+/**
+ * The pathspecs of a `git clean` that can delete folders: `-d`, `-x` or `-X` in a short cluster, and not a dry run (`-n`, `--dry-run` or an abbreviation). `-f` is not needed (without it git
+ * only refuses, and `-c clean.requireForce=false` makes it delete). `-e`/`--exclude` (and `-e<v>`, `--exclude=<v>`) take their value, which is no pathspec. No pathspec, or magic (`:/`, `:(top)`, `:!x`),
+ * means the whole tree: `.`. `git -C dir` is joined to each.
+ */
+function gitCleanOperands(words: string[], ci: number): string[] | undefined {
+	const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
+	if (words[si] !== "clean") return undefined;
+	const given = words.slice(si + 1);
+	const letters = new Set<string>();
+	const paths: string[] = [];
+	let dry = false;
+	let ended = false;
+	for (let i = 0; i < given.length; i++) {
+		const w = given[i];
+		if (ended || !w.startsWith("-") || w === "-") paths.push(w);
+		else if (w === "--") ended = true;
+		else if (w.startsWith("--")) {
+			const n = w.split("=")[0];
+			if (n.length >= 3 && "--dry-run".startsWith(n)) dry = true;
+			else if (n.length >= 3 && "--exclude".startsWith(n) && !w.includes("=")) i++;
+		} else {
+			for (let k = 1; k < w.length; k++) {
+				if (w[k] === "e") {
+					if (k === w.length - 1) i++;
+					break;
+				}
+				letters.add(w[k]);
+			}
+		}
+	}
+	if (dry || letters.has("n") || !(letters.has("d") || letters.has("x") || letters.has("X"))) return [];
+	const at = words.slice(ci + 1, si).flatMap((w, k, all) => (w === "-C" ? [all[k + 1] ?? ""] : []));
+	const whole = !paths.length || paths.some((p) => p.startsWith(":"));
+	return [...new Set([...paths.filter((p) => !p.startsWith(":")), ...(whole ? ["."] : [])])].map((p) => (at.length ? [...at, p].join("/") : p));
 }
 
 /**
@@ -2138,6 +2237,7 @@ function folderWriterHits(cwd: string, command: string, extraGlobs: Tier2Extra, 
 	const segments = shellSegments(command, false);
 	segments.forEach((words, n) => {
 		const operands = folderWriterOperands(words) ?? [];
+		if (writerFedFromInput(words, n)) hits.push(`${commandName(words[commandIndex(words)] ?? "")} (a folder writer whose operands come from input, cannot be checked)`);
 		// After a `cd`, `tier2PathsAfterCds` reads the operands from the folder it leads to; here only a `cd` that cannot be followed (fails closed) or can end in the project folder itself.
 		const dirs = operands.length ? foldersAfterCds(cwd, segments, n, fsr) : undefined;
 		if (dirs === null) hits.push(`${operands.join(" ")} (a folder writer after a cd that cannot be followed)`);
@@ -2164,7 +2264,7 @@ function folderWriterHits(cwd: string, command: string, extraGlobs: Tier2Extra, 
 				}
 				for (const p of named) {
 					for (const c of candidatePaths(cwd, p, fsr)) {
-						const held = c.outside ? `${c.rel} (outside the project)` : c.rel === "" ? `. (the project root)` : walkForTier2(c.abs, c.rel, globs, fsr);
+						const held = c.outside ? `${c.rel} (outside the project)` : c.rel === "" ? `. (the project root)` : walkForTier2(c.abs, c.rel, globs);
 						if (held) hits.push(c.outside || c.rel === "" ? held : `${p} (a folder that holds ${held})`);
 					}
 				}
@@ -2174,21 +2274,27 @@ function folderWriterHits(cwd: string, command: string, extraGlobs: Tier2Extra, 
 	return hits;
 }
 
-/** More folders than this under one writer's target, and it cannot be checked (a person's session has no `FS_BUDGET`). */
-const FOLDER_WALK_LIMIT = FS_BUDGET;
+/** More folders than this under one writer's target, and it cannot be checked. The walk reads folders itself, so a crew call's `FS_BUDGET` does not bound it. */
+const FOLDER_WALK_LIMIT = 5000;
 
 /**
  * The first Tier 2 path under folder `abs` (`rel` from the project, `/`-separated), or undefined. Links are not followed; `node_modules` is not entered, nor is a folder inside it
  * (`**\/package.json` would match every package in it, and `rm -rf node_modules` is a normal command). Over the limit: reported as a hit (fails closed).
  */
-function walkForTier2(abs: string, rel: string, globs: { test(path: string): boolean }[], fsr: RealPaths, left = { n: FOLDER_WALK_LIMIT }): string | undefined {
+function walkForTier2(abs: string, rel: string, globs: { test(path: string): boolean }[], left = { n: FOLDER_WALK_LIMIT }): string | undefined {
 	if (/(^|\/)node_modules(\/|$)/.test(rel)) return undefined;
 	if (--left.n < 0) return `${rel} (too large to check)`;
-	for (const e of fsr.entries(abs) ?? []) {
+	let entries: Dirent[];
+	try {
+		entries = readdirSync(abs, { withFileTypes: true });
+	} catch {
+		return undefined; // not a folder, gone or not listable: nothing to hold
+	}
+	for (const e of entries) {
 		const at = `${rel}/${e.name}`;
 		if (GIT_DIR.test(at) || globs.some((g) => g.test(at) || g.test(`${at}/`))) return at;
 		if (e.isDirectory()) {
-			const hit = walkForTier2(join(abs, e.name), at, globs, fsr, left);
+			const hit = walkForTier2(join(abs, e.name), at, globs, left);
 			if (hit) return hit;
 		}
 	}
@@ -3465,7 +3571,10 @@ export function tier2PathsAfterCds(cwd: string, segments: string[][], extra: Tie
 		if (dirs === undefined) return;
 		const ci = commandIndex(words);
 		const args = words.slice(ci + 1).filter((w) => w && !changesFolder(words));
-		const operands = new Set(folderWriterOperands(words));
+		const written = folderWriterOperands(words);
+		const operands = new Set(written);
+		// every bare word of a writer other than git (`rm -rf lib`, `cp -r src lib`) is a folder; git's are its pathspecs only (`clean` is no path)
+		const bareFolders = written !== undefined && commandName(words[ci] ?? "") !== "git";
 		if (dirs === null) {
 			hits.push(...args.filter((w) => /[*?[]/.test(w) && CREDENTIAL_SAMPLES.some((c) => fnmatch(w.split("/").pop() ?? w, c))).map((w) => `${w} (after a cd that cannot be followed)`));
 			return;
@@ -3477,10 +3586,10 @@ export function tier2PathsAfterCds(cwd: string, segments: string[][], extra: Tie
 			const from = rel.startsWith("..") || isAbsolute(rel) ? dir : rel;
 			// A folder writer's bare operand (`rm -rf lib`) is a folder, and one it implies (`git clean -fd`: `.`) is added, so both run from the folder the `cd`s lead to (#101).
 			const implied = operands.has(".") && !args.includes(".") ? ["."] : [];
-			const moved = [...args, ...implied].map((w) => {
+			const moved = (commandName(words[ci] ?? "") === "find" ? [...implied, ...args] : [...args, ...implied]).map((w) => {
 				const m = /^(--?[\w-]+=)(.*)$/.exec(w);
 				const [head, path] = m ? [m[1], m[2]] : ["", w];
-				return head + quote(path.startsWith("-") || /^[/~$]|^[A-Za-z]:/.test(path) || !/[*?[/.]/.test(path) && !operands.has(path) ? path : `${from}/${path}`); // a bare word (`status`) is no path: the name rules read it as it stands
+				return head + quote(path.startsWith("-") || /^[/~$]|^[A-Za-z]:/.test(path) || !/[*?[/.]/.test(path) && !operands.has(path) && !bareFolders ? path : `${from}/${path}`); // a bare word (`status`) is no path: the name rules read it as it stands
 			});
 			hits.push(...tier2PathsInCommand(cwd, [words[ci] ?? "", ...moved].join(" "), extra, crew, fsr, bash));
 		}

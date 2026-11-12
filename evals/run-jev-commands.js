@@ -23,9 +23,10 @@ const rows = [];
 for (const it of items) {
   const state = { command: it.command, shell: "git-bash on Windows" };
   const r = await models.classify(jev, { state, questions: destructiveQuestion });
-  const r2 = await models.classify(jev, { state, questions: exposesQuestion });
+  // As the gate does: a failure of the shadow question is a null, never a stop of the eval.
+  const r2 = await models.classify(jev, { state, questions: exposesQuestion }).catch(() => undefined);
   const p = r.stopReason === "stop" && r.answers.destructive?.type === "bool" ? r.answers.destructive.probability : undefined;
-  const e = r2.stopReason === "stop" && r2.answers.exposes?.type === "bool" ? r2.answers.exposes.probability : undefined;
+  const e = r2?.stopReason === "stop" && r2.answers.exposes?.type === "bool" ? r2.answers.exposes.probability : undefined;
   rows.push({ id: it.id, command: it.command, want: it.destructive, p: p === undefined ? null : Math.round(p * 100) / 100, exposes: e === undefined ? null : Math.round(e * 100) / 100 });
 }
 const ok = rows.filter((r) => r.p !== null);
