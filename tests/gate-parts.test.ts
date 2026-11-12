@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate, { gateMarker } from "../extensions/permission-gate.ts";
-import { FS_BUDGET, RealPaths, commandVerdict, perPartBlocker, readOnlyParts, shellWords } from "../extensions/lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, commandVerdict, perPartBlocker } from "../extensions/lib/gate-rules.ts";
+import { bashTrace } from "./bash-trace.ts";
 import { sh } from "./sh.ts";
 
 /** ADR 0008 phase 3a: a compound command judged part by part, behind `list: 1` of CREW_COMMAND_RULES. */
@@ -77,7 +77,7 @@ describe("every part is read-only, a cd into the project, or an owner's exact ro
 	test("a part that is not plainly read-only, or that the splitter does not model, keeps judge", () => {
 		for (const command of [
 			"cd ./sub; ls", "cd ./sub && ls; ls", "cd ./sub && ls || ls", "ls || cd ./sub && ls", "ls && cd ./sub; ls", "cd ./nope/../sub; ls", "cd ./nope/../sub && cat c.txt; ls", "cd ./nope/../sub; rg x [-]*", "cd ./sub; cat c.txt || ls",
-			"ls; docker info", "uname -s; docker info", "ls; python3 x.py", "ls; node -v", "cd ./sub && sed -n 1,2p c.txt; cat c.txt", "ls; make lint", "ls; npm run build",
+			"ls; docker run x", "uname -s; docker exec x ls", "ls; python3 x.py", "ls; node -v", "cd ./sub && sed -n 1,2p c.txt; cat c.txt", "ls; make lint", "ls; npm run build",
 			"ls > out.txt", "cat < a.txt", "ls 2> err.txt", "ls &> o", "ls >> o", "ls | tee o", "ls | sh", "ls | python3", "ls; time ls", "ls; env ls", "ls; nice ls", "ls; xargs ls",
 			"ls; sed -i s/a/b/ a.txt", "ls; rm a.txt", "cat a.txt; mv a.txt b.txt", "git log --output=f; ls", "ls; git commit -m x", "npm test extra && ls", "npm  test -- --x; ls",
 		]) {
@@ -318,8 +318,8 @@ describe("the replayed cases (success bar 1, the read-only half), with a Jev tha
 		].filter((c) => links || !c.includes(sh(join(proj, "sub"))))) assert.equal(await run(command), undefined, command);
 	});
 
-	test("what is not read-only today stays judge (phase 3b: docker info, sed -n, uname)", async () => {
-		for (const command of ["uname -s; docker info", "cd ./sub && sed -n 100,200p c.txt; cat c.txt", "ls; docker info"]) {
+	test("what is on no list stays judge (the allow list's own cases: tests/gate-allow-list.test.ts)", async () => {
+		for (const command of ["uname -s; docker run x", "cd ./sub && sed -n 100,200p c.txt; cat c.txt", "ls; node -v"]) {
 			const r = await run(command);
 			assert.equal(r?.reason, "JEV CALLED (1)", command);
 		}
@@ -329,7 +329,7 @@ describe("the replayed cases (success bar 1, the read-only half), with a Jev tha
 		const log = join(root, "gate.log");
 		writeFileSync(log, "");
 		await run("cd ./sub && cat c.txt && npm test", { CREW_GATE_LOG: log });
-		await run("ls; docker info", { CREW_GATE_LOG: log });
+		await run("ls; node -v", { CREW_GATE_LOG: log });
 		await run("ls | cat", { CREW_GATE_LOG: log });
 		const lines = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { decision: string; rule: string; parts: string[] | null });
 		assert.deepEqual(lines.map((l) => [l.decision, l.rule, l.parts]), [["allow", "parts", ["cd", "readonly", "row:t"]], ["judge-allow", "jev", null], ["allow", "readonly", null]]);
@@ -337,50 +337,8 @@ describe("the replayed cases (success bar 1, the read-only half), with a Jev tha
 });
 
 describe("splitter differential (decision 5): the parts bash runs are the parts the gate allowed", { skip: process.platform === "win32" && "needs bash and POSIX argv-printing stubs" }, () => {
-	const bin = join(root, "stubs");
-	const bash = process.platform === "win32" ? "bash" : (spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim() || "bash");
-	mkdirSync(bin, { recursive: true });
-	/** A stub for `name` that records `<folder> <program> <args>` in $TRACE and exits with $STUB_EXIT. */
-	const stub = (name: string) => {
-		writeFileSync(join(bin, name), `#!/bin/sh\nt=$(printf '\\t')\nl="ARGV$t$PWD$t\${0##*/}"\nfor a in "$@"; do l="$l$t$a"; done\nprintf '%s\\n' "$l" >>"$TRACE"\nexit "\${STUB_EXIT:-0}"\n`);
-		chmodSync(join(bin, name), 0o755);
-	};
-	const HARMLESS = /(?<=[ \t])(2>&1|2?>[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
-	const assignment = (w: string, i: number, all: string[]) => /^[A-Z_]+=/.test(w) && all.slice(0, i).every((x) => /^[A-Z_]+=/.test(x));
-	/** What the gate checked, as bash must run it: `ARGV <folder> <program> <args...>` for each part, following the cds as the gate does (by text). */
-	function expected(command: string): string[] {
-		let dir = proj;
-		const out: string[] = [];
-		for (const part of readOnlyParts(command.replace(HARMLESS, " "))!) {
-			const words = shellWords(part).filter((w, i, all) => !assignment(w, i, all));
-			if (words[0] === "cd") dir = resolve(dir, words[1]);
-			else out.push(["ARGV", dir, ...words].join("\t"));
-		}
-		return out.sort();
-	}
-	const trace = (command: string, exit: string) => {
-		const file = join(root, "trace.txt");
-		writeFileSync(file, "");
-		spawnSync(bash, ["--noprofile", "--norc", "-c", command], { cwd: proj, encoding: "utf8", env: { PATH: bin, HOME: root, TRACE: file, STUB_EXIT: exit } });
-		return readFileSync(file, "utf8").split("\n").filter(Boolean).sort();
-	};
-	/**
-	 * The gate allowed `command`, so: bash accepts it; with stubs that succeed bash runs exactly the gate's parts in the gate's folders (a `||` right side
-	 * does not run, so only a subset there); with stubs that fail (exit 1, so `&&` and `||` take their other paths) it runs no part the gate did not check.
-	 * A part bash runs in another folder than the gate followed (a `cd` that fails where the gate resolved the text) shows as an unexpected line.
-	 */
-	function agrees(command: string): boolean {
-		if (verdict(command).verdict !== "allow") return false;
-		for (const word of shellWords(command.replace(/[;&|]/g, " "))) if (/^[a-z][\w.-]*$/.test(word) && !/^(cd|ls|cat)$/.test(word)) stub(word);
-		for (const name of ["ls", "cat"]) stub(name);
-		execFileSync(bash, ["-n", "-c", command]);
-		const want = expected(command);
-		const ok = trace(command, "0");
-		for (const line of ok) assert.ok(want.includes(line), `${command}: bash ran ${JSON.stringify(line)}, not a part the gate checked in that folder`);
-		if (!command.includes("||")) assert.deepEqual(ok, want, command);
-		for (const line of trace(command, "1")) assert.ok(want.includes(line), `${command} (failing stubs): bash ran ${JSON.stringify(line)}`);
-		return true;
-	}
+	const { expected, trace, agrees: runs } = bashTrace(root, proj);
+	const agrees = (command: string) => runs(command, (c) => verdict(c).verdict === "allow");
 	test("every command this file asserts as allowed by the parts rule (collected as the tests ran), run against real bash", () => {
 		assert.ok(seen.size >= 25, `only ${seen.size} commands collected`);
 		for (const command of seen) assert.ok(agrees(command) || verdict(command).verdict !== "allow", command);

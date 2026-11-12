@@ -380,7 +380,7 @@ describe("shadow fields (exposes, runsCode) never change a verdict", () => {
 		const base = [row("tf", "terraform apply", "block"), row("k", "make test", "allow")];
 		for (const c of commands) {
 			const plain = strip(c, rules({ rows: base }));
-			for (const extra of [{ exposes: "shadow" }, { exposes: 1 }, { runsCode: "shadow" }, { runsCode: 1 }, { exposes: 1, runsCode: 1, list: 1, run: 1 }, { exposes: 0, runsCode: 0 }]) assert.deepEqual(strip(c, rules({ rows: base, ...extra })), plain, `${c} ${JSON.stringify(extra)}`);
+			for (const extra of [{ exposes: "shadow" }, { exposes: 1 }, { runsCode: "shadow" }, { runsCode: 1 }, { exposes: 1, runsCode: 1, run: 1 }, { exposes: 0, runsCode: 0 }]) assert.deepEqual(strip(c, rules({ rows: base, ...extra })), plain, `${c} ${JSON.stringify(extra)}`);
 		}
 	});
 	test("runsCode is flagged only on a judged command of a host step with run 0, for shadow and 1", () => {
@@ -533,10 +533,10 @@ describe("the gate: the shadow exposes question and the log line", () => {
 });
 
 describe("the gate marker echoes what crew sent", () => {
-	test("schema 3; ok: rows by do, outside, off, exposes, runsCode, list, run, offIgnored", () => {
-		assert.equal(GATE_RULES_SCHEMA, 3);
+	test("schema 4; ok: rows by do, outside, off, exposes, runsCode, list, run, offIgnored", () => {
+		assert.equal(GATE_RULES_SCHEMA, 4);
 		const m = gateMarker({ CREW_COMMAND_RULES: rules({ list: 1, run: 0, exposes: "shadow", runsCode: 1, rows: [row("a", "x", "block"), row("b", "y", "block"), row("c", "z", "ask"), row("d", "w", "allow")], off: ["danger:rm-rf", "danger:sudo", "zzz"], outside: [{ id: "o", path: "/Applications", do: "allow" }] }), ...baseEnv, PATH: process.platform === "win32" ? "C:\\Windows" : "/usr/bin" });
-		assert.deepEqual([m.schema, m.rules, m.why, m.list, m.run, m.listLive, m.exposes, m.runsCode, m.rows, m.outside, m.off, m.offIgnored, m.path], [3, "ok", null, 1, 0, true, "shadow", "shadow-only", { block: 2, ask: 1, allow: 1 }, 1, 1, ["danger:sudo", "zzz"], null]);
+		assert.deepEqual([m.schema, m.rules, m.why, m.list, m.run, m.listLive, m.exposes, m.runsCode, m.rows, m.outside, m.off, m.offIgnored, m.path], [4, "ok", null, 1, 0, true, "shadow", "shadow-only", { block: 2, ask: 1, allow: 1 }, 1, 1, ["danger:sudo", "zzz"], null]);
 		const n = gateMarker({ CREW_COMMAND_RULES: rules({ exposes: 1 }), ...baseEnv });
 		assert.deepEqual([n.exposes, n.runsCode, n.list, n.run, n.rows, n.outside, n.off], ["shadow-only", null, null, null, null, null, null], "not sent is null, so crew can tell it from a 0 sent");
 		const z = gateMarker({ CREW_COMMAND_RULES: rules({ rows: [], off: [], outside: [] }), ...baseEnv });

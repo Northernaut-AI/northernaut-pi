@@ -54,7 +54,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GATE_MARKER, markOncePerSession, sandboxVerdict } from "./lib/markers.ts";
 import { piShells } from "./lib/pi-shell.ts";
-import { FS_BUDGET, GATE_RULES_SCHEMA, RealPaths, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, deadOutsideRows, isTier2Path, parseAllowedCommands, perPartBlocker, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, GATE_RULES_SCHEMA, LIST_CLASSES, RealPaths, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, deadOutsideRows, isTier2Path, parseAllowedCommands, perPartBlocker, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
 import { appendGateLog, gateLogLine, logRating } from "./lib/gate-log.ts";
 
 const JEV_THRESHOLD = 0.3;
@@ -153,7 +153,7 @@ const shadowOnly = (v: 0 | 1 | "shadow" | undefined) => (v === undefined ? null 
 /**
  * The `northernaut.gate` marker (ADR 0008 decision 6 item 4). `rules`: `ok`, `unreadable` (`why` says what; nothing but a read-only command runs) or `absent`.
  * With `ok`, the echo of what crew sent and the gate read: `rows` by `do`, `outside` and `off` (accepted) counts, `list`, `run`, `exposes`, `runsCode` (null when not sent),
- * `offIgnored` (unknown or locked `off` ids; `off` plus its length is the count crew sent, duplicates included) and `rowsIgnored` (the ids of outside rows that are dead at the gate: an allow row that resolves into a protected folder; `outside` does not count them). `listLive` is true only when `list` is 1 and part-by-part allowing is really active (phase 3a: a compound command whose parts are all read-only or an owner's exact row); `path` then names why it is off
+ * `offIgnored` (unknown or locked `off` ids; `off` plus its length is the count crew sent, duplicates included) and `rowsIgnored` (the ids of outside rows that are dead at the gate: an allow row that resolves into a protected folder; `outside` does not count them). `listLive` is true only when `list` is 1 and part-by-part allowing is really active (a command whose parts are all read-only, a `cd` into the project, an owner's exact row or an allow-list entry), and `listClasses` then names the allow-list classes that apply (`["R", "T"]`; empty when it is off); `path` names why it is off
  * (`PATH` with an empty, relative or project-internal entry, `CDPATH` set, or `BASH_ENV`, `SHELLOPTS`, `BASHOPTS` or an exported function set), else null. `run` still changes nothing.
  * `vars` is what the gate reads of the other variables. Crew refuses a step that sent a field this marker does not echo.
  */
@@ -172,6 +172,7 @@ export function gateMarker(env: NodeJS.ProcessEnv) {
 		list: r?.list ?? null,
 		run: r?.run ?? null,
 		listLive: r?.list === 1 && path === null,
+		listClasses: r?.list === 1 && path === null ? [...LIST_CLASSES] : [],
 		exposes: shadowOnly(r?.exposes),
 		runsCode: shadowOnly(r?.runsCode),
 		rows: r?.sent.rows ? { block: count("block"), ask: count("ask"), allow: count("allow") } : null,
@@ -193,7 +194,7 @@ export function gateMarker(env: NodeJS.ProcessEnv) {
 
 /** The `northernaut.gate` marker when building it threw: every field null and `error` the reason, so crew parks with a reason. */
 export function gateMarkerFailed(message: string) {
-	return { v: 1, version: null, schema: null, rules: null, why: null, list: null, run: null, listLive: null, exposes: null, runsCode: null, rows: null, outside: null, off: null, path: null, offIgnored: null, rowsIgnored: null, vars: null, error: message };
+	return { v: 1, version: null, schema: null, rules: null, why: null, list: null, run: null, listLive: null, listClasses: null, exposes: null, runsCode: null, rows: null, outside: null, off: null, path: null, offIgnored: null, rowsIgnored: null, vars: null, error: message };
 }
 
 type Blocked = { block: true; reason: string } | undefined;
