@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate, { gateMarker } from "../extensions/permission-gate.ts";
@@ -388,7 +389,7 @@ describe("the replayed cases (success bar 1, the X half), through the gate with 
 		assert.deepEqual(await run("npm test", { CREW_JEV_TOKEN: "x" }), { blocked: false, reason: undefined, jev: 0 }, "crew's own Jev token is no leak");
 	});
 	test("with CREW_SANDBOX the gate passes its own sandbox-bash check on to the list; a foreign bash is refused before it", async () => {
-		const own = { name: "bash", sourceInfo: { path: new URL("../extensions/sandbox-bash.ts", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1") } };
+		const own = { name: "bash", sourceInfo: { path: fileURLToPath(new URL("../extensions/sandbox-bash.ts", import.meta.url)) } };
 		assert.deepEqual(await run("npm test", { CREW_SANDBOX: "box", GITHUB_TOKEN: "x", GIT_TERMINAL_PROMPT: undefined }, [own]), { blocked: false, reason: undefined, jev: 0 });
 		const foreign = await run("npm test", { CREW_SANDBOX: "box" }, [{ name: "bash", sourceInfo: { path: join(root, "other.ts") } }]);
 		assert.deepEqual([foreign.blocked, foreign.jev, /\[rule bash-not-sandbox\]$/.test(foreign.reason ?? "")], [true, 0, true]);
