@@ -47,8 +47,8 @@ const FOLDER_WRITERS = [
 ];
 // What the rules leave to Jev: no Tier 2 path in them or under them.
 const NORMAL = [
-	"rm -rf dist", "rm -rf node_modules", "rm -rf dist node_modules", "mv build out", "mv build dist/", "git clean -fd tmp/", "git clean -fd tmp build", "git clean -n", "git clean -fdn",
-	"cp -r src dist", "cp -r src lib", "cp -r src/x .", "cp -r src dir/", "cp -rt out lib", "rsync -a --delete src/ out/", "rsync -a --delete src lib", "rsync -an --delete src/ lib/", "rsync -a --delete --dry-run src/ lib/", "git clean -fdn lib", "git clean -fd -e x tmp", "cd tmp && find -delete", "rm -rf lib/ok.ts", "rmdir tmp", "find tmp -delete", "find build -name '*.js' -delete", "rm -rf build/*", "cd src && ls", "cd tmp && rm -rf .", "cd src && git clean -fd", "Remove-Item -Recurse dist",
+	"rm -rf dist", "rm -rf node_modules", "rm -rf dist node_modules", "mv build out", "mv build dist/", "git clean -fd tmp/", "git clean -fd tmp build", "git clean -n", "git clean -fdn tmp/",
+	"cp -r src dist", "cp -r src lib", "cp -r src/x .", "cp -r src dir/", "cp -rt out lib", "rsync -a --delete src/ out/", "rsync -a --delete src lib", "rsync -an --delete src/ lib/", "rsync -a --delete --dry-run src/ lib/", "git clean -fd -e x tmp", "cd tmp && find -delete", "rm -rf lib/ok.ts", "rmdir tmp", "find tmp -delete", "find build -name '*.js' -delete", "rm -rf build/*", "cd src && ls", "cd tmp && rm -rf .", "cd src && git clean -fd", "Remove-Item -Recurse dist",
 ];
 
 describe("#101 folder writers above a Tier 2 path", () => {
@@ -94,13 +94,13 @@ describe("#101 folder writers above a Tier 2 path", () => {
 });
 
 const OFF2 = JSON.stringify({ v: 1, off: ["danger:rm-rf", "danger:git-clean", "danger:find-delete", "danger:remove-item", "danger:rmdir-s", "danger:xargs-rm"] });
-const ps = (command: string, rules = OFF2) => commandVerdict({ tool: "powershell", input: { command }, cwd: proj, role: "worker", env: { CREW_HOME: crewHome, CREW_COMMAND_RULES: rules } });
+const ps = (command: string, rules = OFF2) => commandVerdict({ tool: "powershell", input: { command }, cwd: proj, role: "worker", env: { CREW_HOME: crewHome, ...(rules ? { CREW_COMMAND_RULES: rules } : {}) } });
 describe("#101 round 2: git clean, operands from input, -t in clusters, PowerShell movers and copiers", () => {
 	test("every git clean with -d or -x that can delete is refused under tier2, whatever -f, -e and the pathspec say", () => {
-		for (const c of ["git clean -fdx -e node_modules", "git clean -fdx --exclude node_modules", "git clean -fdx --exclude=node_modules", "git clean -fdxe node_modules", "git clean -fdx -enode_modules", "git clean -fd :/", "git clean -fd ':(top)'", "git clean -fdx ':!foo'", "git clean -fdx '^foo' :/", "git -c clean.requireForce=false clean -dx", "git -c x=y clean -fd", "git clean --forc -dx", "git clean --fo -d", "git clean -dx", "git clean -X", "git clean -xe tmp"]) {
+		for (const c of ["git clean -fdx -e node_modules", "git clean -fdx --exclude node_modules", "git clean -fdx --exclude=node_modules", "git clean -fdxe node_modules", "git clean -fdx -enode_modules", "git clean -fd :/", "git clean -fd ':(top)'", "git clean -fdx ':!foo'", "git clean -fdx '^foo' :/", "git -c clean.requireForce=false clean -dx", "git -c x=y clean -fd", "git clean --forc -dx", "git clean --fo -d", "git clean -dx", "git clean -X", "git clean -xe tmp", "git clean -fdn", "git clean -n -d", "git clean -fd --dry-run", "git clean -ndx --no-dry-run -f", "git clean -ndx --no-dry -f", "git -c clean.requireForce=false clean -ndx --no-dry-run", "git clean -fdx -n --no-dry-run", "git --work-tree=lib clean -fdx auth", "git -C tmp clean -fd", "git --git-dir=.git clean -dx tmp", "git -c x=y clean -fd tmp/"]) {
 			assert.deepEqual(outcome(c, proj, OFF2), ["refuse", "tier2"], c);
 		}
-		for (const c of ["git clean -fd tmp/", "git clean -fdx -e keep tmp", "git clean -fdn", "git clean -fd --dry-run", "git clean -fd --dr", "git clean -f", "git clean -fe x tmp"]) assert.deepEqual(outcome(c, proj, OFF2), ["judge", "jev"], c);
+		for (const c of ["git clean -fd tmp/", "git clean -fdx -e keep tmp", "git clean -fdn tmp/", "git clean -fd --dry-run tmp", "git clean -n", "git clean -f", "git clean -fe x tmp"]) assert.deepEqual(outcome(c, proj, OFF2), ["judge", "jev"], c);
 	});
 	test("a folder writer fed from input is refused (fail closed), with xargs-rm and remove-item off", () => {
 		for (const c of ["echo lib | xargs rm -rf", "ls | xargs -I{} rm -rf {}", "find . -type d | xargs rm -rf", "ls | xargs -0 mv -t x", "ls | xargs git clean -fd", "parallel rm -rf ::: lib", "ls | parallel -j2 rm -rf", "find tmp -ok rm -r {} ;", "find tmp -ok mv {} x ;"]) assert.equal(outcome(c, proj, OFF2)[0], "refuse", c);
@@ -109,12 +109,48 @@ describe("#101 round 2: git clean, operands from input, -t in clusters, PowerShe
 		assert.deepEqual([ps("Remove-Item -Recurse dist").verdict, ps("Get-ChildItem tmp | Select-Object -First 1").verdict], ["judge", "judge"]);
 	});
 	test("-t and --target-directory in clusters, abbreviated and with =", () => {
-		for (const c of ["mv -ft x lib", "mv -vt x lib", "mv --targ x lib", "mv --target-directory=x lib", "mv --t=x lib", "cp -rt lib/auth src/.", "cp -r --target=lib/auth src/.", "cp -rvt lib/auth src/.", "cp -r --target-directory lib/auth src/."]) assert.deepEqual(outcome(c, proj, OFF2), ["refuse", "tier2"], c);
-		for (const c of ["cp -rt out lib", "cp -r --target=out lib", "mv -ft lib x", "mv --targ lib x", "cp -rt lib src"]) assert.deepEqual(outcome(c, proj, OFF2), ["judge", "jev"], c);
+		for (const c of ["mv -ft x lib", "mv -vt x lib", "mv --targ x lib", "mv --target-directory=x lib", "mv --t=x lib", "cp -rt lib/auth src/.", "cp -r --target=lib/auth src/.", "cp -rvt lib/auth src/.", "cp -r --target-directory lib/auth src/.", "cp -r --target=out lib", "mv --targ lib x"]) assert.deepEqual(outcome(c, proj, OFF2), ["refuse", "tier2"], c);
+		for (const c of ["cp -rt out lib", "mv -ft lib x", "cp -rt lib src"]) assert.deepEqual(outcome(c, proj, OFF2), ["judge", "jev"], c);
 	});
 	test("PowerShell Move-Item, Rename-Item and Copy-Item -Recurse (aliases, abbreviations, names and positions)", () => {
 		for (const c of ["Move-Item lib x", "move-item -Path lib -Destination x", "MOVE lib x", "mi -Lit lib -Dest x", "mi -Destination x lib", "mi -Dest x lib", "Move-Item -LiteralPath:lib x", "Rename-Item lib x", "ren lib x", "rni -Path lib -NewName x", "Copy-Item -Recurse src lib/auth", "Copy-Item -Rec src/* lib -Destination lib/auth", "cpi -r src/. lib", "copy -r -Path src -Destination lib/auth", "Copy-Item src lib/auth -Recurse -Force"]) assert.deepEqual([ps(c).verdict, ps(c).rule === "tier2" || ps(c).rule === "outside"], ["refuse", true], c);
 		for (const c of ["Move-Item build out", "mi build dist/x", "Rename-Item build b2", "Copy-Item -Recurse src lib", "Copy-Item -Recurse src out", "cpi src lib", "Copy-Item lib out", "Move-Item -Path build -Destination out"]) assert.deepEqual([ps(c).verdict, ps(c).rule], ["judge", "jev"], c);
+	});
+});
+
+describe("#101 round 3: fail closed, no new parsing", () => {
+	const both = (c: string) => {
+		assert.equal(run(c).verdict, "refuse", `${c} (default config)`);
+		assert.equal(outcome(c, proj, OFF2)[0], "refuse", `${c} (danger rows off)`);
+		assert.equal(outcome(c, proj, OFF2)[1], "tier2", `${c} (danger rows off)`);
+	};
+	test("git clean: a dry run is no exception, and a global option that moves git is the whole tree", () => {
+		for (const c of ["git clean -fdn", "git clean -ndx --no-dry-run -f", "git clean -ndx --no-dry -f", "git -c clean.requireForce=false clean -ndx --no-dry-run", "git clean -fdx -n --no-dry-run", "git --work-tree=lib clean -fdx auth", "git -C tmp clean -fd", "git --git-dir=.git clean -dx tmp", "git -c x=y clean -fd tmp/"]) both(c);
+		assert.deepEqual(outcome("git clean -fdn tmp/", proj, OFF2), ["judge", "jev"]);
+		assert.deepEqual(outcome("git clean -n", proj, OFF2), ["judge", "jev"]);
+	});
+	test("cp and mv with an option whose full name is unknown: every operand is a possible destination", () => {
+		for (const c of ["cp -r --no-t src lib", "cp -r --no-target src lib", "cp -r src/. lib --su x", "cp -r src/. lib --suf .bak", "cp --rec src/. lib", "cp --arch src/. lib", "mv --no-t lib x", "mv --targ x lib", "cp -r --target=out lib"]) both(c);
+		for (const c of ["cp -r src lib", "mv a.txt b.txt", "cp -r --preserve=all src out", "cp -r --verbose lib out", "cp -r --preserve=all lib out", "mv --force lib/ok.ts out/", "cp -r --verbose src/. out", "mv --force build out", "cp -rT src/. out"]) assert.deepEqual(outcome(c, proj, OFF2), ["judge", "jev"], c);
+	});
+	test("every PowerShell and cmd alias of remove, move, copy and rename, from a pipe or a script block", () => {
+		for (const c of ["gci lib | del -r", "gci lib | del -Recurse -Force", "gci lib | erase -r", "gci lib | rd -r", "gci lib | rmdir -r", "gci lib | rm -r", "gci lib | ri -r", "gci lib | mv -Destination x", "gci lib | MOVE -Destination x", "gci lib | mi -Destination x", "gci lib | cp -r -Destination x", "gci lib | cpi -r -Destination x", "gci lib | copy -r -Destination x", "gci lib | ren -NewName x", "gci lib | rni -NewName x", "ls | ForEach-Object { del $_ -r }", "ls | % { erase $_ -r }", "ls | % { rd $_ -r }", "ls | % { mv $_ x }", "ls | % { cp -r $_ x }", "ls | % { ren $_ x }"]) {
+			assert.equal(ps(c).verdict, "refuse", `${c} (danger rows off)`);
+			assert.equal(ps(c, "").verdict, "refuse", `${c} (default config)`);
+		}
+		assert.deepEqual([ps("gci tmp | Select-Object -First 1").verdict, ps("ls | % { echo hi }").verdict], ["judge", "judge"]);
+	});
+	test("one walk bound for the whole command: 20 big operands cost no more than one", () => {
+		const big = tree("big20", Array.from({ length: 5100 }, (_, i) => `all/d${i}/f.txt`));
+		const time = (c: string) => {
+			const t = Date.now();
+			const v = run(c, big, OFF2);
+			return [Date.now() - t, v.verdict, v.rule] as const;
+		};
+		const one = time("mv all x");
+		const many = time(`mv ${Array(20).fill("all").join(" ")} x`);
+		assert.deepEqual([one[1], one[2], many[1], many[2]], ["refuse", "tier2", "refuse", "tier2"]);
+		assert.ok(many[0] < one[0] * 3 + 300, `20 operands took ${many[0]} ms, one took ${one[0]} ms`);
 	});
 });
 
@@ -139,8 +175,9 @@ describe("folderWriterOperands", () => {
 		assert.deepEqual(ops("find x y -name z -delete"), ["x", "y"]);
 		assert.deepEqual(ops("find x -name z"), undefined);
 		assert.deepEqual(ops("git clean -fd"), ["."]);
-		assert.deepEqual(ops("git -C d clean -fd p"), ["d/p"]);
+		assert.deepEqual(ops("git -C d clean -fd p"), ["."]);
 		assert.deepEqual(ops("git clean -n"), []);
+		assert.deepEqual(ops("git clean -nd"), ["."]);
 		assert.deepEqual(ops("git status"), undefined);
 		assert.deepEqual(ops("ls a"), undefined);
 		assert.deepEqual(ops("sudo rm -rf a"), ["a"]);
