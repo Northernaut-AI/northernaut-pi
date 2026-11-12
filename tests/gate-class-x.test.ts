@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate, { gateMarker } from "../extensions/permission-gate.ts";
-import { ALLOW_LIST, GATE_ROWS, GATE_RULES_SCHEMA, LOGIN_ACCESS, NO_GIT_LOGIN, SECRET_ENV, classXBlocker, commandVerdict, parseCommandRules, unscrubbedName } from "../extensions/lib/gate-rules.ts";
+import { ALLOW_LIST, GATE_ROWS, GATE_RULES_SCHEMA, LOGIN_ACCESS, NO_GITHUB_LOGIN, NO_GIT_LOGIN, SECRET_ENV, classXBlocker, commandVerdict, parseCommandRules, unscrubbedName } from "../extensions/lib/gate-rules.ts";
 import { bashTrace } from "./bash-trace.ts";
 
 /** ADR 0008 phase 3c: class X of the allow list (runs the repo's code), behind `list: 1` and `run: 1`, and the scrubbed-environment check of a host step. */
@@ -221,9 +221,21 @@ describe("when class X applies (decision 4.5): never without `list: 1` and `run:
 		// the sandbox fact is no pass on a host step
 		assert.deepEqual(outcome("npm test", env({ GITHUB_TOKEN: "x" }), true), ["judge", "env-not-scrubbed"]);
 	});
+	test("the environment crew builds for a scrubbed host step (stepEnv: no secrets, no login access, noGitHubLogin, NO_GIT_LOGIN) lets class X apply; a changed or foreign login-access value does not", () => {
+		// what crew's `stepEnv` returns for a step that drops tokens: the base minus secrets and `isLoginAccess` names, `GH_CONFIG_DIR` and crew's `GIT_SSH_COMMAND`, `NO_GIT_LOGIN`, then crew's own CREW_* names
+		const crew: Env = { PATH: SAFE_PATH, HOME: "/home/u", GH_CONFIG_DIR: join(root, "empty-gh"), ...NO_GITHUB_LOGIN, ...NO_GIT_LOGIN, CREW_ROLE: "worker", CREW_HOME: crewHome, CREW_JEV_CHANNEL: "c", CREW_JEV_TOKEN: "t", npm_config_script_shell: "/bin/sh", CREW_COMMAND_RULES: rules() };
+		assert.equal(unscrubbedName(crew), undefined);
+		assert.deepEqual(outcome("npm test", crew), ["list:npm-test"]);
+		assert.deepEqual(gateMarker(crew as NodeJS.ProcessEnv).listClasses, ["R", "T", "X"]);
+		for (const over of [{ GIT_SSH_COMMAND: "ssh -i /home/u/.ssh/id" }, { GIT_SSH_COMMAND: `${NO_GITHUB_LOGIN.GIT_SSH_COMMAND} ` }, { git_ssh_command: NO_GITHUB_LOGIN.GIT_SSH_COMMAND }, { SSH_AUTH_SOCK: "/tmp/agent" }, { GIT_ASKPASS: "x" }]) {
+			assert.notEqual(unscrubbedName({ ...crew, ...over }), undefined, JSON.stringify(over));
+			judged("npm test", { ...crew, ...over }, "env-not-scrubbed");
+		}
+	});
 	test("the copies of crew's SECRET_ENV (src/run.ts), NO_GIT_LOGIN (src/engine.ts) and LOGIN_ACCESS (src/engines/secrets.ts) are exported, verbatim", () => {
 		assert.deepEqual([SECRET_ENV.source, SECRET_ENV.flags], ["TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_KEY", "i"]);
 		assert.deepEqual([LOGIN_ACCESS.source, LOGIN_ACCESS.flags], ["^(SSH_AUTH_SOCK|GIT_SSH_COMMAND|VSCODE_GIT_IPC_HANDLE|VSCODE_IPC_HOOK_CLI|GIT_CONFIG_(COUNT|KEY_\\d+|VALUE_\\d+|PARAMETERS))$|ASKPASS|^GCM_", "i"]);
+		assert.deepEqual(NO_GITHUB_LOGIN, { GIT_SSH_COMMAND: "ssh -F none -o IdentitiesOnly=yes -o IdentityFile=none -o IdentityAgent=none -o BatchMode=yes" });
 		assert.deepEqual(NO_GIT_LOGIN, { GIT_CONFIG_PARAMETERS: "'credential.helper=' 'core.askPass=' 'http.extraHeader='", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" });
 	});
 });

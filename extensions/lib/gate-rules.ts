@@ -6041,14 +6041,16 @@ function listWalkHit(abs: string, rel: string, globs: { test(path: string): bool
 export const SECRET_ENV = /TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_KEY/i;
 /** Crew's no-git-login variables, copied verbatim from crew `src/engine.ts` (`NO_GIT_LOGIN`: what `withoutGitLogin` and `stepEnv` set). A crew test keeps the two equal. */
 export const NO_GIT_LOGIN = { GIT_CONFIG_PARAMETERS: "'credential.helper=' 'core.askPass=' 'http.extraHeader='", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
+/** The one login-access name crew sets itself on a step that drops tokens, copied verbatim from crew `src/engine.ts` (`noGitHubLogin`: an ssh command with no key, no agent, no prompt). A crew test keeps it equal. */
+export const NO_GITHUB_LOGIN = { GIT_SSH_COMMAND: "ssh -F none -o IdentitiesOnly=yes -o IdentityFile=none -o IdentityAgent=none -o BatchMode=yes" };
 /** Names `SECRET_ENV` matches that crew itself sets for a step, which the step needs (crew `stepEnv`: the Jev broker's token). No other `CREW_*` name crew sets matches the pattern. */
 const SCRUB_KEEPS = new Set(["CREW_JEV_TOKEN"]);
 /** Crew's login-access names, copied verbatim from crew `src/engines/secrets.ts` (`LOGIN_ACCESS`: what `isLoginAccess` drops from every step). A crew test keeps the two equal. */
 export const LOGIN_ACCESS = /^(SSH_AUTH_SOCK|GIT_SSH_COMMAND|VSCODE_GIT_IPC_HANDLE|VSCODE_IPC_HOOK_CLI|GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS))$|ASKPASS|^GCM_/i;
 
-/** The first name in `env` (the step's bash environment) that shows it is not scrubbed as crew's own test run is (decision 4.5), or undefined: a name `SECRET_ENV` matches, a `LOGIN_ACCESS` name that is no `NO_GIT_LOGIN` name (those are checked by value), or a `NO_GIT_LOGIN` variable that is missing or has another value. */
+/** The first name in `env` (the step's bash environment) that shows it is not scrubbed as crew's own test run is (decision 4.5), or undefined: a name `SECRET_ENV` matches, a `LOGIN_ACCESS` name whose value is not exactly what crew sets for it (`NO_GIT_LOGIN`, `NO_GITHUB_LOGIN`), or a `NO_GIT_LOGIN` variable that is missing or has another value. */
 export function unscrubbedName(env: Readonly<Record<string, string | undefined>>): string | undefined {
-	return Object.keys(env).find((k) => env[k] !== undefined && ((SECRET_ENV.test(k) && !SCRUB_KEEPS.has(k)) || (LOGIN_ACCESS.test(k) && !(k in NO_GIT_LOGIN)))) ?? Object.entries(NO_GIT_LOGIN).find(([k, v]) => env[k] !== v)?.[0];
+	return Object.keys(env).find((k) => env[k] !== undefined && ((SECRET_ENV.test(k) && !SCRUB_KEEPS.has(k)) || (LOGIN_ACCESS.test(k) && env[k] !== ({ ...NO_GIT_LOGIN, ...NO_GITHUB_LOGIN } as Record<string, string>)[k]))) ?? Object.entries(NO_GIT_LOGIN).find(([k, v]) => env[k] !== v)?.[0];
 }
 
 /**
