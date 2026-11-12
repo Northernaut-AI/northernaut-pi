@@ -2325,7 +2325,8 @@ function gitIndirectHits(cwd: string, command: string, matcher: (raw: string) =>
 		const via = (hit: string | undefined) => (hit === undefined ? [] : [`${hit} (written by git ${sub})`]);
 		if (sub === "lfs") return /^(track|untrack)$/.test(args[0] ?? "") && args.slice(1).some((a) => !a.startsWith("-")) ? via(matcher(".gitattributes")) : [];
 		if (sub !== "apply" && sub !== "am") return [];
-		if (sub === "apply" ? args.some((a) => /^--(stat|numstat|summary|check)$/.test(a)) && !args.some((a) => a.startsWith("--a")) : args.some((a) => /^--(abort|quit|show-current-patch(=.*)?)$/.test(a))) return [];
+		const opts = args.includes("--") ? args.slice(0, args.indexOf("--")) : args; // after `--` a word is a file name, even `--abort`
+		if (sub === "apply" ? opts.some((a) => /^--(stat|numstat|summary|check)$/.test(a)) && !opts.some((a) => a.startsWith("--a")) : opts.some((a) => /^--(abort|quit|show-current-patch(=.*)?)$/.test(a))) return [];
 		const unread = (why: string) => [`git ${sub} (${why}, cannot be checked)`];
 		// A mail has too many encodings (quoted-printable, base64 parts) to read its names safely: `git am` always counts.
 		if (sub === "am") return unread("a mailbox of patches");

@@ -349,4 +349,9 @@ describe("#97: git commands that write a Tier 2 file without naming it", () => {
 			assert.notEqual(at(c)[1], "tier2", c);
 		}
 	});
+	test("after `--` an option-looking word is a patch file: git applies it", () => {
+		for (const c of ["git am -- --abort", "git am -- --quit", "git am -- --show-current-patch", "git apply -- --check", "git apply -- --stat", "git apply -- --numstat"]) {
+			assert.deepEqual(at(c), ["refuse", "tier2"], c);
+		}
+	});
 });
