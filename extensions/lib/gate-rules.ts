@@ -16,7 +16,7 @@ export const DANGEROUS: RegExp[] = [
 	/\bxargs\b.*\brm\b/i,
 	/\b(rmdir|del|rd)\s+\/s\b/i,
 	/\bRemove-Item\b/i,
-	/\bsudo\b/i,
+	/\b(sudo|doas)\b/i,
 	/\b(chmod|chown)\b.*777/i,
 	/\bgit\s+push\b.*(--force|\s-f\b|--force-with-lease|--delete|\s:)/i,
 	/\bgit\s+push\b.*\b(main|master)\b/i,
@@ -49,8 +49,12 @@ const abbreviatesRunsProgram = (command: string) =>
 const READ_ONLY =
 	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|jq|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
 
+/** The command as typed, and as bash reads its words (quotes and `\` removed: `s''udo`, `su""do`, `su\do`), one part per line, so a split name still matches (#101). */
+const dangerForms = (command: string) => [command, shellSegments(command).map((w) => w.join(" ")).join("\n;\n")];
+
 export function isDangerous(command: string): boolean {
-	return DANGEROUS.some((p) => p.test(command));
+	const forms = dangerForms(command);
+	return DANGEROUS.some((p) => forms.some((f) => p.test(f)));
 }
 
 /** `git branch` and `git remote` are read-only only in their listing forms. */
@@ -1957,17 +1961,25 @@ function piPath(raw: string): string {
 }
 
 /**
+ * A path without the spellings NTFS opens as the same file (#97): the trailing dots and spaces of each component (`.gitattributes.`, `.github /x`) and a `::$DATA` suffix.
+ * `.` and `..` stay, and so does a component of dots and spaces only.
+ */
+export const withoutWindowsAliases = (p: string) => p.split(/([\\/])/).map((c) => c.replace(/::\$DATA$/i, "").replace(/[. ]+$/, "") || c).join("");
+
+/**
  * Paths to check for a tool's target: as given, and where it really points. Outside cwd counts as Tier 2. `rewrite` false: `raw` as a
  * shell reads it, with no `piPath` rewrite (a shell word, or a tool that reads the path as written, #69).
  */
 export function candidatePaths(cwd: string, raw: string, fsr = new RealPaths(), rewrite = true): { rel: string; outside: boolean; abs: string }[] {
 	const target = rewrite ? piPath(raw) : raw;
 	const abs = resolve(isAbsolute(target) ? target : join(cwd, target));
+	// On Windows also the path without the aliases NTFS opens as the same file (#97); `fsr.real` expands an 8.3 short name of anything that exists.
+	const forms = fsr.platform === "win32" ? [...new Set([abs, withoutWindowsAliases(abs)])] : [abs];
 	const root = fsr.real(resolve(cwd));
 	// Also as the kernel walks a `..` after a link: to the parent of the link's target (physicalTarget).
 	const walked = /(^|[\\/])\.\.([\\/]|$)/.test(target) ? [physicalTarget(cwd, target, fsr)] : [];
-	return [abs, fsr.real(abs), ...walked].map((p) => {
-		const base = p === abs ? resolve(cwd) : root;
+	return [...forms.flatMap((a) => [a, fsr.real(a)]), ...walked].map((p) => {
+		const base = forms.includes(p) ? resolve(cwd) : root;
 		const rel = relative(base, p).replace(/\\/g, "/");
 		return { rel, outside: rel.startsWith("../") || rel === ".." || isAbsolute(rel), abs: p };
 	});
@@ -2056,7 +2068,7 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Ti
 	};
 	return [...new Set(scannedForms(command).flatMap((c) => {
 		const form = harmlessDropped(c, bash);
-		return [...pathsInCommand(cwd, form, check, true, crew, fsr, notPathWords(form), TIER2_TEXT_OPTIONS), ...folderWriterHits(cwd, form, extraGlobs, fsr)];
+		return [...pathsInCommand(cwd, form, check, true, crew, fsr, notPathWords(form), TIER2_TEXT_OPTIONS), ...folderWriterHits(cwd, form, extraGlobs, fsr), ...(bash ? [] : powershellBuiltOperands(form)), ...gitIndirectHits(cwd, form, matcher, fsr)];
 	}))];
 }
 
@@ -2189,15 +2201,16 @@ export function folderWriterOperands(words: string[]): string[] | undefined {
 	if ((name === "cp" || name === "mv") && unknownLong) return target !== undefined ? [...operands, target] : operands;
 	if (name === "mv") return target !== undefined ? operands : operands.length > 1 ? operands.slice(0, -1) : operands;
 	if (name === "cp") {
-		if (!options.some((o) => /^-[A-Za-z]*[rRa]/.test(o) || o === "--recursive" || o === "--archive")) return [];
+		// Without `-r` no folder is copied, but a source the gate cannot read (`` cp `cat list` . ``) may be any file name: the destination folder is checked for what it holds.
+		if (!options.some((o) => /^-[A-Za-z]*[rRa]/.test(o) || o === "--recursive" || o === "--archive")) return operands.slice(0, target !== undefined ? undefined : -1).some((x) => /[$`]/.test(x)) ? [target ?? operands.slice(-1)[0]] : [];
 		const merge = options.some((o) => /^-[A-Za-z]*T/.test(o) || o === "--no-target-directory");
 		const dest = target ?? operands.slice(-1)[0];
 		const sources = target !== undefined ? operands : operands.slice(0, -1);
 		return dest === undefined ? [] : sources.map((x) => childOf(dest, x, merge));
 	}
-	// A host:path is another machine's folder (outbound is another rule); a drive letter is not a host. `-n` and `--dry-run` change nothing.
+	// A host:path is another machine's folder (outbound is another rule); a drive letter is not a host. `-n` and `--dry-run` change nothing; an `n` after a letter that takes a value (`-Tnew`: `--temp-dir=new`) is that value.
 	if (name === "rsync") {
-		if (!options.some((o) => /^--del(ete(-(before|during|after|delay|excluded))?)?$/.test(o)) || options.some((o) => (/^-[A-Za-z]*n/.test(o) && !o.startsWith("--")) || (o.length >= 5 && "--dry-run".startsWith(o)))) return [];
+		if (!options.some((o) => /^--del(ete(-(before|during|after|delay|excluded))?)?$/.test(o)) || options.some((o) => /^-[^-efTBM]*n/.test(o) || (o.length >= 5 && "--dry-run".startsWith(o)))) return [];
 		const dest = operands.slice(-1)[0];
 		if (dest === undefined || (!/^[A-Za-z]:[\\/]/.test(dest) && /^[^/\\]*:/.test(dest))) return [];
 		return operands.slice(0, -1).map((x) => childOf(dest, x, /(^|[\\/])\.?$/.test(x)));
@@ -2289,6 +2302,58 @@ function folderWriterHits(cwd: string, command: string, extraGlobs: Tier2Extra, 
 	});
 	return hits;
 }
+
+/**
+ * Tier 2 paths a git command writes without naming them (#97). `git lfs track|untrack <pattern>` writes `.gitattributes`. `git apply` and `git am` write every path their patch names: the patch
+ * file is read (one outside the project is an outside path already), and each name is checked as written and without its first component (`a/`, `b/`). A patch from stdin, unreadable or with no name
+ * or a quoted one, `-p<n>` other than 1, `--directory`, `--unsafe-paths`, a global option that moves git, or a `cd` before it: reported as not checkable (fails closed).
+ * `git apply --stat|--numstat|--summary|--check` without `--apply`, and `git am --abort|--quit|--show-current-patch`, write no file.
+ */
+function gitIndirectHits(cwd: string, command: string, matcher: (raw: string) => string | undefined, fsr: RealPaths): string[] {
+	const segments = shellSegments(command, false);
+	return segments.flatMap((words, n) => {
+		const ci = commandIndex(words);
+		if (commandName(words[ci] ?? "") !== "git") return [];
+		const si = subcommand(words, ci + 1, GIT_VALUE_OPTS);
+		const [sub, args] = [words[si], words.slice(si + 1)];
+		const via = (hit: string | undefined) => (hit === undefined ? [] : [`${hit} (written by git ${sub})`]);
+		if (sub === "lfs") return /^(track|untrack)$/.test(args[0] ?? "") && args.slice(1).some((a) => !a.startsWith("-")) ? via(matcher(".gitattributes")) : [];
+		if (sub !== "apply" && sub !== "am") return [];
+		if (sub === "apply" ? args.some((a) => /^--(stat|numstat|summary|check)$/.test(a)) && !args.some((a) => a.startsWith("--a")) : args.some((a) => /^--(abort|quit|show-current-patch(=.*)?)$/.test(a))) return [];
+		const unread = (why: string) => [`git ${sub} (${why}, cannot be checked)`];
+		if (words.slice(ci + 1, si).some((w) => w === "-C" || /^--(work-tree|git-dir)\b/.test(w)) || foldersAfterCds(cwd, segments, n, fsr) !== undefined) return unread("a patch applied in another folder");
+		if (args.some((a) => /^(-p(?!1$)|--directory|--unsafe-paths)/.test(a))) return unread("an option that moves the paths of the patch");
+		const dashes = args.indexOf("--");
+		const files = args.filter((a, k) => (dashes >= 0 && k > dashes) || !a.startsWith("-") || a === "-");
+		if (!files.length || files.includes("-")) return unread("a patch from stdin");
+		return files.flatMap((file) => {
+			const names = new Set<string>();
+			try {
+				for (const line of readRegularFile(resolve(cwd, file)).split(/\r?\n/)) {
+					const m = /^(?:---|\+\+\+) (.+?)(?:\t.*)?$/.exec(line) ?? /^(?:rename|copy) (?:from|to) (.+)$/.exec(line) ?? /^diff --git (.+)$/.exec(line);
+					if (!m) continue;
+					if (m[1].includes('"')) return unread(`${file}: a quoted name`);
+					// `diff --git a/x b/x`: the two halves when they are the same name; else every word (a rename also has its `rename from|to` lines).
+					const half = line.startsWith("diff --git") && m[1].length % 2 === 1 ? [m[1].slice(0, (m[1].length - 1) / 2), m[1].slice((m[1].length + 1) / 2)] : [];
+					for (const name of half.length && half[0].replace(/^[^/]*\//, "") === half[1].replace(/^[^/]*\//, "") ? half : line.startsWith("diff --git") ? [m[1], ...m[1].split(" ")] : [m[1]]) {
+						if (name !== "/dev/null") names.add(name).add(name.replace(/^[^/]*\//, ""));
+					}
+				}
+			} catch {
+				return unread(`${file}: a patch that cannot be read`);
+			}
+			if (!names.size) return unread(`${file}: a patch that names no path`);
+			return [...names].filter(Boolean).flatMap((name) => via(matcher(name)));
+		});
+	});
+}
+
+const POWERSHELL_BUILT_OPERAND = new RegExp(`(^|[\\s;|&{(])(${Object.values(WRITER_ALIASES).flat().join("|")})(\\.exe)?\\s[^;|&\\n]*?(?<=\\s)(\\(|@[A-Za-z_])`, "i");
+/** PowerShell only: a remove, move, copy or rename whose operand is a splat (`Remove-Item @p`) or an expression (`Remove-Item (Get-Item lib)`) names a path the gate cannot read: a hit (#101, fails closed). */
+const powershellBuiltOperands = (command: string): string[] => {
+	const m = POWERSHELL_BUILT_OPERAND.exec(command);
+	return m ? [`${m[2]} (a folder writer's operand built by a splat or an expression, cannot be checked)`] : [];
+};
 
 /** More folders than this under one writer's target, and it cannot be checked. The walk reads folders itself, so a crew call's `FS_BUDGET` does not bound it. */
 const FOLDER_WALK_LIMIT = 5000;
@@ -4395,6 +4460,8 @@ function gitConfigsBelow(top: string, follow: boolean, fsr: RealPaths, budget: {
 		if (--budget.left < 0) throw new Error("too large to check");
 		const g = join(folder, ".git");
 		const st = lstatSafe(g);
+		// Any `.git/config` is read by `grep -r`, also in a `.git` folder that is no complete repository (no `HEAD` or `objects`) (#101).
+		if (existsSync(join(g, "config"))) configs.add(join(g, "config"));
 		if (follow ? isGitDir(g) : st?.isDirectory()) addGitDir(g);
 		else if (st?.isFile()) {
 			const to = /^gitdir:\s*(.+?)\s*$/m.exec(readRegularFile(g))?.[1];
@@ -4804,7 +4871,7 @@ const DANGER_ROWS: (GateRow & { pattern: RegExp })[] = (
 		["xargs-rm", false, /\bxargs\b.*\brm\b/i, "xargs rm deletes what it is given"],
 		["rmdir-s", false, /\b(rmdir|del|rd)\s+\/s\b/i, "deletes a folder tree on Windows"],
 		["remove-item", false, /\bRemove-Item\b/i, "PowerShell's delete"],
-		["sudo", true, /\bsudo\b/i, "runs as root"],
+		["sudo", true, /\b(sudo|doas)\b/i, "sudo or doas runs as another user"],
 		["chmod-777", true, /\b(chmod|chown)\b.*777/i, "opens file permissions to everyone"],
 		["push-force", true, /\bgit\s+push\b.*(--force|\s-f\b|--force-with-lease|--delete|\s:)/i, "a forced or deleting push rewrites or removes remote history"],
 		["push-main", true, /\bgit\s+push\b.*\b(main|master)\b/i, "a push to main or master"],
@@ -4824,7 +4891,8 @@ const DANGER_ROWS: (GateRow & { pattern: RegExp })[] = (
 
 /** The rule id of a dangerous command: its row (`danger:<name>`). When several rows match, a locked one is named first, so an owner's `off` is never matched to an unlocked row while a locked one also refuses. */
 const dangerRule = (command: string, off: readonly string[] = []) => {
-	const hits = DANGER_ROWS.filter((r) => r.pattern.test(command));
+	const forms = dangerForms(command);
+	const hits = DANGER_ROWS.filter((r) => forms.some((f) => r.pattern.test(f)));
 	// `off` filters row by row: a row the owner turned off is dropped, and a locked one never is.
 	const active = hits.filter((r) => r.locked || !off.includes(r.id));
 	return hits.length ? (active.find((r) => r.locked) ?? active[0])?.id : "danger:other";
@@ -4993,9 +5061,10 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 		: tool === "powershell" && powershellOpaque(command) ? "unchecked"
 		: undefined;
 	if (before) return askVerdict("Unchecked command", command, before);
-	// 7. exact grants: a person's grant, the product's own commands
-	if (role && parseAllowedCommands(env.CREW_GRANTED_COMMANDS).includes(command.trim())) return { verdict: "allow", rule: "grant" };
-	if (role && isAllowedCommand(command, parseAllowedCommands(env.CREW_ALLOWED_COMMANDS))) return { verdict: "allow", rule: "allowed" };
+	// 7. exact grants: a person's grant, the product's own commands. Not for `make` while a block or ask row exists: a Makefile is code the rows cannot read, so it goes to Jev (#101).
+	const granted = role && !(rules?.rows.some((r) => r.do !== "allow") && runsMake(command));
+	if (granted && parseAllowedCommands(env.CREW_GRANTED_COMMANDS).includes(command.trim())) return { verdict: "allow", rule: "grant" };
+	if (granted && isAllowedCommand(command, parseAllowedCommands(env.CREW_ALLOWED_COMMANDS))) return { verdict: "allow", rule: "allowed" };
 	// 7. the owner's exact allow rows (never over a refusal of steps 1 to 4 or 6, which ran above)
 	const owned = rules && ownerAllowHit(command, rules);
 	if (owned) return { verdict: "allow", rule: `row:${owned.id}` };
@@ -5052,7 +5121,7 @@ export const COMMAND_RULES_MAX_BYTES = 16 * 1024;
 const RULE_FIELDS = ["v", "list", "run", "exposes", "runsCode", "rows", "off", "outside"];
 const RULE_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
-const CMD_OPERATORS = /[;&|<>$`(){}\r\n]/;
+const CMD_OPERATORS = /[;&|<>$`(){}\\\r\n]/;
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** A path for comparison: a Windows drive path in one case with `/`, any other as it is. */
@@ -5143,10 +5212,10 @@ export function parseCommandRules(text: string | undefined, env: Readonly<Record
 		if (problem) return bad(problem);
 		if (r.do !== "block" && r.do !== "ask" && r.do !== "allow") return bad(`${what}: do is not block, ask or allow`);
 		const cmd = r.cmd;
-		if (typeof cmd !== "string" || cmd.length > 160 || !PRINTABLE_ASCII.test(cmd) || CMD_OPERATORS.test(cmd)) return bad(`${what}: cmd is over 160 characters, not printable ASCII, or holds a shell operator`);
+		if (typeof cmd !== "string" || cmd.length > 160 || !PRINTABLE_ASCII.test(cmd) || CMD_OPERATORS.test(cmd)) return bad(`${what}: cmd is over 160 characters, not printable ASCII, or holds a shell operator or a \\`);
 		const prefix = cmd.endsWith("*");
 		const words = shellWords(prefix ? cmd.slice(0, -1) : cmd);
-		if (!words.length || cmd.slice(0, -1).includes("*")) return bad(`${what}: cmd is empty or holds a * that is not its last character`);
+		if (!words.length || words.includes("") || cmd.slice(0, -1).includes("*")) return bad(`${what}: cmd is empty, holds an empty word, or holds a * that is not its last character`);
 		if (r.do === "allow" && prefix) return bad(`${what}: an allow row is an exact command, it takes no trailing *`);
 		rules.rows.push({ id: r.id as string, do: r.do, cmd, ...(r.note !== undefined ? { note: r.note as string } : {}), words, prefix });
 	}
@@ -5155,8 +5224,9 @@ export function parseCommandRules(text: string | undefined, env: Readonly<Record
 	if (typeof off === "string") return bad(off);
 	if (!off.every((o) => typeof o === "string")) return bad("off holds a value that is not a string");
 	const known = new Set(GATE_ROWS.filter((r) => !r.locked).map((r) => r.id));
-	rules.off = [...new Set(off as string[])].filter((o) => known.has(o));
-	const offIgnored = [...new Set(off as string[])].filter((o) => !known.has(o));
+	// Duplicates are kept in both, so `off` plus `offIgnored` is the count crew sent (#101).
+	rules.off = (off as string[]).filter((o) => known.has(o));
+	const offIgnored = (off as string[]).filter((o) => !known.has(o));
 
 	const outside = list("outside", 20);
 	if (typeof outside === "string") return bad(outside);
@@ -5253,6 +5323,9 @@ function launched(words: string[]): { lists: string[][]; anywhere: string[][] } 
 	return { lists, anywhere };
 }
 
+/** Launchers whose options and positional values differ per tool (`chrt -f 10 cmd`, `taskset 0x3 cmd`, `strace -o f cmd`): the rows read what they run without walking them (#101). */
+const ROW_LAUNCHERS = new Set(["chrt", "taskset", "setsid", "unbuffer", "caffeinate", "strace", "ltrace", "doas"]);
+
 /** The command's parts as word lists (`readOnlyParts` for the split; nested scripts, reader suffixes and launched programs). `loose`: some of it could not be read, so matching ignores position and reads the raw text too. */
 function commandWordLists(command: string): { lists: string[][]; loose: boolean; anywhere: string[][] } {
 	const texts: string[] = [];
@@ -5261,6 +5334,13 @@ function commandWordLists(command: string): { lists: string[][]; loose: boolean;
 	const loose = !parts || !nested;
 	const lists = [...(parts?.map(shellWords) ?? []), ...(nested ?? shellSegments(command, false)), ...(loose ? [command, ...texts].map(looseWords) : [])];
 	const anywhere: string[][] = [];
+	// After a launcher a row matches at any word, and each of the first 16 suffixes is read as a command of its own (its package script, its `bash f.sh`), as `readerSuffixes` does for the credential checks.
+	for (const words of [...lists]) {
+		const { index } = walkWrappers(words);
+		if (!ROW_LAUNCHERS.has(commandName(words[index] ?? ""))) continue;
+		anywhere.push(words.slice(index + 1));
+		for (let k = index + 1; k < Math.min(words.length, index + 17); k++) lists.push(words.slice(k));
+	}
 	for (let frontier = lists, depth = 0; frontier.length && depth < 3; depth++) {
 		const more = frontier.map(launched);
 		frontier = more.flatMap((m) => m.lists);
@@ -5424,6 +5504,17 @@ const rowHit = (command: string, cwd: string, rows: CommandRow[]): CommandRow | 
 	}
 };
 
+/** Whether a part of the command runs `make` (through wrappers, launchers, `sh -c`); when the command cannot be read, it does. */
+function runsMake(command: string): boolean {
+	const make: CommandRow = { id: "", do: "block", cmd: "make", words: ["make"], prefix: true };
+	try {
+		const { lists, loose, anywhere } = commandWordLists(command);
+		return lists.some((words) => rowMatches(make, words, loose)) || anywhere.some((words) => rowMatches(make, words, true));
+	} catch {
+		return true;
+	}
+}
+
 /**
  * The owner's exact allow row for a command (step 7): one part with no shell syntax whose words are the row's words (an allow row takes no `*`).
  * While a block or ask row exists, a `make` row does not allow (`make <target>` runs a Makefile the rows cannot read: it goes to Jev).
@@ -5445,16 +5536,7 @@ function ownerAllowHit(command: string, rules: CommandRules): CommandRow | undef
  * Row and path are both resolved through links first; a row that resolves into the protected folders matches nothing; a path that only some row reaches in one of its spellings stays outside.
  */
 function outsideRowsFor(outside: string[], details: Map<string, string[]>, rows: OutsideRow[], env: Readonly<Record<string, string | undefined>>, fsr: RealPaths): { left: string[]; verdict?: GateVerdict } {
-	const prot = protectedFolders(env);
-	const live = rows.flatMap((row) => {
-		const star = row.path.endsWith("*");
-		const stem = star ? row.path.slice(0, -1) : row.path;
-		const dir = fsr.real(resolve(stem));
-		const real = flatPath(star && /[\\/]$/.test(stem) && !dir.endsWith(sep) ? dir + sep : dir);
-		// Only an allow row is dropped (the parser already refuses one that reaches there, so this is a link now): a block or ask row on any path stays, and wins.
-		if (row.do === "allow" && rowReachesProtected(real, star, prot)) return [];
-		return [{ row, covers: (p: string) => (star ? flatPath(p).startsWith(real) : underPath(flatPath(p), real)) }];
-	});
+	const live = liveOutsideRows(rows, env, fsr);
 	const left: string[] = [];
 	const used: OutsideRow[] = [];
 	for (const hit of outside) {
@@ -5465,6 +5547,30 @@ function outsideRowsFor(outside: string[], details: Map<string, string[]>, rows:
 	}
 	const row = used.find((r) => r.do === "block") ?? used.find((r) => r.do === "ask");
 	return { left, verdict: row && outsideVerdict(row, outside) };
+}
+
+/** The outside rows that can match at the gate, each with its test. An `allow` row that resolves now (through a link, or another case of a name) into the protected folders is dead: it matches nothing. */
+function liveOutsideRows(rows: OutsideRow[], env: Readonly<Record<string, string | undefined>>, fsr: RealPaths): { row: OutsideRow; covers: (p: string) => boolean }[] {
+	const prot = protectedFolders(env);
+	return rows.flatMap((row) => {
+		const star = row.path.endsWith("*");
+		const stem = star ? row.path.slice(0, -1) : row.path;
+		const dir = fsr.real(resolve(stem));
+		const real = flatPath(star && /[\\/]$/.test(stem) && !dir.endsWith(sep) ? dir + sep : dir);
+		// Only an allow row is dropped (the parser already refuses one that reaches there, so this is a link now): a block or ask row on any path stays, and wins.
+		if (row.do === "allow" && rowReachesProtected(real, star, prot)) return [];
+		return [{ row, covers: (p: string) => (star ? flatPath(p).startsWith(real) : underPath(flatPath(p), real)) }];
+	});
+}
+
+/** The ids of the outside rows that are dead at the gate (`liveOutsideRows`), for the gate marker's `rowsIgnored` (#101); when they cannot be resolved, every allow row. */
+export function deadOutsideRows(rows: OutsideRow[], env: Readonly<Record<string, string | undefined>>, fsr = new RealPaths()): string[] {
+	try {
+		const live = new Set(liveOutsideRows(rows, env, fsr).map((l) => l.row));
+		return rows.filter((r) => !live.has(r)).map((r) => r.id);
+	} catch {
+		return rows.filter((r) => r.do === "allow").map((r) => r.id);
+	}
 }
 
 const outsideVerdict = (row: OutsideRow, outside: string[]): GateVerdict => {

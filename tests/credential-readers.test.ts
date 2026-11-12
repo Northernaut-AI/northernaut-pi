@@ -2854,7 +2854,8 @@ describe("#80: a program the gate does not know as a wrapper no longer hides a r
 		for (const w of WRAPPERS) for (const inner of ["rg --hidden FAKE", "git log -p", "git show HEAD", "grep -r FAKE .", "rg -uu FAKE"]) assert.ok(await crewRefused(`${w} ${inner}`, d), `${w} ${inner}`);
 	});
 	test("each is asked for a person when it names a credential file", async () => {
-		for (const w of WRAPPERS) for (const inner of ["cat .env", "head -n 1 .env", "grep FAKE .env", "tail .env"]) {
+		// `doas` is a dangerous command of its own (#101): a person is asked about that, before any path is named.
+		for (const w of WRAPPERS.filter((x) => x !== "doas")) for (const inner of ["cat .env", "head -n 1 .env", "grep FAKE .env", "tail .env"]) {
 			assert.ok(await asPerson(`${w} ${inner}`, d, undefined, ".env"), `${w} ${inner}`);
 			assert.ok(await crewRefused(`${w} ${inner}`, d, undefined, ".env"), `${w} ${inner}`);
 		}
