@@ -9,7 +9,8 @@ import { ALLOW_LIST, GATE_ROWS, GATE_RULES_SCHEMA, LIST_CLASSES, commandVerdict,
 import { bashTrace } from "./bash-trace.ts";
 import { sh } from "./sh.ts";
 
-/** ADR 0008 phase 3b: the allow list, classes R and T, applied per part behind `list: 1` of CREW_COMMAND_RULES. */
+/** ADR 0008 phase 3b: the allow list, classes R and T, applied per part behind `list: 1` of CREW_COMMAND_RULES. Class X (phase 3c) has its own file, `gate-class-x.test.ts`. */
+const RT = ALLOW_LIST.filter((e) => e.class !== "X");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "gate-list-")));
 const proj = join(root, "proj");
 const crewHome = join(root, "crew-home");
@@ -102,12 +103,12 @@ const ENTRIES: Record<string, { ok: string[]; not: string[] }> = {
 
 describe("every entry: its commands are allowed with its id as the part's rule, and only with the options it names", () => {
 	test("each entry of ALLOW_LIST has cases here, and a row an owner may turn off", () => {
-		assert.deepEqual(Object.keys(ENTRIES).sort(), ALLOW_LIST.map((e) => e.id).sort());
+		assert.deepEqual(Object.keys(ENTRIES).sort(), RT.map((e) => e.id).sort());
 		const rows = GATE_ROWS.filter((r) => r.kind === "list");
 		assert.deepEqual(rows.map((r) => r.id).sort(), ALLOW_LIST.map((e) => e.id).sort());
-		assert.equal(rows.length, 27);
+		assert.deepEqual([RT.length, rows.length], [27, 57]);
 		for (const r of rows) assert.ok(!r.locked && r.reason && /^[A-Za-z0-9._:-]{1,64}$/.test(r.id), r.id);
-		assert.deepEqual([...new Set(ALLOW_LIST.map((e) => e.class))].sort(), [...LIST_CLASSES].sort());
+		assert.deepEqual([...new Set(RT.map((e) => e.class))].sort(), [...LIST_CLASSES].sort());
 		assert.deepEqual(ALLOW_LIST.filter((e) => e.class === "T").map((e) => e.id), ["list:gofmt"]);
 	});
 	for (const [id, { ok, not }] of Object.entries(ENTRIES)) {
@@ -275,16 +276,16 @@ describe("off, the schema and the marker", () => {
 		judged("uname -s", off(["list:uname"]));
 		assert.deepEqual(parts("docker info", off(["list:uname"])), ["list:docker-info"]);
 		judged("gofmt -l go", off(["list:gofmt", "list:find"]));
-		for (const e of ALLOW_LIST) judged(ENTRIES[e.id].ok[0], off(ALLOW_LIST.map((x) => x.id)));
+		for (const e of RT) judged(ENTRIES[e.id].ok[0], off(ALLOW_LIST.map((x) => x.id)));
 		assert.equal(verdict("ls", off(ALLOW_LIST.map((x) => x.id))).rule, "readonly", "step 5 is no list entry: no owner turns it off");
 		const read = parseCommandRules(rules({ off: ["list:uname", "list:gofmt", "list:shfmt", "list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"] }), { CREW_HOME: crewHome });
 		assert.ok(read.status === "ok");
 		assert.deepEqual([read.rules.off, read.offIgnored], [["list:uname", "list:gofmt"], ["list:shfmt", "list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"]]);
 	});
-	test("schema 4; listClasses names R and T only when per-part allowing is live", () => {
-		assert.equal(GATE_RULES_SCHEMA, 4);
+	test("schema 5; listClasses names R and T only when per-part allowing is live", () => {
+		assert.equal(GATE_RULES_SCHEMA, 5);
 		const m = (over: Record<string, string | undefined>, r: string | null = rules()) => gateMarker({ CREW_HOME: crewHome, PATH: SAFE_PATH, ...(r === null ? {} : { CREW_COMMAND_RULES: r }), ...over });
-		assert.deepEqual([m({}).schema, m({}).list, m({}).listLive, m({}).listClasses, m({}).path], [4, 1, true, ["R", "T"], null]);
+		assert.deepEqual([m({}).schema, m({}).list, m({}).listLive, m({}).listClasses, m({}).path], [5, 1, true, ["R", "T"], null]);
 		assert.deepEqual([m({ PATH: "" }).listLive, m({ PATH: "" }).listClasses], [false, []]);
 		assert.deepEqual([m({ CDPATH: "/x" }).listLive, m({ CDPATH: "/x" }).listClasses], [false, []]);
 		assert.deepEqual([m({}, rules({ list: 0 })).listLive, m({}, rules({ list: 0 })).listClasses], [false, []]);
@@ -433,7 +434,7 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 		writeFileSync(join(pin, ".gofmt"), "PWNED\n");
 	};
 	test("every entry has a pin that runs: with the plants each tool gives the same result, prints no planted text and makes no file", () => {
-		assert.deepEqual(Object.keys(PINS).sort(), ALLOW_LIST.map((e) => e.id).sort());
+		assert.deepEqual(Object.keys(PINS).sort(), RT.map((e) => e.id).sort()); // class X runs the repo's code by definition: no pin
 		const before = new Map(Object.values(PINS).flat().map((p) => [p, runTool(p.argv)]));
 		mkdirSync(join(pin, ".docker"), { recursive: true });
 		plant();

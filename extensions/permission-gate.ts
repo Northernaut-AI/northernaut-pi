@@ -29,6 +29,8 @@
  *   6b. any other environment reader (`readsEnvironment`: `env VAR=x cmd`, process.env..., any link that cannot be resolved):
  *      ask, never Jev, which rates printing a secret as safe. With no UI (crew steps) that is the plain unchecked refusal.
  *   7. Jev rates it >= 30% destructive, or Jev is unavailable: ask.
+ * - crew roles, `list: 1` with `run: 1` (ADR 0008 phase 3c): class X of the allow list (the repo's scripts and test runners) is allowed per part; on a host step only with a scrubbed
+ *   environment (else the command is judged, rule `env-not-scrubbed`), with CREW_SANDBOX only through sandbox-bash.
  * - crew roles, CREW_COMMAND_RULES (ADR 0008 phase 2b): `off`, owner block, ask and exact allow rows, outside rows, and the shadow exposes and runsCode fields; see README.
  * - read/grep/find/ls: the path is a credential file in the home folder (for grep and find also a folder above one), or a git config
  *   file whose URLs hold a token (for grep and find also any repository or submodule config below the path, #55): ask (#53). For crew roles also a
@@ -54,7 +56,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GATE_MARKER, markOncePerSession, sandboxVerdict } from "./lib/markers.ts";
 import { piShells } from "./lib/pi-shell.ts";
-import { FS_BUDGET, GATE_RULES_SCHEMA, LIST_CLASSES, RealPaths, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, deadOutsideRows, isTier2Path, parseAllowedCommands, perPartBlocker, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
+import { FS_BUDGET, GATE_RULES_SCHEMA, LIST_CLASSES, RealPaths, classXBlocker, crewCommandRules, type GateVerdict, askVerdict, bashSkipsDotfiles, commandName, commandVerdict, crewStateHit, crewStateNote, crewTier2Extra, deadOutsideRows, isTier2Path, parseAllowedCommands, perPartBlocker, parseTier2Globs, ruleNote, toolReadsCredential } from "./lib/gate-rules.ts";
 import { appendGateLog, gateLogLine, logRating } from "./lib/gate-log.ts";
 
 const JEV_THRESHOLD = 0.3;
@@ -135,6 +137,9 @@ function packageVersion(): string {
 	}
 }
 
+/** Pi's shell settings in either view (`piShells`) that class X cannot trust: a `shellCommandPrefix` (runs before every command), a `shellPath` that is not bash, or settings that cannot be read. */
+const piShellChanged = (cwd: string) => piShells(cwd).some((shell) => !shell || !!shell.shellCommandPrefix || (!!shell.shellPath && commandName(shell.shellPath) !== "bash"));
+
 /** What the gate read of one variable crew sends: whether it is set, how many entries it held and how many were accepted (never the values). */
 function listVar(raw: string | undefined, accepted: (raw: string | undefined) => string[]) {
 	let sent: number | null = null;
@@ -153,11 +158,11 @@ const shadowOnly = (v: 0 | 1 | "shadow" | undefined) => (v === undefined ? null 
 /**
  * The `northernaut.gate` marker (ADR 0008 decision 6 item 4). `rules`: `ok`, `unreadable` (`why` says what; nothing but a read-only command runs) or `absent`.
  * With `ok`, the echo of what crew sent and the gate read: `rows` by `do`, `outside` and `off` (accepted) counts, `list`, `run`, `exposes`, `runsCode` (null when not sent),
- * `offIgnored` (unknown or locked `off` ids; `off` plus its length is the count crew sent, duplicates included) and `rowsIgnored` (the ids of outside rows that are dead at the gate: an allow row that resolves into a protected folder; `outside` does not count them). `listLive` is true only when `list` is 1 and part-by-part allowing is really active (a command whose parts are all read-only, a `cd` into the project, an owner's exact row or an allow-list entry), and `listClasses` then names the allow-list classes that apply (`["R", "T"]`; empty when it is off); `path` names why it is off
- * (`PATH` with an empty, relative or project-internal entry, `CDPATH` set, or `BASH_ENV`, `SHELLOPTS`, `BASHOPTS` or an exported function set), else null. `run` still changes nothing.
+ * `offIgnored` (unknown or locked `off` ids; `off` plus its length is the count crew sent, duplicates included) and `rowsIgnored` (the ids of outside rows that are dead at the gate: an allow row that resolves into a protected folder; `outside` does not count them). `listLive` is true only when `list` is 1 and part-by-part allowing is really active (a command whose parts are all read-only, a `cd` into the project, an owner's exact row or an allow-list entry), and `listClasses` then names the allow-list classes that apply (`["R", "T"]`, and `"X"` too when `run` is 1 and, on a host step, the environment is scrubbed, or with CREW_SANDBOX the active bash is sandbox-bash, `sandboxBash`; empty when it is off); `path` names why it is off
+ * (`PATH` with an empty, relative or project-internal entry, `CDPATH` set, or `BASH_ENV`, `SHELLOPTS`, `BASHOPTS` or an exported function set), else null.
  * `vars` is what the gate reads of the other variables. Crew refuses a step that sent a field this marker does not echo.
  */
-export function gateMarker(env: NodeJS.ProcessEnv) {
+export function gateMarker(env: NodeJS.ProcessEnv, sandboxBash = false, piShell = false) {
 	const read = crewCommandRules(env);
 	const r = read.status === "ok" ? read.rules : undefined;
 	const path = r?.list === 1 ? perPartBlocker(env, process.cwd(), new RealPaths(FS_BUDGET)) ?? null : null;
@@ -172,7 +177,7 @@ export function gateMarker(env: NodeJS.ProcessEnv) {
 		list: r?.list ?? null,
 		run: r?.run ?? null,
 		listLive: r?.list === 1 && path === null,
-		listClasses: r?.list === 1 && path === null ? [...LIST_CLASSES] : [],
+		listClasses: r?.list === 1 && path === null ? [...LIST_CLASSES, ...(classXBlocker(r, env, sandboxBash, piShell) ? [] : ["X" as const])] : [],
 		exposes: shadowOnly(r?.exposes),
 		runsCode: shadowOnly(r?.runsCode),
 		rows: r?.sent.rows ? { block: count("block"), ask: count("ask"), allow: count("allow") } : null,
@@ -202,11 +207,13 @@ type Blocked = { block: true; reason: string } | undefined;
 /** One bash or powershell call: the sandbox check, the order function, and Jev for what the rules leave to it. */
 async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: Record<string, unknown> }, ctx: ExtensionContext, role: string | undefined): Promise<{ result: Blocked; decision: "allow" | "refuse" | "judge-allow" | "judge-ask"; rule: string; jev?: number | "unavailable"; exposes?: number | null; runsCode?: boolean; parts?: string[] }> {
 	const tool = event.toolName as "bash" | "powershell";
+	let active = false;
 	if (process.env.CREW_SANDBOX) {
 		// powershell: sandbox-bash registers none, so any powershell tool runs on the host.
 		let why: string | undefined = tool === "powershell" ? "powershell tools run on the host, not in the sandbox" : undefined;
 		try {
 			const v = tool === "bash" ? sandboxVerdict(pi, SIBLING_SANDBOX_BASH) : undefined;
+			active = v?.active === true; // a foreign powershell extension makes this false, as in the marker: class X is then unlisted per call too
 			if (v && (v.reason === "no-bash-tool" || v.reason === "bash-not-sandbox")) why = `the active bash tool is ${v.source ?? "missing"}, not sandbox-bash`;
 		} catch (e) {
 			why = `the active bash tool could not be checked (${e instanceof Error ? e.message : String(e)})`;
@@ -214,7 +221,8 @@ async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: R
 		if (why) return { result: { block: true, reason: ruleNote(`bash-not-sandbox: blocked, ${why}: this step must run in the sandbox`, "bash-not-sandbox") }, decision: "refuse", rule: "bash-not-sandbox" };
 	}
 	const v = commandVerdict({
-		tool, input: event.input, cwd: ctx.cwd, role, env: process.env,
+		// `active`: sandbox-bash is the one bash and no foreign powershell exists (the marker's fact); class X needs it with CREW_SANDBOX.
+		tool, input: event.input, cwd: ctx.cwd, role, env: process.env, sandboxBash: !!process.env.CREW_SANDBOX && tool === "bash" && active, piShellChanged: piShellChanged(ctx.cwd),
 		// Pi's shell settings decide too, a project file only to be stricter (#75); bash's `*` matches no dotfile (#66).
 		skipsDotfiles: (command) => piShells(ctx.cwd).every((shell) => bashSkipsDotfiles(command, shell)),
 	});
@@ -238,7 +246,15 @@ async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: R
 }
 
 export default function (pi: ExtensionAPI) {
-	if (process.env.CREW_ROLE) markOncePerSession(pi, GATE_MARKER, () => gateMarker(process.env), gateMarkerFailed);
+	// A check of the active bash that throws counts as not sandbox-bash: class X is then not named in the marker.
+	const sandboxBash = () => {
+		try {
+			return sandboxVerdict(pi, SIBLING_SANDBOX_BASH).active;
+		} catch {
+			return false;
+		}
+	};
+	if (process.env.CREW_ROLE) markOncePerSession(pi, GATE_MARKER, () => gateMarker(process.env, !!process.env.CREW_SANDBOX && sandboxBash(), piShellChanged(process.cwd())), gateMarkerFailed);
 	pi.on("tool_call", async (event, ctx) => {
 		const role = process.env.CREW_ROLE;
 		if (event.toolName === "bash" || event.toolName === "powershell") {

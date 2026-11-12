@@ -462,10 +462,15 @@ describe("globMatcher: linear time, same meaning", () => {
 		assert.ok(globMatcher("a[!0-9]", true).test("ab") && !globMatcher("a[!0-9]", true).test("a1"));
 	});
 	test("M2: **a x10 + b runs under 50 ms", () => {
-		const start = Date.now();
-		assert.equal(globMatcher(`${"**a".repeat(10)}b`).test("a".repeat(5000)), false);
-		assert.equal(globMatcher(`${"*a".repeat(30)}b`, true).test("a".repeat(255)), false);
-		assert.ok(Date.now() - start < 50, `took ${Date.now() - start} ms`);
+		// Best of 3 against the same bound: a backtracking blow-up is exponential and misses 50 ms in every run, a loaded machine only in some.
+		const took: number[] = [];
+		for (let i = 0; i < 3; i++) {
+			const start = Date.now();
+			assert.equal(globMatcher(`${"**a".repeat(10)}b`).test("a".repeat(5000)), false);
+			assert.equal(globMatcher(`${"*a".repeat(30)}b`, true).test("a".repeat(255)), false);
+			took.push(Date.now() - start);
+		}
+		assert.ok(Math.min(...took) < 50, `took ${took.join(", ")} ms`);
 	});
 
 	test("merged ** keeps the meaning and is fast", () => {
