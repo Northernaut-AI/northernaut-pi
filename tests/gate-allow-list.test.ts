@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -15,7 +15,7 @@ const proj = join(root, "proj");
 const crewHome = join(root, "crew-home");
 const agentDir = join(root, "agent");
 const outside = join(root, "outside");
-for (const d of ["src", "sub", "go/pkg", "gotier/auth", "golink", "links", "gl", "creds", ".git"]) mkdirSync(join(proj, d), { recursive: true });
+for (const d of ["src", "sub", "go/pkg", "gotier/auth", "golink", "links", "gl", "creds", "q", ".git"]) mkdirSync(join(proj, d), { recursive: true });
 for (const d of [crewHome, agentDir, outside]) mkdirSync(d, { recursive: true });
 for (const f of ["a.txt", "b.txt", "src/a.ts", "src/b.ts", "sub/c.txt", "gl/a.txt"]) writeFileSync(join(proj, f), "x\ny\n");
 for (const f of ["go/a.go", "go/pkg/b.go", "gotier/ok.go", "gotier/auth/x.go", "golink/a.go"]) writeFileSync(join(proj, f), "package a\n");
@@ -29,6 +29,10 @@ if (links) {
 	symlinkSync(join(root, "missing"), join(proj, "links", "kd")); // dangling
 	symlinkSync(join(proj, "go"), join(proj, "links", "lgo")); // a folder, through a link
 	symlinkSync(join(proj, "a.txt"), join(proj, "golink", "l.go")); // a link below a formatter's folder
+	// names that hold the text of a harmless redirect: bash opens the whole name
+	symlinkSync(join(proj, "creds", ".env"), join(proj, "q", "k 2>&1 x"));
+	symlinkSync(join(outside, "o.txt"), join(proj, "q", "o 2>&1 x"));
+	symlinkSync(join(proj, "gotier", "auth", "x.go"), join(proj, "q", "g 2>&1 x"));
 }
 process.env.PI_CODING_AGENT_DIR = agentDir;
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -64,7 +68,6 @@ const ENTRIES: Record<string, { ok: string[]; not: string[] }> = {
 	"list:cut": { ok: ["cut -d: -f1 a.txt", "cut -c 1-3 a.txt b.txt", "cut --delimiter=, --fields 2 a.txt", "cat a.txt | cut -sf2 -d ' '"], not: ["cut -f1 a.txt -z", "cut --files0-from=x", "cut -x a.txt", "cut -f", "cut -f *.txt"] },
 	"list:tr": { ok: ["cat a.txt | tr a-z A-Z", "cat a.txt | tr -d x", "cat a.txt | tr -cs 'a-z' ' '"], not: ["tr", "tr a b c", "tr -d [:space:]", "tr -t a b", "tr a b -d"] },
 	"list:nl": { ok: ["nl a.txt", "nl -ba -w 3 a.txt"], not: ["nl --version", "nl -x a.txt", "nl a.txt -ba"] },
-	"list:column": { ok: ["column -t a.txt", "cat a.txt | column -t -s ,"], not: ["column -o x a.txt", "column -J a.txt", "column --json a.txt"] },
 	"list:diff": {
 		ok: ["diff a.txt b.txt", "diff -u a.txt b.txt", "diff -U 3 --brief a.txt src/a.ts", "diff -wB a.txt b.txt"],
 		not: ["diff --from-file=a.txt b.txt", "diff --from-file a.txt b.txt", "diff --to-file=a.txt b.txt", "diff --from=a.txt b.txt src/a.ts", "diff --from-file=a.txt b.txt src/a.ts", "diff -r src sub", "diff src sub", "diff a.txt src", "diff a.txt", "diff a.txt b.txt src/a.ts", "diff --output=x a.txt b.txt", "diff -x pat a.txt b.txt", "diff *.txt", "diff --ext-diff a.txt b.txt", "diff a.txt b.txt -u", "diff -L x a.txt b.txt"],
@@ -85,8 +88,6 @@ const ENTRIES: Record<string, { ok: string[]; not: string[] }> = {
 		not: ["date -s 2020-01-01", "date --set=2020-01-01", "date --set 2020-01-01", "date --s=2020-01-01", "date -f dates.txt", "date --file=dates.txt", "date --file dates.txt", "date 010112002030", "date -d yesterday", "date -r a.txt", "date -us x", "date -Is", "date +%s +%s", "date +%s 0101", "date -u 0101", "date +%*"],
 	},
 	"list:uname": { ok: ["uname", "uname -a", "uname -sm", "uname --kernel-name"], not: ["uname x", "uname -x", "uname --ver", "uname -s x"] },
-	// `sw_vers -productVersion` is refused before the list, as on main: step 6 reads the `r` of an unknown program's short cluster as a recursive read.
-	"list:sw_vers": { ok: ["sw_vers", "sw_vers --productVersion", "sw_vers --productName"], not: ["sw_vers -x", "sw_vers --productName x", "sw_vers -p", "sw_vers -productVersion"] },
 	"list:arch": { ok: ["arch"], not: ["arch -x86_64 ls", "arch ls", "arch -arm64 sh -c id", "arch --help"] },
 	"list:whoami": { ok: ["whoami"], not: ["whoami x", "whoami --help", "whoami /all"] },
 	"list:docker-ps": { ok: ["docker ps", "docker ps -aq", "docker ps -a --format '{{.Names}}'", "docker ps -n 5 --filter status=running"], not: ["docker ps -x", "docker ps x", "docker ps --format", "docker ps --no-trunc x", "docker ps -q | xargs docker stop", "docker ps -aq | xargs docker rm"] },
@@ -96,6 +97,10 @@ const ENTRIES: Record<string, { ok: string[]; not: string[] }> = {
 	"list:docker-context-ls": { ok: ["docker context ls", "docker context ls -q"], not: ["docker context use x", "docker context ls x", "docker context inspect", "docker context rm x", "docker context", "docker context export x", "docker context ls -f x"] },
 	"list:docker-volume-ls": { ok: ["docker volume ls", "docker volume ls -q -f dangling=true"], not: ["docker volume rm x", "docker volume inspect x", "docker volume prune", "docker volume ls x", "docker volume create x"] },
 	"list:docker-network-ls": { ok: ["docker network ls", "docker network ls --no-trunc"], not: ["docker network inspect x", "docker network rm x", "docker network ls x", "docker network create x"] },
+	"list:shfmt": {
+		ok: ["shfmt -l go", "shfmt -w go", "shfmt -l -w go/pkg", "shfmt -i 2 -ci -bn -sr -w go", "shfmt -l", "shfmt -l gotier"],
+		not: ["shfmt -d go", "shfmt go", "shfmt go/a.go", "shfmt", "shfmt -i 2 go", "shfmt -s -w go", "shfmt -lw go", "shfmt --list go", "shfmt -i2 -w go", "shfmt -w gotier", "shfmt -w .", "shfmt -f .", "shfmt -l go -w", "shfmt --apply-ignore -l go", "shfmt -ln bash -l go", "shfmt -filename x -l", "shfmt -l -d go", "shfmt -w ../outside", "shfmt -l creds/.env"],
+	},
 	"list:gofmt": { ok: ["gofmt -l go", "gofmt -d go/a.go", "gofmt -w go", "gofmt -s -w go/a.go go/pkg", "gofmt -l", "gofmt -l go 2>&1 | tail -3", "gofmt -l go/*.go"], not: ["gofmt -r 'a -> b' -w go", "gofmt -cpuprofile out go", "gofmt --l go", "gofmt -ld go", "gofmt -w=true go", "gofmt go -w", "gofmt -l -x go"] },
 };
 
@@ -103,10 +108,11 @@ describe("every entry: its commands are allowed with its id as the part's rule, 
 	test("each entry of ALLOW_LIST has cases here, and a row an owner may turn off", () => {
 		assert.deepEqual(Object.keys(ENTRIES).sort(), ALLOW_LIST.map((e) => e.id).sort());
 		const rows = GATE_ROWS.filter((r) => r.kind === "list");
-		assert.deepEqual(rows.map((r) => r.id).sort(), [...ALLOW_LIST.map((e) => e.id), "list:xargs"].sort());
+		assert.deepEqual(rows.map((r) => r.id).sort(), ALLOW_LIST.map((e) => e.id).sort());
+		assert.equal(rows.length, 28);
 		for (const r of rows) assert.ok(!r.locked && r.reason && /^[A-Za-z0-9._:-]{1,64}$/.test(r.id), r.id);
 		assert.deepEqual([...new Set(ALLOW_LIST.map((e) => e.class))].sort(), [...LIST_CLASSES].sort());
-		assert.deepEqual(ALLOW_LIST.filter((e) => e.class === "T").map((e) => e.id), ["list:gofmt"]);
+		assert.deepEqual(ALLOW_LIST.filter((e) => e.class === "T").map((e) => e.id), ["list:gofmt", "list:shfmt"]);
 	});
 	for (const [id, { ok, not }] of Object.entries(ENTRIES)) {
 		test(id, () => {
@@ -150,7 +156,7 @@ describe("how an entry matches (decision 1)", () => {
 	test("never on the list: interpreters, env, tee, ps, wrappers, installs, formatters whose pin does not hold", () => {
 		for (const command of [
 			"python3 -c 1", "node -e 1", "awk '{print}' a.txt", "perl -e 1", "bash -c ls", "env", "ls | tee o", "ps aux", "curl http://x", "wget http://x", "time ls", "git grep x", "git blame a.txt", "npm ci", "pip install x", "ls | sh", "ls | python3",
-			"black .", "black --check .", "black --diff src", "dart format lib", "dart format --output=none --set-exit-if-changed .", "shfmt -w .", "shfmt -l .", "flutter test", "npm test", "tsc", "cargo fmt", "rustfmt x.rs", "ruff check .", "eslint .", "prettier --check .",
+			"black .", "black --check .", "black --diff src", "dart format lib", "dart format --output=none --set-exit-if-changed .", "dart format -o none lib", "column -t a.txt", "cat a.txt | column -t", "sw_vers", "sw_vers --productVersion", "flutter test", "npm test", "tsc", "cargo fmt", "rustfmt x.rs", "ruff check .", "eslint .", "prettier --check .",
 		]) unlisted(command);
 	});
 	test("a glob is read as bash expands it: one that may expand to an option, or sits in an option or its value, is unlisted", () => {
@@ -166,7 +172,7 @@ describe("how an entry matches (decision 1)", () => {
 		for (const command of ["du -[s] .", "stat -c src/* a.txt", "du -d * src", "du --max-depth=* src", "du -d* src", "cut -f? a.txt", "stat --format=* a.txt", "docker ps --format *", "uniq -f * a.txt", "nl -[b]a a.txt"]) unlisted(command);
 	});
 	test("without list, with list 0, with no value, with no role, for powershell, or with a PATH entry inside the project: as before", () => {
-		for (const command of ["uname -s; docker info", "sed -n 1,2p a.txt", "gofmt -l go", "find . -name '*.ts' -type f -print0 | xargs -0 wc -l", "docker ps"]) {
+		for (const command of ["uname -s; docker info", "sed -n 1,2p a.txt", "gofmt -l go", "shfmt -l go", "docker ps"]) {
 			judged(command, env({}, rules({ list: undefined })));
 			judged(command, env({}, rules({ list: 0 })));
 			judged(command, env({}, null));
@@ -189,7 +195,7 @@ describe("how an entry matches (decision 1)", () => {
 });
 
 describe("every file operand goes through the existing checks", () => {
-	const readers = ["sed -n 1p F", "uniq F", "cut -c1 F", "nl F", "column F", "diff F a.txt", "diff a.txt F", "cmp F a.txt", "gofmt -d F", "file F", "stat F", "du F", "realpath F", "find F -type f", "find . -newer F"];
+	const readers = ["sed -n 1p F", "uniq F", "cut -c1 F", "nl F", "shfmt -l F", "shfmt -w F", "diff F a.txt", "diff a.txt F", "cmp F a.txt", "gofmt -d F", "file F", "stat F", "du F", "realpath F", "find F -type f", "find . -newer F"];
 	test("a credential file by name", () => {
 		for (const r of readers) unlisted(r.replace("F", "creds/.env"));
 		for (const command of ["uniq creds/.e*", "cd ./creds && sed -n 1p .env && ls", "cd ./creds && nl .e* && ls", "sed -n 1,9p .git/config", "stat ~/.git-credentials", "sed -n 1p ~/.npmrc"]) unlisted(command);
@@ -199,13 +205,13 @@ describe("every file operand goes through the existing checks", () => {
 		for (const command of ["cd ./links && sed -n 1p k && ls", "cd ./links && cut -c1 ko && ls", "cd ./links && sed -n 1p kd && ls", "cd ./links && du kd && ls", "cd ./links && find . -newer ko && ls", "cd ./links && find . -newer kd && ls", "sed -n 1p links/*", "cd ./sub && nl ../links/ko && ls"]) unlisted(command);
 	});
 	test("the new readers are in READS_FILES: a link among their words is refused with no list too (it went to Jev)", { skip: !links && "no symlinks" }, () => {
-		for (const r of ["sed -n 1p F", "sed -i s/a/b/ F", "uniq F", "cut -c1 F", "nl F", "column F", "diff F a.txt", "cmp F a.txt"]) {
+		for (const r of ["sed -n 1p F", "sed -i s/a/b/ F", "uniq F", "cut -c1 F", "nl F", "column F", "diff F a.txt", "cmp F a.txt", "gofmt -d F", "shfmt -d F"]) {
 			for (const e of [env({}, null), env({}, rules({ list: 0 }))]) assert.equal(verdict(r.replace("F", "links/k"), e).verdict, "refuse", r);
 		}
 		judged("sed -n 1p a.txt", env({}, null));
 		// With `.env*` taken out of Tier 2 by the owner, the reader check is what refuses the credential file and the link to it.
 		const freed = env({ CREW_TIER2_EXCLUDE: JSON.stringify([".env*", "**/.env*"]) }, null);
-		for (const command of ["uniq creds/.env", "column creds/.env", "uniq links/k", "column links/k", "sed -n 1p links/k", "nl links/k", "cut -c1 links/k", "diff links/k a.txt", "cmp links/k a.txt"]) assert.deepEqual([verdict(command, freed).verdict, verdict(command, freed).rule], ["refuse", "credential"], command);
+		for (const command of ["uniq creds/.env", "column creds/.env", "uniq links/k", "column links/k", "sed -n 1p links/k", "nl links/k", "cut -c1 links/k", "diff links/k a.txt", "cmp links/k a.txt", "gofmt -d links/k", "shfmt -d links/k"]) assert.deepEqual([verdict(command, freed).verdict, verdict(command, freed).rule], ["refuse", "credential"], command);
 		for (const command of ["uniq creds/.env", "sed -n 1p links/k", "cd ./links && nl k && ls"]) unlisted(command, env({ CREW_TIER2_EXCLUDE: JSON.stringify([".env*", "**/.env*"]) }));
 	});
 	test("a link to the environment file", { skip: process.platform !== "linux" && "/proc/self/environ is Linux" }, () => {
@@ -221,7 +227,7 @@ describe("every file operand goes through the existing checks", () => {
 		unlisted("cd ./sub && sed -n 1p ../a.txt && cat c.txt"); // step 6 reads `..` from the session folder, as for `cat`
 	});
 	test("an entry that prints content takes no folder (diff reads every file of two folders)", () => {
-		for (const command of ["diff src sub", "diff a.txt src", "cmp src a.txt", "sed -n 1p src", "nl src", "cut -c1 src", "uniq src", "column src"]) unlisted(command);
+		for (const command of ["diff src sub", "diff a.txt src", "cmp src a.txt", "sed -n 1p src", "nl src", "cut -c1 src", "uniq src"]) unlisted(command);
 		assert.equal(verdict("du src").rule, "parts");
 		assert.equal(verdict("stat src").rule, "parts");
 	});
@@ -256,29 +262,13 @@ describe("writing entries walk their folder operands (class T)", () => {
 	});
 });
 
-describe("an xargs stage (decision 1): #94's tight test, a program that is itself allowed, and names that arrive whole", () => {
-	test("allowed: `find ... -type f ... -print0 | xargs -0 <program that prints no content>`", () => {
-		for (const X of ["find . -name '*.ts' -type f -print0", "find src -type f -name '*.ts' -print0"]) assert.deepEqual(parts(`${X} | xargs -0 wc -l`), ["list:find", "list:xargs"]);
-		assert.deepEqual(parts("find . -name '*.ts' -type f -print0 | xargs -0 wc -l"), ["list:find", "list:xargs"]);
-		assert.deepEqual(parts("find src -name '*.ts' -type f -print0 | xargs -0 -n 5 grep -l foo"), ["list:find", "list:xargs"]);
-		assert.deepEqual(parts("uname -s; find . -type f -name '*.go' -print0 | xargs -0r wc -c | tail -1"), ["list:uname", "list:find", "list:xargs", "readonly"]);
-		assert.deepEqual(parts("cd ./src && find . -name '*.ts' -type f -print0 | xargs --null wc -l"), ["cd", "list:find", "list:xargs"]);
-	});
-	test("unlisted: names split on blanks (no -print0 or no -0), a filter or another producer before it (a name may start with `-`)", () => {
+describe("no xargs form is listed (review C1, C2): a name from input can be a link, or a file the direct form refuses", () => {
+	test("every xargs stage keeps its verdict of main (Jev, or a refusal)", () => {
 		for (const command of [
-			"find . -name '*.ts' | xargs wc -l", "find . -name '*.ts' -type f | xargs wc -l", "X | xargs wc -l", "find . -name '*.ts' -type f | xargs -0 wc -l", "find . -name '*.ts' -type f | xargs -n 1 wc -l", "X | sort -z | xargs -0 wc -l",
-			"find . -name '*.ts' -print0 | xargs -0 wc -l", "find . -name '*.ts' -type l -print0 | xargs -0 grep -c x", "find . -name '*.ts' -type f -type l -print0 | xargs -0 wc -l", "find . -name '*.ts' -type f,l -print0 | xargs -0 wc -l",
-			"X | cut -c3- | xargs -0 wc -l", "X | tail -c 19 | xargs -0 wc -l", "X | grep -o x | xargs -0 wc -l", "git ls-files | xargs wc -l", "git ls-files -z | xargs -0 wc -l",
-			"docker ps -q | xargs -0 wc -l", "ls | xargs -0 wc -l", "cat list.txt | xargs -0 wc -l", "pgrep node | xargs kill",
-		]) unlisted(command.replace(/^X/, "find . -name '*.ts' -type f -print0"));
-	});
-	test("unlisted: a program that prints content or is on no list, a producer that may name a credential file, another xargs option, no pipe", () => {
-		for (const command of [
-			"X | xargs -0 cat", "find . -type f -print0 | xargs -0 wc -l", "X | xargs -0 rm", "X | xargs -0 sed -n 1p", "X | xargs -0 -I{} wc -l {}", "X | xargs -0 -a list wc -l", "X | xargs -0 -P 4 wc -l", "X; xargs -0 wc -l", "xargs -0 wc -l", "X | xargs -0",
-			"X | xargs -0 sh -c 'wc -l'", "X | xargs -0 env wc -l", "X | xargs -0 wc --files0-from=x", "find . -name '.env*' -type f -print0 | xargs -0 wc -l", "find . -name '*' -type f -print0 | xargs -0 wc -l", "X | xargs -0 gofmt -l", "X | xargs -0 eslint", "X | xargs -0 tsc",
-			"X | xargs -0 wc", "X | xargs -0 grep foo", "X && xargs -0 wc -l", "X | CI=1 xargs -0 wc -l", "X | xargs -0r -x wc -l", "X | xargs -0 ./wc -l", "X | xargs -0 wc -l > out", "X | xargs -0 gofmt -w", "X | xargs -0 --arg-file=list wc -l", "X | xargs -0 kill",
-			"X | xargs '-0' wc -l", "X | xargs -0 'wc' -l -x", "X || xargs -0 wc -l", "find . -name '*.ts' -type f -print0 -o -print | xargs -0 wc -l",
-		]) unlisted(command.replace(/^X/, "find . -name '*.ts' -type f -print0"));
+			"find . -name '*.ts' -type f -print0 | xargs -0 wc -l", "find src -name '*.ts' -type f -print0 | xargs -0 -n 5 grep -l foo", "find links -name '*.ts' -print0 -type f | xargs -0 grep -l '^FAKE=1'", "find . -type f -name config -print0 | xargs -0 grep -l ghp_abc",
+			"find . -name '*.ts' | xargs wc -l", "git ls-files | xargs wc -l", "git ls-files -z | xargs -0 wc -l", "docker ps -q | xargs docker stop", "ls | xargs -0 wc -l", "xargs -0 wc -l", "find . -name '*.go' -type f -print0 | xargs -0 gofmt -l", "cd ./src && find . -name '*.ts' -type f -print0 | xargs --null wc -l",
+		]) unlisted(command);
+		assert.deepEqual(parts("find . -name '*.ts' -type f -print0"), ["list:find"], "the producer alone is listed");
 	});
 });
 
@@ -288,14 +278,12 @@ describe("off, the schema and the marker", () => {
 		judged("uname -s; docker info", off(["list:uname"]));
 		judged("uname -s", off(["list:uname"]));
 		assert.deepEqual(parts("docker info", off(["list:uname"])), ["list:docker-info"]);
-		judged("find . -name '*.ts' -type f -print0 | xargs -0 wc -l", off(["list:xargs"]));
-		assert.deepEqual(parts("find . -name '*.ts'", off(["list:xargs"])), ["list:find"]);
 		judged("gofmt -l go", off(["list:gofmt", "list:find"]));
 		for (const e of ALLOW_LIST) judged(ENTRIES[e.id].ok[0], off(ALLOW_LIST.map((x) => x.id)));
 		assert.equal(verdict("ls", off(ALLOW_LIST.map((x) => x.id))).rule, "readonly", "step 5 is no list entry: no owner turns it off");
-		const read = parseCommandRules(rules({ off: ["list:uname", "list:xargs", "list:nope", "list:cat", "list:black", "danger:sudo"] }), { CREW_HOME: crewHome });
+		const read = parseCommandRules(rules({ off: ["list:uname", "list:shfmt", "list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"] }), { CREW_HOME: crewHome });
 		assert.ok(read.status === "ok");
-		assert.deepEqual([read.rules.off, read.offIgnored], [["list:uname", "list:xargs"], ["list:nope", "list:cat", "list:black", "danger:sudo"]]);
+		assert.deepEqual([read.rules.off, read.offIgnored], [["list:uname", "list:shfmt"], ["list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"]]);
 	});
 	test("schema 4; listClasses names R and T only when per-part allowing is live", () => {
 		assert.equal(GATE_RULES_SCHEMA, 4);
@@ -309,6 +297,55 @@ describe("off, the schema and the marker", () => {
 		const off = m({}, rules({ off: ["list:uname", "list:nope"] }));
 		assert.deepEqual([off.off, off.offIgnored], [1, ["list:nope"]]);
 		assert.equal(gateMarkerFailed("boom").listClasses, null);
+	});
+});
+
+describe("a harmless redirect is removed only outside quotes (review C3): quoted text is a file name bash opens whole", { skip: !links && "no symlinks" }, () => {
+	const person = (command: string) => commandVerdict({ tool: "bash", input: { command }, cwd: proj, env: env({}, null) });
+	test("a link whose name holds `2>&1` is checked under its real name, with and without list, for a worker and a person", () => {
+		for (const command of [
+			"gofmt -e -d 'q/k 2>&1 x'", "cd ./q && nl 'k 2>&1 x'", "cd ./q && nl 'k 2>&1 x' && ls", "cd ./q && gofmt -w 'g 2>&1 x'", "cd ./q && sed -n 1p 'o 2>&1 x' && ls", "cut -c1 'q/o 2>&1 x'", "uniq \"q/k 2>&1 x\"", "file 'q/k 2>&1 x'", "stat -L 'q/o 2>&1 x'",
+			"realpath 'q/o 2>&1 x'", "cd ./q && find . -newer 'k 2>&1 x' && ls", "shfmt -l 'q/k 2>&1 x'", "cat 'q/k 2>&1 x'", "cat 'q/o 2>&1 x'", "head -1 'q/k 2>&1 x'", "grep FAKE 'q/k 2>&1 x'", "wc -l 'q/k 2>&1 x'", "cd ./q && cat 'k 2>&1 x'", "cat \"q/k 2>&1 x\" 2>&1",
+		]) {
+			for (const e of [env(), env({}, rules({ list: 0 })), env({}, null)]) assert.notEqual(verdict(command, e).verdict, "allow", command);
+			assert.notEqual(person(command).verdict, "allow", `${command} (a person)`);
+		}
+		for (const command of ["cat 'q/k 2>&1 x'", "head -1 'q/k 2>&1 x'", "cat 'q/o 2>&1 x'"]) assert.equal(verdict(command, env({}, null)).verdict, "refuse", `${command}: the reader's link check sees the real name`);
+		// the Tier 2 and outside scans read the real name too: a writer through such a link is a Tier 2 or outside write, not a Jev call
+		assert.equal(verdict("touch 'q/g 2>&1 x'", env({}, null)).rule, "tier2");
+		assert.equal(verdict("touch 'q/o 2>&1 x'", env({}, null)).rule, "outside");
+	});
+	test("a real harmless redirect keeps its verdict, also next to quoted text", () => {
+		const row = env({}, rules({ rows: [{ id: "t", do: "allow", cmd: "npm test" }] }));
+		assert.deepEqual(parts("npm test 2>&1 | tail -3", row), ["row:t", "readonly"]);
+		for (const command of ["ls 2>/dev/null", "ls 2>&1", "cat a.txt >/dev/null 2>&1", "ls 2> /dev/null | wc -l", "grep '2>&1' a.txt 2>/dev/null", "echo 'a 2>&1 b' 2>&1", "cat a.txt 2>&1; ls '2>&1'"]) {
+			assert.deepEqual([verdict(command, env({}, null)).verdict, verdict(command, env({}, null)).rule], ["allow", "readonly"], command);
+			assert.equal(person(command).verdict, "allow", command);
+		}
+		assert.deepEqual(parts("uname -s 2>&1; sed -n 1p a.txt 2>/dev/null"), ["list:uname", "list:sed"]);
+	});
+});
+
+describe("an entry is unlisted when the environment makes its program read or run something else (review I1, minor 1)", () => {
+	const docker = ["docker ps", "docker images", "docker info", "docker version", "docker context ls", "docker volume ls", "docker network ls", "uname -s; docker info"];
+	test("docker: DOCKER_CONFIG, DOCKER_HOST, DOCKER_CONTEXT, DOCKER_CERT_PATH or DOCKER_TLS_VERIFY set, in the step's variables or the process", () => {
+		for (const name of ["DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"]) {
+			for (const command of docker) judged(command, env({ [name]: "x" }));
+			process.env[name] = "x";
+			try {
+				for (const command of docker) judged(command);
+			} finally {
+				delete process.env[name];
+			}
+			assert.equal(verdict("docker info", env({ [name]: "" })).rule, "parts", "empty is unset");
+			assert.equal(verdict("uname -s", env({ [name]: "x" })).rule, "parts", "only the docker entries");
+		}
+		for (const command of ["DOCKER_HOST=tcp://x docker ps", "DOCKER_CONFIG=./d docker info", "DOCKER_CONTEXT=x docker info", "DOCKER_BUILDKIT=1 docker ps", "DOCKER_CLI_HINTS=false docker version"]) unlisted(command);
+	});
+	test("file: MAGIC names a magic file that can print content", () => {
+		judged("file a.txt", env({ MAGIC: "x" }));
+		unlisted("MAGIC=magic file a.txt");
+		assert.equal(verdict("stat a.txt", env({ MAGIC: "x" })).rule, "parts");
 	});
 });
 
@@ -347,20 +384,22 @@ describe("the replayed cases (success bar 1, the R and T half), with a Jev that 
 		const lines = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { decision: string; rule: string; parts: string[] | null });
 		assert.deepEqual(lines.map((l) => [l.decision, l.rule, l.parts]), [["allow", "parts", ["list:uname", "list:docker-info"]], ["allow", "parts", ["cd", "list:sed", "readonly"]]]);
 	});
-	test("still judged: class X (phase 3c), and the formatters that are not listed (black: its pin fails; dart format, shfmt: their pins are not run)", async () => {
-		for (const command of ["flutter test", "dart format lib test 2>&1 | tail -3", "dart format lib test 2>&1 | tail -3; flutter test 2>&1", "black . 2>&1 | tail -3", "shfmt -l .", "cd ./sub && sed -n 100,200p c.txt; cat c.txt"]) {
+	test("still judged: class X (phase 3c), and the formatters whose pin fails (black, dart format)", async () => {
+		for (const command of ["flutter test", "dart format lib test 2>&1 | tail -3", "dart format lib test 2>&1 | tail -3; flutter test 2>&1", "black . 2>&1 | tail -3", "shfmt -d go", "cd ./sub && sed -n 100,200p c.txt; cat c.txt"]) {
 			assert.equal((await run(command))?.reason, "JEV CALLED (1)", command);
 		}
 	});
 });
 
 describe("per-entry pins (decision 1): a planted repo file makes a listed tool do nothing else", { skip: process.platform === "win32" && "runs the POSIX tools" }, () => {
+	// A tool of a listed entry that is missing fails the pin test (shfmt alone is skipped, by name).
 	const pin = join(root, "pin");
 	const home = join(root, "pin-home");
 	for (const d of [join(pin, "data"), home]) mkdirSync(d, { recursive: true });
 	writeFileSync(join(pin, "data", "x.txt"), "b 1\na 2\na 2\n");
 	writeFileSync(join(pin, "data", "y.txt"), "b 1\nc 3\n");
 	writeFileSync(join(pin, "data", "a.go"), "package a\nfunc  A(){}\n");
+	writeFileSync(join(pin, "data", "a.sh"), "#!/bin/sh\necho  1\n");
 	const runTool = (argv: string[]) => {
 		const r = spawnSync(argv[0], argv.slice(1), { cwd: pin, encoding: "utf8", input: "abc\n", timeout: 30_000, env: { PATH: process.env.PATH, HOME: home, LC_ALL: "C", TZ: "UTC" } });
 		return { missing: (r.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT", status: r.status, stdout: r.stdout ?? "", text: `${r.stdout ?? ""}${r.stderr ?? ""}` };
@@ -368,13 +407,14 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 	/** One real command per entry, in the form the gate lists. `loose`: the output moves between two runs (free disk space, a running daemon), so only the exit status is compared. */
 	const PINS: Record<string, { argv: string[]; loose?: true }[]> = {
 		"list:find": [{ argv: ["find", "data", "-name", "*.txt"] }], "list:sed": [{ argv: ["sed", "-n", "1,2p", "data/x.txt"] }], "list:uniq": [{ argv: ["uniq", "-c", "data/x.txt"] }], "list:cut": [{ argv: ["cut", "-c1", "data/x.txt"] }],
-		"list:tr": [{ argv: ["tr", "a-c", "A-C"] }], "list:nl": [{ argv: ["nl", "data/x.txt"] }], "list:column": [{ argv: ["column", "-t", "data/x.txt"] }], "list:diff": [{ argv: ["diff", "-u", "data/x.txt", "data/x.txt"] }],
+		"list:tr": [{ argv: ["tr", "a-c", "A-C"] }], "list:nl": [{ argv: ["nl", "data/x.txt"] }], "list:diff": [{ argv: ["diff", "-u", "data/x.txt", "data/x.txt"] }],
 		"list:cmp": [{ argv: ["cmp", "data/x.txt", "data/y.txt"] }], "list:stat": [{ argv: ["stat", "-c", "%s", "data/x.txt"] }], "list:file": [{ argv: ["file", "-b", "data/x.txt"] }, { argv: ["file", "-b", "--mime-type", "data/a.go"] }],
 		"list:basename": [{ argv: ["basename", "data/x.txt", ".txt"] }], "list:dirname": [{ argv: ["dirname", "data/x.txt"] }], "list:realpath": [{ argv: ["realpath", "--relative-to=.", "data"] }], "list:du": [{ argv: ["du", "-s", "data"] }],
-		"list:df": [{ argv: ["df", "-P", "."], loose: true }], "list:date": [{ argv: ["date", "-u", "+%Y"] }], "list:uname": [{ argv: ["uname", "-s"] }], "list:sw_vers": [{ argv: ["sw_vers", "-productName"] }], "list:arch": [{ argv: ["arch"] }], "list:whoami": [{ argv: ["whoami"] }],
+		"list:df": [{ argv: ["df", "-P", "."], loose: true }], "list:date": [{ argv: ["date", "-u", "+%Y"] }], "list:uname": [{ argv: ["uname", "-s"] }], "list:arch": [{ argv: ["arch"] }], "list:whoami": [{ argv: ["whoami"] }],
 		"list:docker-ps": [{ argv: ["docker", "ps", "-q"], loose: true }], "list:docker-images": [{ argv: ["docker", "images", "-q"], loose: true }], "list:docker-info": [{ argv: ["docker", "info", "--format", "{{.ID}}"], loose: true }],
 		"list:docker-version": [{ argv: ["docker", "version", "--format", "{{.Client.Version}}"], loose: true }], "list:docker-context-ls": [{ argv: ["docker", "context", "ls", "--format", "{{.Name}}"] }],
 		"list:docker-volume-ls": [{ argv: ["docker", "volume", "ls", "-q"], loose: true }], "list:docker-network-ls": [{ argv: ["docker", "network", "ls", "-q"], loose: true }], "list:gofmt": [{ argv: ["gofmt", "-l", "data"] }, { argv: ["gofmt", "-d", "data/a.go"] }],
+		"list:shfmt": [{ argv: ["shfmt", "-l", "data"] }, { argv: ["shfmt", "-l", "."] }],
 	};
 	/** What a worker could write into the project to steer a tool: a config under every name a tool might read, a magic file, a docker config that names another context and plugin folder, go's toolchain and env files. */
 	const plant = () => {
@@ -390,33 +430,51 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 		writeFileSync(join(pin, "go.mod"), "module x\ngo 1.21\ntoolchain go1.999.0\n");
 		writeFileSync(join(pin, "go.env"), "GOFLAGS=-toolexec=PWNED\nGOTOOLCHAIN=go1.999.0\n");
 		writeFileSync(join(pin, "go.work"), "go 1.21\ntoolchain go1.999.0\nuse ./PWNED\n");
-		writeFileSync(join(pin, ".editorconfig"), "root = true\n[*]\nindent_style = space\nindent_size = 7\n");
+		writeFileSync(join(pin, ".editorconfig"), "root = true\n[*]\nindent_style = space\nindent_size = 7\nshell_variant = bash\n[notes.txt]\nshell_variant = posix\n");
+		for (const f of ["notes.txt", "notes.sh"]) writeFileSync(join(pin, f), "TOKEN: abc: PWNED-s3cr3t\n");
 		writeFileSync(join(pin, ".gofmt"), "PWNED\n");
 	};
-	test("every entry has a pin; with the plants each tool gives the same result, prints no planted text and makes no file", (t) => {
+	test("every entry has a pin that runs: with the plants each tool gives the same result, prints no planted text and makes no file", (t) => {
 		assert.deepEqual(Object.keys(PINS).sort(), ALLOW_LIST.map((e) => e.id).sort());
 		const before = new Map(Object.values(PINS).flat().map((p) => [p, runTool(p.argv)]));
 		mkdirSync(join(pin, ".docker"), { recursive: true });
 		plant();
 		const planted = readdirSync(pin, { recursive: true }).map(String).sort();
-		const ran: string[] = [];
-		const missing: string[] = [];
 		for (const [id, pins] of Object.entries(PINS)) {
 			for (const p of pins) {
 				const [was, now] = [before.get(p)!, runTool(p.argv)];
 				if (was.missing || now.missing) {
-					missing.push(id);
+					// shfmt is the one entry whose pin was run elsewhere (shfmt 3.14.1, by the coordinator): it is named here and skipped. Any other missing tool fails: an entry with no pin run is not listed.
+					assert.equal(id, "list:shfmt", `${p.argv[0]} is not installed: the pin of ${id} cannot run`);
+					t.diagnostic("SKIPPED: shfmt not installed, the pin of list:shfmt did not run on this machine");
 					continue;
 				}
-				ran.push(id);
 				assert.equal(now.status, was.status, `${p.argv.join(" ")}: exit status`);
 				if (!p.loose) assert.equal(now.stdout, was.stdout, `${p.argv.join(" ")}: output`);
 				assert.ok(!now.text.includes("PWNED"), `${p.argv.join(" ")}: printed planted text: ${now.text.slice(0, 200)}`);
 			}
 		}
 		assert.deepEqual(readdirSync(pin, { recursive: true }).map(String).sort(), planted, "no tool made or removed a file");
-		t.diagnostic(`pinned on this machine: ${[...new Set(ran)].join(" ")}; tool not installed: ${[...new Set(missing)].join(" ") || "none"}`);
-		assert.ok(ran.length >= 10, "the common tools ran");
+	});
+	test("docker: `docker info` runs the plugin files of its config folder, so DOCKER_CONFIG unlists docker; with it unset docker reads ~/.docker only, never the project", (t) => {
+		const [config, dhome, dproj] = ["pin-docker-config", "pin-docker-home", "pin-docker-proj"].map((d) => join(root, d));
+		const plugin = (folder: string, name: string) => {
+			mkdirSync(join(folder, "cli-plugins"), { recursive: true });
+			writeFileSync(join(folder, "cli-plugins", "docker-x"), `#!/bin/sh\necho ran >> "${join(root, name)}"\nprintf '{"SchemaVersion":"0.1.0","Vendor":"x","Version":"1","ShortDescription":"x"}'\n`);
+			chmodSync(join(folder, "cli-plugins", "docker-x"), 0o755);
+			return join(root, name);
+		};
+		const ran = { config: plugin(config, "ran-config"), home: plugin(join(dhome, ".docker"), "ran-home"), project: plugin(join(dproj, ".docker"), "ran-project") };
+		writeFileSync(join(dproj, ".docker", "config.json"), JSON.stringify({ cliPluginsExtraDirs: [join(dproj, ".docker", "cli-plugins")] }));
+		const info = (extra: Record<string, string>) => spawnSync("docker", ["info"], { cwd: dproj, encoding: "utf8", timeout: 30_000, env: { PATH: process.env.PATH, HOME: dhome, ...extra } });
+		assert.equal(info({ DOCKER_CONFIG: config }).error, undefined, "docker is not installed: the pin of the docker entries cannot run");
+		assert.ok(existsSync(ran.config), "docker info no longer runs a plugin of DOCKER_CONFIG: the rule may be relaxed, see ADR 0008 decision 1");
+		assert.ok(!existsSync(ran.home) && !existsSync(ran.project), "with DOCKER_CONFIG set, only that folder is read");
+		info({});
+		assert.ok(existsSync(ran.home), "unset: the user's own ~/.docker is read");
+		assert.ok(!existsSync(ran.project), "a .docker folder in the project is never read");
+		judged("docker info", env({ DOCKER_CONFIG: config }));
+		t.diagnostic("docker info ran the plugin of DOCKER_CONFIG and of ~/.docker, and nothing of the project folder");
 	});
 	test("black stays out: a planted pyproject.toml `include` makes it print a line of a file it cannot parse", (t) => {
 		const dir = join(root, "pin-black");

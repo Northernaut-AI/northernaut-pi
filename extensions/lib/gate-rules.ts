@@ -67,6 +67,12 @@ const GIT_BRANCH_LIST = /^\s*git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--lis
 const GIT_REMOTE_LIST = /^\s*git\s+remote(\s+-v)?\s*$|^\s*git\s+remote\s+get-url\s+\S+\s*$|^\s*git\s+remote\s+show\s+-n\s+\S+\s*$/;
 /** The only redirections a read-only command may have: `2>&1`, `2>/dev/null` and `>/dev/null`, each a word of its own. */
 const HARMLESS_REDIRECT = /(?<=[ \t])(2>&1|2?>[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
+/** `command` with each harmless redirect that stands outside quotes blanked. Text inside single or double quotes is never changed: a file may be named `k 2>&1 x`, and bash opens that name. */
+const dropHarmless = (command: string, pattern = HARMLESS_REDIRECT) => {
+	let out = command;
+	for (const m of blankQuoted(command).matchAll(pattern)) out = out.slice(0, m.index) + " ".repeat(m[0].length) + out.slice(m.index + m[0].length);
+	return out;
+};
 
 /**
  * Anything but printable ASCII and tab: PowerShell reads U+2018-U+201E as quotes, and bash splits words only on space, tab and newline
@@ -91,7 +97,7 @@ const ENV_DRIVE = /(^|[\s(;|&,=])env:|\benvironment::|\b(hkcu|hklm|hkey_current_
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform), crew = false): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command) || (!bash && ENV_DRIVE.test(command.replace(/['"`]/g, ""))) || homeCredentialPaths(command, cwd).length) return false;
 	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !globMayExpandToOption(cwd, command, fsr) && !readsLinkedEnviron(cwd, command, fsr, crew);
-	const parts = readOnlyParts(command.replace(HARMLESS_REDIRECT, " "));
+	const parts = readOnlyParts(dropHarmless(command));
 	if (!parts) return false;
 	for (const part of parts) {
 		const words = shellWords(part);
@@ -159,7 +165,7 @@ export function globMayExpandToOption(cwd: string | undefined, part: string, fsr
 }
 
 /** Commands that read the files they name (`ls`, `echo` or `git status` do not); xxd's second file is refused (`xxdWrites`). The allow list's readers are here too (ADR 0008 decision 1), so a link among their words is checked as `cat`'s is. */
-const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|jq|grep|rg|wc|sed|uniq|cut|nl|column|diff|cmp)$/;
+const READS_FILES = /^(cat|type|head|tail|od|hexdump|xxd|sort|jq|grep|rg|wc|sed|uniq|cut|nl|column|diff|cmp|gofmt|shfmt)$/;
 
 /**
  * Whether a read-only part's file words lead, through a symlink, to an environment file, or a recursive read starts at `/`, `/proc` or
@@ -2598,7 +2604,7 @@ export function outsidePathsInCommand(cwd: string, raw: string, fsr = new RealPa
 
 /** PowerShell's `2>$null` and `>$null` (`$null` in any case): output thrown away, no file. */
 const POWERSHELL_HARMLESS = /(?<=[ \t])2?>[ \t]*\$null(?=[ \t\n;&|]|$)/gi;
-const harmlessDropped = (command: string, bash: boolean) => command.replace(bash ? HARMLESS_REDIRECT : POWERSHELL_HARMLESS, " ");
+const harmlessDropped = (command: string, bash: boolean) => dropHarmless(command, bash ? HARMLESS_REDIRECT : POWERSHELL_HARMLESS);
 
 function outsidePathsInForm(cwd: string, command: string, fsr: RealPaths, details?: Map<string, string[]>): string[] {
 	const outside = (p: string) => {
@@ -4970,13 +4976,20 @@ export interface ListEntry {
 	operand?: RegExp;
 	/** The option that makes a `walk` entry write its operands. */
 	writes?: string;
+	/** One of these options must be given (without one, shfmt prints the content of every file below a folder). */
+	need?: string[];
+	/** Variables that make the program read another config, reach another host or run another program: with one set (in the step's environment or the process) the entry is unlisted. */
+	env?: string[];
 }
+/** With one of these set, the docker CLI reads another config folder (and runs each `docker-*` file in its `cli-plugins` at `docker info`) or talks to another daemon. */
+const DOCKER_ENV = ["DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"];
 const listEntry = (cls: "R" | "T", cmd: string, flags = "", values = "", more: Partial<ListEntry> = {}): ListEntry => ({ id: `list:${cmd.replace(/ /g, "-")}`, class: cls, cmd, flags: flags.split(" ").filter(Boolean), values: values.split(" ").filter(Boolean), ...more });
 
 /**
  * The allow list, v1, classes R and T (class X is phase 3c). The programs `isReadOnly` allows keep their own rule (`readonly`, step 5, which no owner can turn off) and are not repeated here.
- * Only options with the same meaning and arity in GNU and BSD tools are named (or that one of the two refuses). Not listed, with the reason: `black` (a planted `pyproject.toml` `include`
- * makes it print a line of any file it then fails to parse: its pin fails); `dart format` and `shfmt` (their pins are not run yet). `tests/gate-allow-list.test.ts` pins every entry.
+ * Only options with the same meaning and arity in GNU and BSD tools are named (or that one of the two refuses). Not listed, because the pin fails: `black` (a planted `pyproject.toml` `include`
+ * makes it print a line of any file it then fails to parse) and `dart format` (an `include` in a planted `analysis_options.yaml` makes it print a line of the included file). Not listed, because
+ * no pin run was seen: `column`, `sw_vers`. No `xargs` form is listed (a name from input can be a link or a file the direct form refuses). `tests/gate-allow-list.test.ts` pins every entry.
  */
 export const ALLOW_LIST: readonly ListEntry[] = [
 	listEntry("R", "find", "-print -print0 -prune -o -not -a", "-name -iname -path -type -maxdepth -mindepth -mtime -size -newer", { operands: "name" }), // read by `findArgs`
@@ -4985,11 +4998,10 @@ export const ALLOW_LIST: readonly ListEntry[] = [
 	listEntry("R", "cut", "-s -z --complement --only-delimited --zero-terminated", "-b -c -f -d --bytes --characters --fields --delimiter --output-delimiter", { operands: "read" }),
 	listEntry("R", "tr", "-c -C -d -s --complement --delete --squeeze-repeats", "", { operands: "text", min: 1, max: 2 }),
 	listEntry("R", "nl", "-p", "-b -h -f -i -l -n -s -v -w -d", { operands: "read" }),
-	listEntry("R", "column", "-t -x --table", "-s -c", { operands: "read" }),
 	listEntry("R", "diff", "-u -c -q -s -w -b -B -i -a --brief --report-identical-files --ignore-all-space --ignore-space-change --ignore-blank-lines --ignore-case --text --strip-trailing-cr", "-U -C", { operands: "read", min: 2, max: 2 }),
 	listEntry("R", "cmp", "-s -l -b --silent --quiet --print-bytes --verbose", "-n -i --bytes --ignore-initial", { operands: "read", min: 1, max: 2 }),
 	listEntry("R", "stat", "-L --dereference", "-c --format --printf", { operands: "name", min: 1 }),
-	listEntry("R", "file", "-b -i -I -L -h --brief --mime --mime-type --mime-encoding --dereference --no-dereference", "", { operands: "name", min: 1 }),
+	listEntry("R", "file", "-b -i -I -L -h --brief --mime --mime-type --mime-encoding --dereference --no-dereference", "", { operands: "name", min: 1, env: ["MAGIC"] }),
 	listEntry("R", "basename", "-a -z --multiple --zero", "-s --suffix", { operands: "text", min: 1 }),
 	listEntry("R", "dirname", "-z --zero", "", { operands: "text", min: 1 }),
 	listEntry("R", "realpath", "-e -m -L -P -q -s -z --canonicalize-existing --canonicalize-missing --logical --physical --quiet --strip --no-symlinks --zero", "--relative-to --relative-base", { operands: "name", min: 1 }),
@@ -4998,17 +5010,18 @@ export const ALLOW_LIST: readonly ListEntry[] = [
 	// Any operand but `+FORMAT` sets the clock; `-s`, `--set`, `-f`, `--file`, `-d` and `-r` (which GNU and BSD read differently) are not named.
 	listEntry("R", "date", "-u -R -I -Idate -Ihours -Iminutes -Iseconds -Ins --utc --universal --rfc-email --iso-8601 --iso-8601=date --iso-8601=hours --iso-8601=minutes --iso-8601=seconds --iso-8601=ns --rfc-3339=date --rfc-3339=seconds --rfc-3339=ns", "", { operands: "text", max: 1, operand: /^\+/ }),
 	listEntry("R", "uname", "-a -s -n -r -v -m -p -i -o --all --kernel-name --nodename --kernel-release --kernel-version --machine --processor --hardware-platform --operating-system", "", { max: 0 }),
-	listEntry("R", "sw_vers", "-productName -productVersion -buildVersion -productVersionExtra --productName --productVersion --buildVersion --productVersionExtra", "", { max: 0 }),
 	listEntry("R", "arch", "", "", { max: 0 }), // macOS `arch -x86_64 <program>` runs a program: no word at all
 	listEntry("R", "whoami", "", "", { max: 0 }),
-	listEntry("R", "docker ps", "-a -q -s -l --all --quiet --size --latest --no-trunc", "-n -f --last --filter --format", { max: 0 }),
-	listEntry("R", "docker images", "-a -q --all --quiet --digests --no-trunc", "-f --filter --format", { operands: "text", max: 1 }),
-	listEntry("R", "docker info", "", "-f --format", { max: 0 }),
-	listEntry("R", "docker version", "", "-f --format", { max: 0 }),
-	listEntry("R", "docker context ls", "-q --quiet", "--format", { max: 0 }),
-	listEntry("R", "docker volume ls", "-q --quiet", "-f --filter --format", { max: 0 }),
-	listEntry("R", "docker network ls", "-q --quiet --no-trunc", "-f --filter --format", { max: 0 }),
+	listEntry("R", "docker ps", "-a -q -s -l --all --quiet --size --latest --no-trunc", "-n -f --last --filter --format", { max: 0, env: DOCKER_ENV }),
+	listEntry("R", "docker images", "-a -q --all --quiet --digests --no-trunc", "-f --filter --format", { operands: "text", max: 1, env: DOCKER_ENV }),
+	listEntry("R", "docker info", "", "-f --format", { max: 0, env: DOCKER_ENV }),
+	listEntry("R", "docker version", "", "-f --format", { max: 0, env: DOCKER_ENV }),
+	listEntry("R", "docker context ls", "-q --quiet", "--format", { max: 0, env: DOCKER_ENV }),
+	listEntry("R", "docker volume ls", "-q --quiet", "-f --filter --format", { max: 0, env: DOCKER_ENV }),
+	listEntry("R", "docker network ls", "-q --quiet --no-trunc", "-f --filter --format", { max: 0, env: DOCKER_ENV }),
 	listEntry("T", "gofmt", "-l -d -w -s -e", "", { operands: "walk", exact: true, writes: "-w" }),
+	// Only the forms that print names or nothing: `-d` and no option print file content. Pinned with shfmt 3.14.1 (a planted `.editorconfig` changes the format only).
+	listEntry("T", "shfmt", "-l -w -bn -ci -sr", "-i", { operands: "walk", exact: true, writes: "-w", need: ["-l", "-w"] }),
 ];
 /** The classes of `ALLOW_LIST` that apply with `list: 1` (the gate marker's `listClasses`). */
 export const LIST_CLASSES: readonly ("R" | "T")[] = ["R", "T"];
@@ -5035,7 +5048,6 @@ export const GATE_ROWS: readonly GateRow[] = [
 	{ id: "bash-not-sandbox", kind: "sandbox", reason: "with CREW_SANDBOX, bash must be sandbox-bash and powershell is refused", locked: true },
 	// The allow list (decision 4.4): off makes the part unlisted, so it goes to Jev.
 	...ALLOW_LIST.map((e): GateRow => ({ id: e.id, kind: "list", reason: e.class === "R" ? `${e.cmd} with the options the gate knows only reads` : `${e.cmd} formats files inside the project`, locked: false })),
-	{ id: "list:xargs", kind: "list", reason: "xargs -0 fed by find -type f -print0 that names no credential file, running an allowed program that prints no content", locked: false },
 ];
 
 /** What the order function and the gate return for one call (ADR 0008, "Order of checks"). */
@@ -5191,7 +5203,7 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	if (asked) return { verdict: "refuse", rule: `row:${asked.id}`, note: ruleNote(settingText(asked), `row:${asked.id}`), ask: { title: `Your setting asks first: ${asked.id}${asked.note ? ` (${asked.note})` : ""}`, detail: command } };
 	// 9. the parts of a command: read-only, a `cd` into the project, an owner's row or an allow-list entry of class R or T (class X is the next PR). Not over an environment reader, which step 10 refuses.
 	if (rules?.list === 1 && tool === "bash" && !readsEnvironment(command) && link === undefined && !perPartBlocker(env, cwd, fsr)) {
-		const parts = allowedParts(command, cwd, rules, fsr, platform, extraTier2);
+		const parts = allowedParts(command, cwd, rules, fsr, platform, extraTier2, env);
 		if (parts) return { verdict: "allow", rule: "parts", parts };
 	}
 	// 10. What cannot be checked (a link that cannot be resolved, over a budget) is asked about too; a reader that follows links goes to Jev.
@@ -5792,13 +5804,13 @@ const statSafe = (p: string) => {
 
 /**
  * ADR 0008 step 9 for `list: 1` (phases 3a and 3b): the rule of each part when EVERY part is a `cd` into the project (decision 1), a part that is plainly read-only by `isReadOnly` (run in the folder
- * the earlier `cd`s lead to, after a harmless `NAME=value` prefix), an owner's exact allow row, or an allow-list entry of class R or T (`listedPart`, `xargsStage`); undefined for anything else, which stays `judge`. Steps 1 to 3 and 6 ran on the whole text.
+ * the earlier `cd`s lead to, after a harmless `NAME=value` prefix), an owner's exact allow row, or an allow-list entry of class R or T (`listedPart`); undefined for anything else, which stays `judge`. Steps 1 to 3 and 6 ran on the whole text.
  * A `#` outside quotes may hide the rest of the line from bash, so it is not read. A `cd` counts only where a failing `cd` stops everything after it: it follows `;`, `&&` or nothing, the joiner after it is `&&`, and every
  * later joiner is `&&` or `|`, so no part can run in the folder before the `cd`. A git part runs only in the project root itself (a folder the worker made can
  * pass for a git directory, and its config runs a program).
  */
-export function allowedParts(command: string, cwd: string, rules: CommandRules, fsr: RealPaths, platform: NodeJS.Platform, tier2: Tier2Extra = []): string[] | undefined {
-	const text = command.replace(HARMLESS_REDIRECT, " ");
+export function allowedParts(command: string, cwd: string, rules: CommandRules, fsr: RealPaths, platform: NodeJS.Platform, tier2: Tier2Extra = [], env: Readonly<Record<string, string | undefined>> = {}): string[] | undefined {
+	const text = dropHarmless(command);
 	if (/(^|[\s;&|])#/.test(blankQuoted(text))) return undefined;
 	const parts = readOnlyParts(text);
 	if (!parts) return undefined;
@@ -5826,8 +5838,7 @@ export function allowedParts(command: string, cwd: string, rules: CommandRules, 
 			used[k] = "readonly";
 			continue;
 		}
-		const listed = (part: string) => listedPart(part, dir, cwd, rules, fsr, tier2);
-		const entry = listed(bare) ?? xargsStage(parts, seps, k, rules, (inner) => isReadOnly(inner, dir, true, platform, fsr, true) || listed(inner) !== undefined);
+		const entry = listedPart(bare, dir, cwd, rules, fsr, tier2, env);
 		if (!entry) return undefined;
 		used[k] = entry;
 	}
@@ -5932,16 +5943,16 @@ function sedArgs(words: ListWord[]): ListArgs | undefined {
  * File operands pass the checks `cat`'s do (`listFilesOk`). What cannot be checked (a budget, an error) is unlisted. Steps 1 and 6 ran on the whole text first, so a `~` word, a path outside
  * the project, a Tier 2 path, a credential file in the home folder and a git config with a token never get here: those rules are not repeated.
  */
-function listedPart(part: string, dir: string, cwd: string, rules: CommandRules, fsr: RealPaths, tier2: Tier2Extra): string | undefined {
+function listedPart(part: string, dir: string, cwd: string, rules: CommandRules, fsr: RealPaths, tier2: Tier2Extra, env: Readonly<Record<string, string | undefined>>): string | undefined {
 	if (NOT_PLAIN.test(part)) return undefined;
 	const words = listWords(part);
 	const e = ALLOW_LIST.find((x) => x.cmd.split(" ").every((w, i) => words[i]?.text === w));
-	if (!e || rules.off.includes(e.id)) return undefined;
+	if (!e || rules.off.includes(e.id) || e.env?.some((n) => env[n] ?? process.env[n])) return undefined;
 	try {
 		if (globMayExpandToOption(dir, part, fsr)) return undefined;
 		const rest = words.slice(e.cmd.split(" ").length);
 		const args = e.id === "list:find" ? findArgs(e, rest) : e.id === "list:sed" ? sedArgs(rest) : listArgs(e, rest);
-		if (!args || args.operands.length < (e.min ?? 0) || args.operands.length > (e.max ?? (e.operands ? Infinity : 0)) || args.operands.some((o) => e.operand && !e.operand.test(o.text))) return undefined;
+		if (!args || args.operands.length < (e.min ?? 0) || args.operands.length > (e.max ?? (e.operands ? Infinity : 0)) || args.operands.some((o) => e.operand && !e.operand.test(o.text)) || (e.need && !e.need.some((o) => args.opts.has(o)))) return undefined;
 		const files = e.operands === "text" ? [] : args.operands.map((o) => o.text);
 		return listFilesOk(e, files, args.opts.has(e.writes ?? ""), dir, cwd, fsr, tier2) ? e.id : undefined;
 	} catch {
@@ -5994,22 +6005,4 @@ function listWalkHit(abs: string, rel: string, globs: { test(path: string): bool
 		if (d.isSymbolicLink() || (globs.length > 0 && (git || globs.some((g) => g.test(at) || g.test(`${at}/`))))) return true;
 		return d.isDirectory() && !git && listWalkHit(join(abs, d.name), at, globs, left);
 	});
-}
-
-/** `xargs` with `-0` (and at most `-r` and `-n <N>`), then the program it runs. */
-const XARGS_STAGE = /^\s*xargs(?:\s+(?:-0|-r|-0r|-r0|--null|--no-run-if-empty|-n\s*\d+))*\s+(?=[^-\s])/;
-
-/**
- * `list:xargs` for part `k` when it is an `xargs -0 <program>` stage fed straight by `find ... -type f ... -print0` (decision 1, "xargs and parallel"): #94's tight test passes (`feedsNamesOnly`: the
- * producer names no credential file and the program prints no content), and the program with its words is itself allowed (`innerAllowed`). The names come from input, so nothing else is
- * checked: that is #94's ruling. Stricter than #94 on purpose, because here no Jev reads the command after it: each name must reach the program as one word that starts with a start path.
- * Without `-print0` and `-0` a file named `a --files0-from=x b.ts` gives `wc` an option; a filter between the two (`cut -c3-`, `tail -c`, `grep -o`) or `git ls-files` can give a name that starts with `-`; without `-type f` a link named `x.ts` lets `grep -c <guess>` test a credential file line by line.
- */
-function xargsStage(parts: string[], seps: string[], k: number, rules: CommandRules, innerAllowed: (inner: string) => boolean): string | undefined {
-	const m = XARGS_STAGE.exec(parts[k]);
-	if (!m || k === 0 || seps[k - 1] !== "|" || !/\s(-0r?|-r0|--null)\s/.test(m[0]) || rules.off.includes("list:xargs")) return undefined;
-	const pipe = [parts[k - 1].replace(HARMLESS_ASSIGNMENTS, ""), parts[k]].map((p) => shellWords(p));
-	const types = pipe[0].flatMap((w, i) => (w === "-type" ? [pipe[0][i + 1]] : []));
-	if (pipe[0][0] !== "find" || !pipe[0].includes("-print0") || !types.length || types.some((t) => t !== "f")) return undefined;
-	return feedsNamesOnly(pipe, 1) && innerAllowed(parts[k].slice(m[0].length)) ? "list:xargs" : undefined;
 }
