@@ -154,7 +154,7 @@ const shadowOnly = (v: 0 | 1 | "shadow" | undefined) => (v === undefined ? null 
  * The `northernaut.gate` marker (ADR 0008 decision 6 item 4). `rules`: `ok`, `unreadable` (`why` says what; nothing but a read-only command runs) or `absent`.
  * With `ok`, the echo of what crew sent and the gate read: `rows` by `do`, `outside` and `off` (accepted) counts, `list`, `run`, `exposes`, `runsCode` (null when not sent),
  * and `offIgnored` (unknown or locked `off` ids). `listLive` is true only when `list` is 1 and part-by-part allowing is really active (phase 3a: a compound command whose parts are all read-only or an owner's exact row); `path` then names why it is off
- * (`PATH` with an empty, relative or project-internal entry, or `CDPATH` set), else null. `run` still changes nothing.
+ * (`PATH` with an empty, relative or project-internal entry, `CDPATH` set, or `BASH_ENV`, `SHELLOPTS`, `BASHOPTS` or an exported function set), else null. `run` still changes nothing.
  * `vars` is what the gate reads of the other variables. Crew refuses a step that sent a field this marker does not echo.
  */
 export function gateMarker(env: NodeJS.ProcessEnv) {

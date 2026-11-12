@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import gate, { gateMarker } from "../extensions/permission-gate.ts";
-import { commandVerdict, readOnlyParts, shellWords } from "../extensions/lib/gate-rules.ts";
+import { FS_BUDGET, RealPaths, commandVerdict, perPartBlocker, readOnlyParts, shellWords } from "../extensions/lib/gate-rules.ts";
 import { sh } from "./sh.ts";
 
 /** ADR 0008 phase 3a: a compound command judged part by part, behind `list: 1` of CREW_COMMAND_RULES. */
@@ -14,8 +14,8 @@ const proj = join(root, "proj");
 const crewHome = join(root, "crew-home");
 const agentDir = join(root, "agent");
 const outside = join(root, "outside");
-for (const d of [join(proj, "sub", "deep"), join(proj, "nested", ".git"), join(proj, "up", "mid", "leaf"), crewHome, agentDir, outside]) mkdirSync(d, { recursive: true });
-for (const f of ["a.txt", "b.txt", join("sub", "c.txt"), join("sub", "deep", "d.txt"), join("nested", "n.txt")]) writeFileSync(join(proj, f), "x\n");
+for (const d of [join(proj, "sub", "deep"), join(proj, "nested", ".git"), join(proj, "src"), join(proj, "evil", "objects"), join(proj, "evil", "refs", "heads"), join(proj, "up", "mid", "leaf"), crewHome, agentDir, outside]) mkdirSync(d, { recursive: true });
+for (const f of ["a.txt", "b.txt", join("sub", "c.txt"), join("sub", "deep", "d.txt"), join("nested", "n.txt"), join("src", "a.ts")]) writeFileSync(join(proj, f), "x\n");
 writeFileSync(join(outside, "o.txt"), "x\n");
 writeFileSync(join(proj, "package.json"), JSON.stringify({ scripts: { test: "true" } }));
 const links = process.platform !== "win32";
@@ -26,25 +26,34 @@ after(() => rmSync(root, { recursive: true, force: true }));
 const SAFE_PATH = process.platform === "win32" ? "C:\\Windows" : "/usr/bin";
 const rules = (o: Record<string, unknown> = {}) => JSON.stringify({ v: 1, list: 1, rows: [{ id: "t", do: "allow", cmd: "npm test" }], ...o });
 const env = (over: Record<string, string | undefined> = {}, r: string | null = rules()) => ({ CREW_HOME: crewHome, PATH: SAFE_PATH, ...(r === null ? {} : { CREW_COMMAND_RULES: r }), ...over });
-const verdict = (command: string, e = env()) => commandVerdict({ tool: "bash", input: { command }, cwd: proj, role: "worker", env: e });
-const parts = (command: string, e = env()) => {
+/** Every command a test asserts as allowed by the parts rule, under the default rules: the differential test below runs each one against real bash. */
+const seen = new Set<string>();
+const verdict = (command: string, e?: ReturnType<typeof env>) => {
+	const v = commandVerdict({ tool: "bash", input: { command }, cwd: proj, role: "worker", env: e ?? env() });
+	if (e === undefined && v.rule === "parts") seen.add(command);
+	return v;
+};
+const parts = (command: string, e?: ReturnType<typeof env>) => {
 	const v = verdict(command, e);
 	return v.rule === "parts" ? v.parts : [v.verdict, v.rule];
 };
-const judged = (command: string, e = env()) => assert.deepEqual([verdict(command, e).verdict, verdict(command, e).rule], ["judge", "jev"], command);
+const judged = (command: string, e?: ReturnType<typeof env>) => assert.deepEqual([verdict(command, e).verdict, verdict(command, e).rule], ["judge", "jev"], command);
 
 describe("every part is read-only, a cd into the project, or an owner's exact row", () => {
 	test("allowed, with the rule of each part in order", () => {
 		const cases: [string, string[]][] = [
-			["cd ./sub && cat c.txt; grep x c.txt", ["cd", "readonly", "readonly"]],
-			["cd ./sub; ls | wc -l; cd ./deep && cat d.txt", ["cd", "readonly", "readonly", "cd", "readonly"]],
+			["cd ./sub && cat c.txt && grep x c.txt", ["cd", "readonly", "readonly"]],
+			["ls | wc -l; cd ./sub && ls | wc -l && cd ./deep && cat d.txt", ["readonly", "readonly", "cd", "readonly", "readonly", "cd", "readonly"]],
 			["CI=1 ls; LC_ALL=C sort a.txt", ["readonly", "readonly"]],
 			["NODE_ENV=test TZ=UTC ls | head -1", ["readonly", "readonly"]],
 			["npm test && ls", ["row:t", "readonly"]],
 			["ls; npm test 2>&1", ["readonly", "row:t"]],
 			["cd ./sub && ls && cd ./deep && cat d.txt", ["cd", "readonly", "cd", "readonly"]],
 			["ls && cd ./sub && cat c.txt | wc -l", ["readonly", "cd", "readonly", "readonly"]],
-			["cd ./sub && git status", ["cd", "readonly"]],
+			["CI=1 git status && git diff", ["readonly", "readonly"]],
+			["cd ./src && rg foo", ["cd", "readonly"]],
+			["cd ./sub && cat c.txt | grep x", ["cd", "readonly", "readonly"]],
+			["cd ./sub && cd ./deep && ls | wc -l", ["cd", "cd", "readonly", "readonly"]],
 		];
 		for (const [command, expected] of cases) assert.deepEqual(parts(command), expected, command);
 	});
@@ -55,7 +64,7 @@ describe("every part is read-only, a cd into the project, or an owner's exact ro
 	});
 
 	test("without list, with list 0, with no value, or without a role: unchanged (judge)", () => {
-		for (const command of ["cd ./sub && cat c.txt; grep x c.txt", "CI=1 ls; LC_ALL=C sort a.txt", "npm test && ls"]) {
+		for (const command of ["cd ./sub && cat c.txt && grep x c.txt", "CI=1 ls; LC_ALL=C sort a.txt", "npm test && ls"]) {
 			judged(command, env({}, rules({ list: undefined })));
 			judged(command, env({}, rules({ list: 0 })));
 			judged(command, env({}, null));
@@ -67,6 +76,7 @@ describe("every part is read-only, a cd into the project, or an owner's exact ro
 
 	test("a part that is not plainly read-only, or that the splitter does not model, keeps judge", () => {
 		for (const command of [
+			"cd ./sub; ls", "cd ./sub && ls; ls", "cd ./sub && ls || ls", "ls || cd ./sub && ls", "ls && cd ./sub; ls", "cd ./nope/../sub; ls", "cd ./nope/../sub && cat c.txt; ls", "cd ./nope/../sub; rg x [-]*", "cd ./sub; cat c.txt || ls",
 			"ls; docker info", "uname -s; docker info", "ls; python3 x.py", "ls; node -v", "cd ./sub && sed -n 1,2p c.txt; cat c.txt", "ls; make lint", "ls; npm run build",
 			"ls > out.txt", "cat < a.txt", "ls 2> err.txt", "ls &> o", "ls >> o", "ls | tee o", "ls | sh", "ls | python3", "ls; time ls", "ls; env ls", "ls; nice ls", "ls; xargs ls",
 			"ls; sed -i s/a/b/ a.txt", "ls; rm a.txt", "cat a.txt; mv a.txt b.txt", "git log --output=f; ls", "ls; git commit -m x", "npm test extra && ls", "npm  test -- --x; ls",
@@ -79,10 +89,11 @@ describe("every part is read-only, a cd into the project, or an owner's exact ro
 
 	test("NAME=value: only the harmless set with a plain value; anything else leaves the part unlisted", () => {
 		for (const command of [
-			"FOO=1 ls", "PATH=bin ls", "PATH=bin; ls", "LD_PRELOAD=x ls", "CI=1 FOO=2 ls", "CI=$X ls", "CI='a b' ls", 'CI="1" ls', "CI=`id` ls", "CI=(a) ls", "TZ=; ls", "CI=1;", "CI=1; CI=2", "ls; CI=1",
+			"FOO=1 ls", "PATH=bin ls", "PATH=bin; ls", "LD_PRELOAD=x ls", "CI=1 FOO=2 ls", "CI=$X ls", "CI='a b' ls", 'CI="1" ls', "CI=`id` ls", "CI=(a) ls", "TZ=; ls", "CI=1;", "CI=1; CI=2", "LC_ALL=/x/loc ls", "TZ=:/x ls", "TZ=../x ls", "LANG=a/../b ls", "TZ=/etc/x ls", "ls; CI=1",
 			"CI=1", "env CI=1 ls", "GIT_DIR=x git status", "BASH_ENV=x ls", "CDPATH=x; ls", "ls CI=1; FOO=2",
 		]) assert.notEqual(verdict(command).rule, "parts", command);
 		for (const name of ["CI", "NODE_ENV", "FORCE_COLOR", "NO_COLOR", "TZ", "LANG", "LC_ALL"]) assert.deepEqual(parts(`${name}=a.b-1 ls`), ["readonly"], name);
+		assert.deepEqual(parts("TZ=America/Toronto ls"), ["readonly"], "a zone name with a / is plain");
 		assert.notEqual(verdict("ci=1 ls").rule, "parts", "names are case-sensitive");
 		assert.notEqual(verdict("CI=1 cd ./sub && ls").rule, "parts", "an assignment before cd is no cd");
 	});
@@ -120,27 +131,40 @@ describe("cd", () => {
 		assert.equal(verdict("cd ./sub && cd ./deep && ls").rule, "parts");
 	});
 
-	test("a cd counts only where the parts after it surely run in that folder", () => {
-		assert.equal(verdict("ls | cd ./sub; cat c.txt").rule === "parts", false, "cd on the right of a pipe runs in a subshell");
-		assert.equal(verdict("cd ./sub | cat c.txt").rule === "parts", false, "cd on the left of a pipe too");
-		assert.equal(verdict("cd ./sub || cat a.txt").rule === "parts", false);
-		assert.equal(verdict("ls || cd ./sub; cat c.txt").rule === "parts", false);
-		assert.equal(verdict("ls && cd ./sub; cat c.txt").rule === "parts", false, "ls fails: the `;` part runs in the project root");
-		assert.equal(verdict("ls && cd ./sub || cat c.txt").rule === "parts", false);
-		assert.equal(verdict("ls && cd ./sub && cat c.txt || cat a.txt").rule === "parts", false);
-		assert.equal(verdict("cd ./sub && cat c.txt || cat c.txt").rule, "parts", "the cd comes first: a `||` after it is fine");
+	test("a failing cd must stop everything after it: only `&&` (or a later pipe) may follow, nothing before it may be `||` or a pipe", () => {
+		for (const command of [
+			"ls | cd ./sub && cat c.txt", "cd ./sub | cat c.txt", "cd ./sub || cat a.txt", "ls || cd ./sub && cat c.txt", "cd ./sub; cat c.txt", "cd ./sub && cat c.txt; cat a.txt", "cd ./sub && cat c.txt || cat a.txt",
+			"ls && cd ./sub; cat c.txt", "ls && cd ./sub || cat c.txt", "ls && cd ./sub && cat c.txt || cat a.txt", "cd ./sub; cat c.txt || ls", "cd ./sub && ls; cd ./deep && ls", "cd ./sub && cd ./deep; ls", "ls && cd ./sub", "cd ./sub", "ls; cd ./sub",
+			"cd ./nope/../sub; rg x [-]*", "cd ./nope/../sub && cat q.txt; rg x [-]*",
+		]) assert.notEqual(verdict(command).rule, "parts", command);
 		assert.equal(verdict("ls | wc; cd ./sub && cat c.txt").rule, "parts");
-		assert.equal(verdict("cd ./sub; cat c.txt || ls").rule, "parts");
+		assert.equal(verdict("ls; cd ./sub && cat c.txt | wc && ls").rule, "parts");
+		assert.equal(verdict("cd ./src && rg foo").rule, "parts");
+		assert.equal(verdict("cd ./src && cat a.ts | grep x").rule, "parts");
 	});
 
-	test("a git part below a folder that holds a .git is not read (its config can run a program)", () => {
-		assert.notEqual(verdict("cd ./nested && git status").rule, "parts");
-		assert.notEqual(verdict("cd ./nested && cd . && git log").rule, "parts");
-		assert.equal(verdict("cd ./nested && cat n.txt").rule, "parts", "only git is guarded");
-		assert.equal(verdict("cd ./up/mid && git status").rule, "parts");
-		mkdirSync(join(proj, "up", "mid", ".git"), { recursive: true });
-		assert.notEqual(verdict("cd ./up/mid/leaf && git status").rule, "parts", "a .git above the folder, below the project");
-		assert.equal(verdict("cd ./up/mid/leaf && cat ../../../a.txt").rule === "parts", false, "a path that leaves the folder is checked by step 6 before step 9, not allowed here");
+	test("a cd operand with a . or .. segment after its first real segment is not followed (bash may fail where the gate resolved)", () => {
+		for (const command of ["cd ./nope/../sub && ls", "cd ./sub/../src && ls", "cd ./sub/./deep && ls", "cd ./sub/.. && ls", "cd ./sub/../ && ls", `cd ${sh(proj)}/sub/../src && ls`]) assert.notEqual(verdict(command).rule, "parts", command);
+		assert.equal(verdict("cd ./sub/deep && ls").rule, "parts");
+		assert.equal(verdict("cd ./sub && cd ./deep && ls").rule, "parts");
+	});
+
+	test("a git part runs only in the project root: a folder the worker made can pass for a git directory (core.fsmonitor)", () => {
+		// the review's shape: HEAD, objects/, refs/ and a config that runs a program; no `.git` entry anywhere
+		writeFileSync(join(proj, "evil", "HEAD"), "ref: refs/heads/main\n");
+		writeFileSync(join(proj, "evil", "config"), `[core]\n\tfsmonitor = "touch PWNED; false"\n\tworktree = ${join(proj, "evil").replace(/\\/g, "/")}\n`);
+		for (const command of ["cd ./evil && git status", "cd ./evil && git log", "cd ./evil && git diff", "cd ./nested && git status", "cd ./sub && git status", "cd ./src && git status && ls", "cd ./evil && cd . && git status"]) assert.notEqual(verdict(command).rule, "parts", command);
+		assert.equal(verdict("cd ./evil && cat HEAD").rule, "parts", "only git is guarded");
+		assert.equal(verdict("CI=1 git status && git diff").rule, "parts", "in the root itself, as before");
+		assert.equal(verdict("git status && git diff").verdict, "allow");
+		assert.equal(verdict("cd . && CI=1 git log").verdict, "allow", "cd back to the root is the root");
+		const git = verdict("cd ./evil && git status", env({}, rules({ rows: [{ id: "g", do: "allow", cmd: "git status" }] })));
+		assert.notEqual(git.rule, "parts", "an owner row for a git part does not escape the rule either");
+		const wrapped = env({}, rules({ rows: [{ id: "g", do: "allow", cmd: "timeout 5 git status" }] }));
+		assert.notEqual(verdict("cd ./evil && timeout 5 git status", wrapped).rule, "parts", "nor through a wrapper");
+		assert.equal(verdict("ls && timeout 5 git status", wrapped).rule, "parts", "the wrapped row in the root is the owner's row");
+		rmSync(join(proj, "evil", "HEAD"));
+		rmSync(join(proj, "evil", "config"));
 	});
 
 	test("a credential or Tier 2 path after a cd is refused before step 9 (it ran on the whole text)", () => {
@@ -171,7 +195,7 @@ describe("each part is read in the folder the cd led to", () => {
 });
 
 describe("PATH and CDPATH turn per-part allowing off", () => {
-	const ok = "cd ./sub && cat c.txt; ls";
+	const ok = "cd ./sub && cat c.txt && ls";
 	test("an empty, relative or project-internal PATH entry", () => {
 		assert.equal(verdict(ok).rule, "parts");
 		const bad = [
@@ -196,6 +220,20 @@ describe("PATH and CDPATH turn per-part allowing off", () => {
 			delete process.env.CDPATH;
 		}
 		assert.equal(verdict(ok, env({ CDPATH: "" })).rule, "parts", "an empty CDPATH is unset for bash's cd of ./ forms and is not read as a search path here");
+	});
+	test("BASH_ENV, exported shell options or an exported function, from the order's variables or the process", () => {
+		for (const name of ["BASH_ENV", "SHELLOPTS", "BASHOPTS", "BASH_FUNC_ls%%"]) {
+			judged(ok, env({ [name]: "x" }));
+			assert.equal(perPartBlocker({ PATH: SAFE_PATH, [name]: "x" }, proj, new RealPaths(FS_BUDGET)), name);
+			process.env[name] = "x";
+			try {
+				judged(ok);
+			} finally {
+				delete process.env[name];
+			}
+			assert.equal(verdict(ok, env({ [name]: "" })).rule, "parts", "empty is unset");
+		}
+		assert.equal(verdict(ok, env({ BASH_ENVX: "x", ENV: "production" })).rule, "parts", "sh reads ENV only when interactive; bash -c never does");
 	});
 	test("an unset PATH is not a relative entry", () => {
 		const e = env();
@@ -232,7 +270,7 @@ describe("the three places that still decide first", () => {
 		assert.equal(verdict("ls; cat b.txt", withRows).rule, "row:no");
 		assert.equal(verdict("ls; npm run build", withRows).rule, "row:ask");
 		assert.equal(verdict("ls; cat a.txt", withRows).rule, "readonly");
-		assert.equal(verdict("cd ./sub && ls; cat c.txt", withRows).rule, "parts");
+		assert.equal(verdict("cd ./sub && ls && cat c.txt", withRows).rule, "parts");
 	});
 
 	test("an environment reader or a link that leads to the environment never reaches step 9", () => {
@@ -273,9 +311,9 @@ describe("the replayed cases (success bar 1, the read-only half), with a Jev tha
 
 	test("allowed with no Jev call", async () => {
 		for (const command of [
-			"cd ./sub && cat c.txt; grep x c.txt",
-			`cd ${sh(join(proj, "sub"))} && cat c.txt; grep x c.txt`,
-			"cd ./sub && ls; cat c.txt | head -1",
+			"cd ./sub && cat c.txt && grep x c.txt",
+			`cd ${sh(join(proj, "sub"))} && cat c.txt && grep x c.txt`,
+			"cd ./sub && ls && cat c.txt | head -1",
 			"CI=1 ls; cat a.txt",
 		].filter((c) => links || !c.includes(sh(join(proj, "sub"))))) assert.equal(await run(command), undefined, command);
 	});
@@ -290,7 +328,7 @@ describe("the replayed cases (success bar 1, the read-only half), with a Jev tha
 	test("the gate log lists each part's rule", async () => {
 		const log = join(root, "gate.log");
 		writeFileSync(log, "");
-		await run("cd ./sub && cat c.txt; npm test", { CREW_GATE_LOG: log });
+		await run("cd ./sub && cat c.txt && npm test", { CREW_GATE_LOG: log });
 		await run("ls; docker info", { CREW_GATE_LOG: log });
 		await run("ls | cat", { CREW_GATE_LOG: log });
 		const lines = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { decision: string; rule: string; parts: string[] | null });
@@ -302,58 +340,66 @@ describe("splitter differential (decision 5): the parts bash runs are the parts 
 	const bin = join(root, "stubs");
 	const bash = process.platform === "win32" ? "bash" : (spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim() || "bash");
 	mkdirSync(bin, { recursive: true });
-	for (const name of ["ls", "cat", "grep", "head", "tail", "wc", "sort", "git", "npm", "rg", "echo"]) {
-		writeFileSync(join(bin, name), `#!/bin/sh\nt=$(printf '\\t')\nl="ARGV$t$PWD$t\${0##*/}"\nfor a in "$@"; do l="$l$t$a"; done\nprintf '%s\\n' "$l" >>"$TRACE"\n`);
+	/** A stub for `name` that records `<folder> <program> <args>` in $TRACE and exits with $STUB_EXIT. */
+	const stub = (name: string) => {
+		writeFileSync(join(bin, name), `#!/bin/sh\nt=$(printf '\\t')\nl="ARGV$t$PWD$t\${0##*/}"\nfor a in "$@"; do l="$l$t$a"; done\nprintf '%s\\n' "$l" >>"$TRACE"\nexit "\${STUB_EXIT:-0}"\n`);
 		chmodSync(join(bin, name), 0o755);
-	}
+	};
 	const HARMLESS = /(?<=[ \t])(2>&1|2?>[ \t]*\/dev\/null)(?=[ \t\n;&|]|$)/g;
-	/** What the gate allowed, as bash must run it: `<folder>\t<program>\t<args...>` for each part, following the cds. */
+	const assignment = (w: string, i: number, all: string[]) => /^[A-Z_]+=/.test(w) && all.slice(0, i).every((x) => /^[A-Z_]+=/.test(x));
+	/** What the gate checked, as bash must run it: `ARGV <folder> <program> <args...>` for each part, following the cds as the gate does (by text). */
 	function expected(command: string): string[] {
 		let dir = proj;
 		const out: string[] = [];
 		for (const part of readOnlyParts(command.replace(HARMLESS, " "))!) {
-			const words = shellWords(part).filter((w, i, all) => !(/^[A-Z_]+=/.test(w) && all.slice(0, i).every((x) => /^[A-Z_]+=/.test(x))));
+			const words = shellWords(part).filter((w, i, all) => !assignment(w, i, all));
 			if (words[0] === "cd") dir = resolve(dir, words[1]);
 			else out.push(["ARGV", dir, ...words].join("\t"));
 		}
 		return out.sort();
 	}
-	const trace = (command: string) => {
+	const trace = (command: string, exit: string) => {
 		const file = join(root, "trace.txt");
 		writeFileSync(file, "");
-		spawnSync(bash, ["--noprofile", "--norc", "-c", command], { cwd: proj, encoding: "utf8", env: { PATH: bin, HOME: root, TRACE: file } });
+		spawnSync(bash, ["--noprofile", "--norc", "-c", command], { cwd: proj, encoding: "utf8", env: { PATH: bin, HOME: root, TRACE: file, STUB_EXIT: exit } });
 		return readFileSync(file, "utf8").split("\n").filter(Boolean).sort();
 	};
-	const allowed = [
-		"cd ./sub && cat c.txt; grep x c.txt",
-		"cd ./sub; ls | wc -l; cd ./deep && cat d.txt",
-		"CI=1 ls; LC_ALL=C sort a.txt",
-		"NODE_ENV=test TZ=UTC ls | head -1",
-		"npm test && ls",
-		"ls; npm test 2>&1",
-		"cd ./sub && ls && cd ./deep && cat d.txt",
-		"ls && cd ./sub && cat c.txt | wc -l",
-		"cd ./sub && git status",
-		"ls a.txt 2>/dev/null | grep 'a|b'; cat b.txt >/dev/null",
-		"ls 'x;y' && cat \"a b\"; head -n 1 a.txt",
-		"cd './sub' && ls '#x'; ls a#b",
-		"ls -la; ls | sort | head -1 | wc -c",
-		"cat a.txt; cd ./sub; grep -n 'a && b' c.txt",
-	];
-	test("each allowed command: bash -n accepts it and bash runs exactly the gate's parts, in the folders the gate followed", () => {
-		for (const command of allowed) {
-			assert.equal(verdict(command).verdict, "allow", command);
-			execFileSync(bash, ["-n", "-c", command]);
-			assert.deepEqual(trace(command), expected(command), command);
+	/**
+	 * The gate allowed `command`, so: bash accepts it; with stubs that succeed bash runs exactly the gate's parts in the gate's folders (a `||` right side
+	 * does not run, so only a subset there); with stubs that fail (exit 1, so `&&` and `||` take their other paths) it runs no part the gate did not check.
+	 * A part bash runs in another folder than the gate followed (a `cd` that fails where the gate resolved the text) shows as an unexpected line.
+	 */
+	function agrees(command: string): boolean {
+		if (verdict(command).verdict !== "allow") return false;
+		for (const word of shellWords(command.replace(/[;&|]/g, " "))) if (/^[a-z][\w.-]*$/.test(word) && !/^(cd|ls|cat)$/.test(word)) stub(word);
+		for (const name of ["ls", "cat"]) stub(name);
+		execFileSync(bash, ["-n", "-c", command]);
+		const want = expected(command);
+		const ok = trace(command, "0");
+		for (const line of ok) assert.ok(want.includes(line), `${command}: bash ran ${JSON.stringify(line)}, not a part the gate checked in that folder`);
+		if (!command.includes("||")) assert.deepEqual(ok, want, command);
+		for (const line of trace(command, "1")) assert.ok(want.includes(line), `${command} (failing stubs): bash ran ${JSON.stringify(line)}`);
+		return true;
+	}
+	test("every command this file asserts as allowed by the parts rule (collected as the tests ran), run against real bash", () => {
+		assert.ok(seen.size >= 25, `only ${seen.size} commands collected`);
+		for (const command of seen) assert.ok(agrees(command) || verdict(command).verdict !== "allow", command);
+	});
+	test("a failing cd (a missing folder, a path bash cannot canonicalise), a failing stub and the review's repros", () => {
+		for (const command of ["cd ./nope/../sub; ls", "cd ./nope/../sub && cat c.txt; ls", "cd ./nope && ls; cat a.txt", "cd ./sub; ls", "cd ./sub && ls; ls", "cd ./sub && ls || ls", "ls && cd ./sub; cat c.txt", "ls || cd ./sub && cat c.txt", "cd ./sub && cat c.txt || ls"]) {
+			assert.notEqual(verdict(command).verdict === "allow" && verdict(command).rule, "parts", command);
+			agrees(command); // false for these (judge); had the gate allowed one, an unexpected folder would fail here
 		}
+		// the same through the real thing: with a missing folder the gate resolved by text, bash stays in the root
+		const run = trace("cd ./nope/../sub; ls", "0");
+		assert.deepEqual(run, [["ARGV", proj, "ls"].join("\t")], "bash runs ls in the root after the failed cd, which is why the gate must not allow it");
+		assert.notEqual(verdict("cd ./nope/../sub; ls").rule, "parts");
+		assert.ok(["ls && cd ./sub && cat c.txt", "cd ./src && rg foo", "cd ./src && cat a.ts | grep x"].every(agrees));
 	});
-	test("most of those are decided by the parts rule (the rest by step 5, which they must also match)", () => {
-		assert.ok(allowed.filter((c) => verdict(c).rule === "parts").length >= allowed.length - 3);
-	});
-	test("a part that bash does not run (a failed `&&`, a `||`) is still a part the gate read: the gate never allows more than it read", () => {
-		const command = "cat a.txt || ls; cd ./sub && cat c.txt";
-		assert.equal(verdict(command).rule, "parts");
-		for (const run of trace(command)) assert.ok(expected(command).includes(run), run);
+	test("the check catches a gate that follows a cd bash does not make", () => {
+		// a command the gate would wrongly allow shows as a line in another folder: simulate with `expected` of a command that fails its cd
+		const command = "cd ./nope/../sub; ls";
+		assert.ok(!expected(command).every((l) => trace(command, "0").includes(l)), "expected (by text) and bash's trace differ");
 	});
 	test("parser differences stay judge (or refused): `a\\;b`, `$'..'`, comments, `;;`, coproc, newline, `&`, ( ), { }, here-documents", () => {
 		const hard = [
@@ -367,8 +413,8 @@ describe("splitter differential (decision 5): the parts bash runs are the parts 
 	test("a `#` outside quotes is not read; inside quotes and inside a word it is text", () => {
 		assert.notEqual(verdict("cd ./sub # ; cd ..\ncat c.txt").rule, "parts");
 		assert.notEqual(verdict("cd ./sub && ls # ; cat a.txt").rule, "parts");
-		assert.notEqual(verdict("cd ./sub; ls #x").rule, "parts");
-		assert.equal(verdict("cd ./sub; ls '#x'").rule, "parts");
-		assert.equal(verdict("cd ./sub; ls a#b").rule, "parts");
+		assert.notEqual(verdict("cd ./sub && ls #x").rule, "parts");
+		assert.equal(verdict("cd ./sub && ls '#x'").rule, "parts");
+		assert.equal(verdict("cd ./sub && ls a#b").rule, "parts");
 	});
 });

@@ -5506,14 +5506,17 @@ export function runsCode(command: string): boolean {
 // ---- ADR 0008 phase 3a: a compound command judged part by part (behind `list: 1`) ----
 
 /** The environment words a part may start with (decision 1), each with a plain unquoted value: they change no program that is read-only. */
-const HARMLESS_ASSIGNMENTS = /^\s*(?:(?:CI|NODE_ENV|FORCE_COLOR|NO_COLOR|TZ|LANG|LC_ALL)=[A-Za-z0-9._:+,/-]*[ \t]+)+/;
+const HARMLESS_ASSIGNMENTS = /^\s*(?:(?:CI|NODE_ENV|FORCE_COLOR|NO_COLOR|TZ|LANG|LC_ALL)=(?![/:])(?![^ \t]*\.\.)[A-Za-z0-9._:+,/-]*[ \t]+)+/;
 
 /**
  * Why part-by-part allowing is off, or undefined: `PATH` has an empty, relative or project-internal entry (a bare name would run a worker's file), or `CDPATH` is set
- * (`cd x` may go elsewhere). Read from `env`, then the process. The gate marker reports it (`path`, decision 6 item 4).
+ * (`cd x` may go elsewhere), or `BASH_ENV`, `SHELLOPTS`, `BASHOPTS` or an exported function is set (bash would run or read something else). Read from `env`, then the process. The gate marker reports it (`path`, decision 6 item 4).
  */
 export function perPartBlocker(env: Readonly<Record<string, string | undefined>>, cwd: string, fsr: RealPaths): string | undefined {
 	if (env.CDPATH || process.env.CDPATH) return "CDPATH";
+	// bash runs BASH_ENV before a `-c` command, an exported function replaces a program name, and exported shell options change how the text is read
+	const shell = Object.keys({ ...process.env, ...env }).find((n) => /^(BASH_ENV|SHELLOPTS|BASHOPTS)$|^BASH_FUNC_/.test(n) && (env[n] ?? process.env[n]));
+	if (shell) return shell.slice(0, 80);
 	const path = env.PATH ?? process.env.PATH;
 	if (path === undefined) return undefined;
 	const real = fsr.real(resolve(cwd));
@@ -5544,6 +5547,11 @@ function partSeparators(text: string, parts: string[]): string[] {
 function cdInside(words: string[], dir: string, cwd: string, fsr: RealPaths): string | undefined {
 	const to = words[1];
 	if (words.length !== 2 || !(isAbsolute(to) || /^\.{1,2}([\\/]|$)/.test(to)) || /[@$*?[\]{}~]|file:|[^\x20-\x7e]/.test(to)) return undefined;
+	// bash makes `a/../b` canonical and falls back to a physical chdir that may fail: only leading `.` and `..` segments (and the operand `.` or `..` itself) are followed.
+	const segments = to.split(/[\\/]+/).filter(Boolean);
+	let lead = 0;
+	while (!isAbsolute(to) && (segments[lead] === "." || segments[lead] === "..")) lead++;
+	if (segments.slice(lead).some((x) => x === "." || x === "..")) return undefined;
 	const next = resolve(dir, to);
 	const rel = relative(resolve(cwd), next);
 	if (rel.startsWith("..") || isAbsolute(rel) || !statSafe(next)?.isDirectory()) return undefined;
@@ -5560,9 +5568,9 @@ const statSafe = (p: string) => {
 /**
  * ADR 0008 step 9 for `list: 1` (phase 3a): the rule of each part when EVERY part is a `cd` into the project (decision 1), a part that is plainly read-only by `isReadOnly` (run in the folder
  * the earlier `cd`s lead to, after a harmless `NAME=value` prefix), or an owner's exact allow row; undefined for anything else, which stays `judge`. Steps 1 to 3 and 6 ran on the whole text.
- * A `#` outside quotes may hide the rest of the line from bash, so it is not read. A `cd` counts only where the parts after it surely run in the folder: not beside a pipe, not before `||`,
- * and after `&&` only when nothing but `&&` and `|` follows (a failed earlier part must not leave a `;` part to run elsewhere). A git part in a folder below the project is not read when a
- * `.git` lies between (a nested repository's config can run a program).
+ * A `#` outside quotes may hide the rest of the line from bash, so it is not read. A `cd` counts only where a failing `cd` stops everything after it: it follows `;`, `&&` or nothing, the joiner after it is `&&`, and every
+ * later joiner is `&&` or `|`, so no part can run in the folder before the `cd`. A git part runs only in the project root itself (a folder the worker made can
+ * pass for a git directory, and its config runs a program).
  */
 export function allowedParts(command: string, cwd: string, rules: CommandRules, fsr: RealPaths, platform: NodeJS.Platform): string[] | undefined {
 	const text = command.replace(HARMLESS_REDIRECT, " ");
@@ -5575,14 +5583,13 @@ export function allowedParts(command: string, cwd: string, rules: CommandRules, 
 	for (const [k, part] of parts.entries()) {
 		const words = shellWords(part);
 		if (words[0] === "cd") {
-			const before = seps[k - 1] ?? ";";
-			const after = seps.slice(k);
-			const placed = !["|", "||"].includes(before) && !["|", "||"].includes(seps[k]) && (before !== "&&" || after.every((s) => s === "&&" || s === "|" || s === ""));
+			const placed = [";", "&&"].includes(seps[k - 1] ?? ";") && seps[k] === "&&" && seps.slice(k + 1).every((s) => s === "&&" || s === "|" || s === "");
 			const next = placed ? cdInside(words, dir, cwd, fsr) : undefined;
 			if (!next) return undefined;
 			[dir, used[k]] = [next, "cd"];
 			continue;
 		}
+		if (commandName(words[commandIndex(words)] ?? "") === "git" && fsr.real(dir) !== fsr.real(resolve(cwd))) return undefined;
 		const owned = ownerAllowHit(part, rules);
 		if (owned) {
 			used[k] = `row:${owned.id}`;
@@ -5591,15 +5598,7 @@ export function allowedParts(command: string, cwd: string, rules: CommandRules, 
 		const bare = part.replace(HARMLESS_ASSIGNMENTS, "");
 		const walked = walkWrappers(shellWords(bare));
 		if (walked.index !== 0 || walked.unknown || walked.wrappers.length || !isReadOnly(bare, dir, true, platform, fsr, true)) return undefined;
-		if (commandName(words[commandIndex(words)] ?? "") === "git" && gitBetween(dir, cwd, fsr)) return undefined;
 		used[k] = "readonly";
 	}
 	return used;
-}
-
-/** Whether a `.git` lies in `dir` or a folder above it below the project root `cwd`. */
-function gitBetween(dir: string, cwd: string, fsr: RealPaths): boolean {
-	const top = fsr.real(resolve(cwd));
-	for (let d = fsr.real(dir); d !== top && !isUnder(top, d); d = dirname(d)) if (lstatSafe(join(d, ".git"))) return true;
-	return false;
 }
