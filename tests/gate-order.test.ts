@@ -83,7 +83,7 @@ describe("GATE_ROWS", () => {
 		}
 	});
 	test("`locked` is false exactly for the checkout-only rows of ADR 0008 decision 4.4 (ruling 2)", () => {
-		const open = GATE_ROWS.filter((r) => !r.locked).map((r) => r.id).sort();
+		const open = GATE_ROWS.filter((r) => !r.locked && r.kind !== "list").map((r) => r.id).sort(); // the allow-list rows: tests/gate-allow-list.test.ts
 		assert.deepEqual(open, ["danger:find-delete", "danger:git-branch-d", "danger:git-checkout-dot", "danger:git-clean", "danger:git-reset-hard", "danger:git-restore", "danger:git-stash-drop", "danger:remove-item", "danger:rm-rf", "danger:rmdir-s", "danger:xargs-rm"].sort());
 	});
 	// One command per dangerous row, run as a person so the outbound step does not take the push rows.
@@ -116,7 +116,7 @@ describe("GATE_ROWS", () => {
 		assert.equal(verdict("find . -delete -exec ls {} ;", null).rule, "danger:find-exec");
 		assert.equal(verdict("rm -rf x && git clean -fd", null).rule, "danger:rm-rf");
 	});
-	test("the schema moved to 3", () => assert.equal(GATE_RULES_SCHEMA, 3));
+	test("the schema moved to 4", () => assert.equal(GATE_RULES_SCHEMA, 4));
 });
 
 /** The real gate with a fake Pi. `jev`: Jev's rating, or undefined for no Jev. */
