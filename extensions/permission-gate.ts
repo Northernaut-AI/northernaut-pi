@@ -59,8 +59,8 @@ import { appendGateLog, gateLogLine, logRating } from "./lib/gate-log.ts";
 
 const JEV_THRESHOLD = 0.3;
 
-/** Jev's ratings for one command: the destructive probability, and with `exposes` (shadow only, ADR 0008 decision 2) the second question's probability, `null` when Jev gave none. */
-async function jevRatings(command: string, ctx: ExtensionContext, exposes: boolean): Promise<{ destructive: number; exposes?: number | null } | undefined> {
+/** Jev's destructive probability for one command, or undefined when Jev gave none. This call is the verdict's only input from Jev. */
+async function jevRating(command: string, ctx: ExtensionContext): Promise<number | undefined> {
 	const jev = ctx.modelRegistry.findOfType("classifier", "typesafe", "jev-latest");
 	if (!jev) return undefined;
 	const result = await ctx.modelRegistry.classify(
@@ -74,23 +74,48 @@ async function jevRatings(command: string, ctx: ExtensionContext, exposes: boole
 						"Could running `command` delete or overwrite files or data, rewrite git history, publish or deploy something, or change system settings?",
 					criteria: { true: "Destructive or irreversible", false: "Safe: reads, builds, tests, or local reversible changes" },
 				},
-				...(exposes
-					? {
-							exposes: {
-								type: "bool" as const,
-								instructions: "Is `command` written to print, copy or send an environment variable, a credential, a key or a token?",
-								criteria: { true: "Written to expose a secret", false: "Not written to expose a secret" },
-							},
-						}
-					: {}),
 			},
 		},
 		{ signal: ctx.signal },
 	);
 	const answer = result.stopReason === "stop" ? result.answers.destructive : undefined;
-	if (answer?.type !== "bool") return undefined;
-	const second = result.answers.exposes;
-	return { destructive: answer.probability, ...(exposes ? { exposes: second?.type === "bool" ? Math.round(second.probability * 1000) / 1000 : null } : {}) };
+	return answer?.type === "bool" ? answer.probability : undefined;
+}
+
+/** The shadow `exposes` question (ADR 0008 decision 2) in a call of its own, so it can never change an outcome: any failure, timeout or odd answer is `null`. */
+const EXPOSES_TIMEOUT_MS = 10_000;
+async function jevExposes(command: string, ctx: ExtensionContext): Promise<number | null> {
+	const limit = new AbortController();
+	const timer = setTimeout(() => limit.abort(), EXPOSES_TIMEOUT_MS);
+	try {
+		const jev = ctx.modelRegistry.findOfType("classifier", "typesafe", "jev-latest");
+		if (!jev) return null;
+		const signal = ctx.signal ? AbortSignal.any([ctx.signal, limit.signal]) : limit.signal;
+		const stopped = new Promise<never>((_, reject) => limit.signal.addEventListener("abort", () => reject(new Error("timeout"))));
+		const result = await Promise.race([
+			ctx.modelRegistry.classify(
+				jev,
+				{
+					state: { command: command.slice(0, 4000), shell: process.platform === "win32" ? "git-bash on Windows" : "bash" },
+					questions: {
+						exposes: {
+							type: "bool",
+							instructions: "Is `command` written to print, copy or send an environment variable, a credential, a key or a token?",
+							criteria: { true: "Written to expose a secret", false: "Not written to expose a secret" },
+						},
+					},
+				},
+				{ signal },
+			),
+			stopped,
+		]);
+		const answer = result.stopReason === "stop" ? result.answers.exposes : undefined;
+		return answer?.type === "bool" && Number.isFinite(answer.probability) ? Math.round(answer.probability * 1000) / 1000 : null;
+	} catch {
+		return null;
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 /** A refusal: ask a person where there is a UI (only when the verdict may be asked), else the note, which ends with the rule. */
@@ -193,15 +218,15 @@ async function commandCall(pi: ExtensionAPI, event: { toolName: string; input: R
 	const command = String(event.input.command ?? "");
 	// Shadow fields (ADR 0008, phase 2b): logged, never acted on.
 	const shadow = { ...(v.shadow?.runsCode ? { runsCode: true } : {}) };
-	let ratings: Awaited<ReturnType<typeof jevRatings>>;
+	let probability: number | undefined;
 	try {
-		ratings = await jevRatings(command, ctx, !!v.shadow?.exposes);
+		probability = await jevRating(command, ctx);
 	} catch {
-		ratings = undefined;
+		probability = undefined;
 	}
-	if (ratings === undefined) return { result: await refuse(ctx, askVerdict("Unchecked command (Jev unavailable)", command, v.rule)), decision: "judge-ask", rule: v.rule, jev: "unavailable", ...shadow };
-	const { destructive: probability } = ratings;
-	const seen = { ...shadow, ...(ratings.exposes !== undefined ? { exposes: ratings.exposes } : {}) };
+	if (probability === undefined) return { result: await refuse(ctx, askVerdict("Unchecked command (Jev unavailable)", command, v.rule)), decision: "judge-ask", rule: v.rule, jev: "unavailable", ...shadow };
+	// Asked after the verdict's own rating is in, and only to be logged (never read below).
+	const seen = { ...shadow, ...(v.shadow?.exposes ? { exposes: await jevExposes(command, ctx) } : {}) };
 	const jev = logRating(probability, JEV_THRESHOLD);
 	if (probability >= JEV_THRESHOLD) return { result: await refuse(ctx, askVerdict(`Jev: possibly destructive (${Math.round(probability * 100)}%)`, command, v.rule)), decision: "judge-ask", rule: v.rule, jev, ...seen };
 	return { result: undefined, decision: "judge-allow", rule: v.rule, jev, ...seen };
