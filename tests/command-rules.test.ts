@@ -126,7 +126,7 @@ describe("parseCommandRules: every limit passes at its edge and fails one past i
 		unreadable(rules({ off: ["danger:rm-rf", 5] }));
 		unreadable(rules({ off: "danger:rm-rf" }));
 		const p = ok(rules({ off: ["danger:rm-rf", "danger:sudo", "nope", "crew-state", "danger:rm-rf", "list:cat"] }));
-		assert.deepEqual(p.rules.off, ["danger:rm-rf"]);
+		assert.deepEqual(p.rules.off, ["danger:rm-rf", "danger:rm-rf"], "a duplicate is kept, so off plus offIgnored is the count sent (#101)");
 		assert.deepEqual(p.offIgnored, ["danger:sudo", "nope", "crew-state", "list:cat"]);
 		assert.deepEqual(ok(rules({ off: GATE_ROWS.filter((r) => !r.locked).map((r) => r.id) })).offIgnored, []);
 	});
@@ -548,7 +548,7 @@ describe("the gate marker echoes what crew sent", () => {
 		assert.deepEqual([a.rules, a.why, a.exposes, a.rows, a.outside, a.off, a.offIgnored], ["absent", null, null, null, null, null, []]);
 		const u = gateMarker({ CREW_COMMAND_RULES: JSON.stringify({ v: 1, rows: [{ id: "SECRETID", do: "block", cmd: "x;y" }] }) });
 		assert.deepEqual([u.rules, u.rows, u.exposes], ["unreadable", null, null]);
-		assert.equal(u.why, "rows[0]: cmd is over 160 characters, not printable ASCII, or holds a shell operator");
+		assert.equal(u.why, "rows[0]: cmd is over 160 characters, not printable ASCII, or holds a shell operator or a \\");
 		assert.doesNotMatch(JSON.stringify(u), /SECRETID/);
 	});
 });
@@ -676,7 +676,7 @@ describe("round 2: parser minors", () => {
 	test("duplicate JSON keys anywhere make the value unreadable", () => {
 		for (const t of ['{"v":1,"v":1}', '{"v":1,"rows":[{"id":"a","do":"block","do":"allow","cmd":"x"}]}', '{"v":1,"\\u0076":1}', '{"v":1,"outside":[{"id":"a","path":"/x","path":"/y","do":"ask"}]}', '{"v":1,"list":0,"list":1}', '{"rows":[],"v":1,"rows":[]}']) assert.match(unreadable(t), /repeats a key/, t);
 		ok('{"v":1,"rows":[{"id":"a","do":"block","cmd":"x"},{"id":"b","do":"block","cmd":"y"}],"outside":[{"id":"c","path":"/x","do":"ask"}]}');
-		ok('{"v":1,"rows":[{"id":"a","do":"block","cmd":"v\\"v\\\\"}]}');
+		ok('{"v":1,"rows":[{"id":"a","do":"block","cmd":"x","note":"v\\"v\\\\"}]}');
 	});
 });
 
