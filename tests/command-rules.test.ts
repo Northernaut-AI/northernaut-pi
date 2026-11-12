@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, describe, test } from "node:test";
+import { after, describe, mock, test } from "node:test";
 import gate, { gateMarker } from "../extensions/permission-gate.ts";
 import { GATE_ROWS, GATE_RULES_SCHEMA, RealPaths, commandVerdict, parseCommandRules, runsCode, type CommandGateInput } from "../extensions/lib/gate-rules.ts";
 import { sh } from "./sh.ts";
@@ -293,7 +293,7 @@ describe("off: a danger row the owner turned off no longer refuses", () => {
 	test("filtered row by row: another still-active unlocked row also refuses", () => {
 		assert.deepEqual(outcome("rm -rf x && git clean -fd", off("danger:rm-rf")), ["refuse", "danger:git-clean"]);
 		assert.deepEqual(outcome("git clean -fd && rm -rf x", off("danger:git-clean")), ["refuse", "danger:rm-rf"]);
-		assert.deepEqual(outcome("rm -rf x && git clean -fd", off("danger:rm-rf", "danger:git-clean")), ["judge", "jev"]);
+		assert.deepEqual(outcome("rm -rf x && git clean -fd dist", off("danger:rm-rf", "danger:git-clean")), ["judge", "jev"]);
 	});
 });
 
@@ -409,13 +409,19 @@ describe("shadow fields (exposes, runsCode) never change a verdict", () => {
 });
 
 /** The real gate with a fake Pi and a Jev whose answers the test sets. */
-async function gateCall(command: string, env: Record<string, string>, answers: Record<string, unknown> | undefined, log?: string) {
+async function gateCall(command: string, env: Record<string, string>, answers: Record<string, unknown> | undefined, log?: string, onExposes?: () => Promise<unknown>) {
 	const asked: string[][] = [];
+	const requests: unknown[] = [];
 	let h: ((event: unknown, ctx: unknown) => Promise<unknown>) | undefined;
 	gate({ on: (name: string, fn: typeof h) => { if (name === "tool_call") h = fn; }, getAllTools: () => [] } as never);
 	const ctx = {
 		cwd: proj, hasUI: false, ui: { select: async () => "No" }, signal: undefined,
-		modelRegistry: { findOfType: () => ({}), classify: async (_m: unknown, req: { questions: Record<string, { instructions: string }> }) => (asked.push(Object.values(req.questions).map((q) => q.instructions)), { stopReason: "stop", answers }) },
+		modelRegistry: { findOfType: () => ({}), classify: async (_m: unknown, req: { questions: Record<string, { instructions: string }> }) => {
+			asked.push(Object.values(req.questions).map((q) => q.instructions));
+			requests.push(req);
+			if ("exposes" in req.questions && onExposes) return onExposes();
+			return { stopReason: "stop", answers };
+		} },
 	};
 	const keys = ["CREW_ROLE", "CREW_HOME", "CREW_COMMAND_RULES", "CREW_GATE_LOG", "CREW_SANDBOX"];
 	const saved = keys.map((k) => process.env[k]);
@@ -423,32 +429,87 @@ async function gateCall(command: string, env: Record<string, string>, answers: R
 	Object.assign(process.env, { CREW_ROLE: "worker", CREW_HOME: crewHome, ...(log ? { CREW_GATE_LOG: log } : {}), ...env });
 	try {
 		const r = (await h!({ toolCallId: "t", toolName: "bash", input: { command } }, ctx)) as { block?: boolean; reason?: string } | undefined;
-		return { r, asked };
+		return { r, asked, requests };
 	} finally {
 		keys.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
 	}
 }
+const DESTRUCTIVE = "Could running `command` delete or overwrite files or data, rewrite git history, publish or deploy something, or change system settings?";
 const EXPOSES = "Is `command` written to print, copy or send an environment variable, a credential, a key or a token?";
 
 const lines = (f: string) => readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
 describe("the gate: the shadow exposes question and the log line", () => {
-	test("asked in the same classify call only for shadow or 1; its answer changes nothing and is logged; none logged as null", async () => {
+	test("asked in a call of its own, only for shadow or 1; its answer changes nothing and is logged; none logged as null", async () => {
 		const high = { destructive: { type: "bool", probability: 0.1 }, exposes: { type: "bool", probability: 0.97 } };
 		const none = { destructive: { type: "bool", probability: 0.1 } };
 		const file = join(root, "g1.log");
 		for (const exposes of ["shadow", 1]) {
 			const a = await gateCall("make test", { CREW_COMMAND_RULES: rules({ exposes }) }, high, file);
 			assert.equal(a.r, undefined, "a high exposes rating never asks");
-			assert.equal(a.asked.length, 1);
-			assert.equal(a.asked[0].length, 2);
-			assert.equal(a.asked[0][1], EXPOSES);
+			assert.deepEqual(a.asked, [[DESTRUCTIVE], [EXPOSES]], "the destructive call first, then the exposes question alone");
 		}
-		for (const env of [{}, { CREW_COMMAND_RULES: rules() }, { CREW_COMMAND_RULES: rules({ exposes: 0 }) }] as Record<string, string>[]) assert.equal((await gateCall("make test", env, high, file)).asked[0].length, 1);
+		for (const env of [{}, { CREW_COMMAND_RULES: rules() }, { CREW_COMMAND_RULES: rules({ exposes: 0 }) }] as Record<string, string>[]) assert.deepEqual((await gateCall("make test", env, high, file)).asked, [[DESTRUCTIVE]]);
 		await gateCall("make test", { CREW_COMMAND_RULES: rules({ exposes: "shadow" }) }, none, file);
 		await gateCall("make test", { CREW_COMMAND_RULES: rules({ exposes: "shadow" }) }, { destructive: { type: "bool", probability: 0.5 }, exposes: { type: "bool", probability: 0.9 } }, file);
 		const l = lines(file);
 		assert.deepEqual(l.map((x) => x.exposes), [0.97, 0.97, undefined, undefined, undefined, null, 0.9], "an ask for the destructive rating logs the exposes answer too");
 		assert.deepEqual(l.map((x) => x.decision), ["judge-allow", "judge-allow", "judge-allow", "judge-allow", "judge-allow", "judge-allow", "judge-ask"]);
+	});
+	test("the destructive call is exactly main's, with or without exposes", async () => {
+		const mainRequest = JSON.stringify({
+			state: { command: "make test", shell: process.platform === "win32" ? "git-bash on Windows" : "bash" },
+			questions: {
+				destructive: {
+					type: "bool",
+					instructions: "Could running `command` delete or overwrite files or data, rewrite git history, publish or deploy something, or change system settings?",
+					criteria: { true: "Destructive or irreversible", false: "Safe: reads, builds, tests, or local reversible changes" },
+				},
+			},
+		});
+		const answers = { destructive: { type: "bool", probability: 0.1 }, exposes: { type: "bool", probability: 0.2 } };
+		for (const env of [{}, { CREW_COMMAND_RULES: rules({ exposes: "shadow" }) }, { CREW_COMMAND_RULES: rules({ exposes: 1 }) }] as Record<string, string>[]) {
+			assert.equal(JSON.stringify((await gateCall("make test", env, answers)).requests[0]), mainRequest);
+		}
+	});
+	test("a failing, hanging or odd exposes call changes no outcome and is logged as null", async () => {
+		const shadow = { CREW_COMMAND_RULES: rules({ exposes: "shadow" }) };
+		const failures: [string, () => Promise<unknown>][] = [
+			["throws", async () => { throw new Error("older Jev: two questions"); }],
+			["stops with an error", async () => ({ stopReason: "error", answers: {} })],
+			["no answer", async () => ({ stopReason: "stop", answers: {} })],
+			["a non-boolean answer", async () => ({ stopReason: "stop", answers: { exposes: { type: "text", probability: 0.9 } } })],
+			["an odd probability", async () => ({ stopReason: "stop", answers: { exposes: { type: "bool", probability: "high" } } })],
+		];
+		for (const [probability, decision, blocked] of [[0.1, "judge-allow", false], [0.5, "judge-ask", true]] as const) {
+			const answers = { destructive: { type: "bool", probability } };
+			const plain = await gateCall("make test", { CREW_COMMAND_RULES: rules() }, answers);
+			assert.equal(!!plain.r?.block, blocked);
+			for (const [why, onExposes] of failures) {
+				const file = join(root, `g-fail-${probability}-${why.replace(/\W+/g, "-")}.log`);
+				const a = await gateCall("make test", shadow, answers, file, onExposes);
+				assert.deepEqual(a.r, plain.r, why);
+				assert.equal(a.asked.length, 2, why);
+				const [l] = lines(file);
+				assert.deepEqual([l.decision, l.exposes, typeof l.jev], [decision, null, "number"], why);
+			}
+		}
+		// a hang: after the limit the verdict is the same and the log says null
+		mock.timers.enable({ apis: ["setTimeout"] });
+		try {
+			const file = join(root, "g-hang.log");
+			const call = gateCall("make test", shadow, { destructive: { type: "bool", probability: 0.1 } }, file, () => new Promise(() => {}));
+			for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+			mock.timers.tick(10_000);
+			assert.equal((await call).r, undefined);
+			assert.equal(lines(file)[0].exposes, null);
+		} finally {
+			mock.timers.reset();
+		}
+	});
+	test("no exposes call when the destructive call gave no verdict", async () => {
+		const a = await gateCall("make test", { CREW_COMMAND_RULES: rules({ exposes: "shadow" }) }, {});
+		assert.match(a.r?.reason ?? "", /Jev unavailable/);
+		assert.deepEqual(a.asked, [[DESTRUCTIVE]]);
 	});
 	test("runsCode is logged as true for a judged command that matches, and never refuses", async () => {
 		const file = join(root, "g2.log");

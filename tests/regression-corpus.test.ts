@@ -150,6 +150,21 @@ describe("regression corpus (ADR 0008 2b): the same commands pass for a crew rol
 	});
 });
 
+/** #101: folder writers with no Tier 2 path in them or under them keep going to Jev when the owner turned the danger rows off (`OWNER_RULES`); lib holds `auth/`, so the last two are refused. */
+const folders = repo("folders", { ".gitignore": "node_modules\ndist\n", "src/a.ts": "a\n", "build/x.js": "x\n", "tmp/z.txt": "z\n", "dist/b.js": "b\n", "out/o.txt": "o\n", "lib/auth/x.ts": "x\n", "node_modules/pkg/package.json": "{}\n" });
+describe("regression corpus (#101): folder writers away from Tier 2 paths pass, with the danger rows off", () => {
+	for (const command of ["rm -rf dist", "rm -rf node_modules", "rm -rf dist node_modules", "mv build out", "git clean -fd tmp/", "git clean -fd tmp build", "cp -r src out", "rsync -a --delete src/ out/", "rmdir tmp", "rm -rf build/*", "cd tmp && rm -rf ."]) {
+		test(command, async () => {
+			assert.equal(await verdict(command, folders, true, "bash", OWNER_RULES), undefined, `crew refused: ${command}`);
+		});
+	}
+	for (const command of ["rm -rf lib", "mv lib x", "git clean -fdx"]) {
+		test(`refused: ${command}`, async () => {
+			assert.match(String((await verdict(command, folders, true, "bash", OWNER_RULES))?.reason ?? ""), /\[rule tier2\]/, command);
+		});
+	}
+});
+
 describe("regression corpus (#88 review): the lists, jq and PowerShell commands of the review run in a repository with a git-ignored .env", () => {
 	for (const command of CORPUS.slice(CORPUS.indexOf("docker ps -q | xargs docker stop"))) {
 		test(command, async () => {
