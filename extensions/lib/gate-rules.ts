@@ -6130,6 +6130,8 @@ function listedX(e: ListEntry, rest: ListWord[], dir: string, cwd: string, rules
 	const opts = end < 0 ? rest : rest.slice(0, end);
 	if (opts.some((w) => w.text.startsWith("@") || refusedFlag(w.text, refuse))) return false;
 	// npm's parser reads `-node-options=x` as `--node-options=x` (and any abbreviation of it): read a one-dash word of several letters as the long option it names
+	// npm's parser splits `-q=--node-options=x` and `--force=--script-shell=x` into two options: no option word before `--` holds an `=`
+	if (pm && opts.some((w) => w.text.startsWith("-") && w.text.includes("="))) return false;
 	if (pm && opts.some((w) => /^-[^-].+/.test(w.text) && (refusedFlag(`-${w.text}`, refuse) || !PM_SHORT.test(w.text.split("=")[0])))) return false;
 	// `tsc *` with a file named `@args`: bash gives the tool a response file
 	if (rest.some((w) => w.glob && GLOB_CHARS.test(w.text[0])) && readdirSync(dir).some((n) => n.startsWith("@"))) return false;
@@ -6137,5 +6139,7 @@ function listedX(e: ListEntry, rest: ListWord[], dir: string, cwd: string, rules
 	// A script or a Makefile writes what its own code says, whatever the words: no walk can bound it. A writer walks its folder always: no option can say it writes nothing.
 	const writes = !pm && id !== "list:make" && (X_WRITERS.has(id) || rest.some((w) => X_WRITES.test(w.text)));
 	if (writes) files.push(".");
+	// cargo finds Cargo.toml upward and `--all`, `-p` or rustfmt's `mod` reach files outside the part's folder: these walk the whole project
+	if (writes && (id.startsWith("list:cargo") || id === "list:rustfmt")) files.push(resolve(cwd));
 	return listFilesOk({ ...e, operands: writes ? "walk" : "name" }, files, writes, dir, cwd, fsr, tier2);
 }
