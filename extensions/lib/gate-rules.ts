@@ -6093,8 +6093,8 @@ const X_WRITES = /^(--(write|fix|fix-only|add-noqa)(=|$)|-[A-Za-z]*w)/;
 const X_WRITERS = new Set(["list:prettier", "list:eslint", "list:ruff", "list:cargo-fmt", "list:rustfmt"]);
 /** tsc options that write files or run another mode (read in lower case: tsc takes option names in any case): build mode, `--init`, emit and build-info files, traces. A `=value` spelling is read the same. */
 const TSC_WRITES = /^--?(build|b|init|incremental|composite|tsbuildinfofile|outdir|outfile|declarationdir|declaration|declarationmap|emitdeclarationonly|sourcemap|generatetrace|generatecpuprofile)(=|$)/;
-/** A key of a `tsconfig*.json` that makes `tsc --noEmit` write anyway (a `.tsbuildinfo`) or names an output folder: plain text match, so a comment or a string that holds the word also counts (fail closed). */
-const TSCONFIG_WRITES = /incremental|composite|tsBuildInfoFile|outDir|outFile|declarationDir/i;
+/** A key of a `tsconfig*.json` that makes `tsc --noEmit` write anyway (a `.tsbuildinfo`) or names an output folder, or `extends` (a base config the gate does not read may set them): plain text match, so a comment or a string that holds the word also counts (fail closed). */
+const TSCONFIG_WRITES = /incremental|composite|tsBuildInfoFile|outDir|outFile|declarationDir|extends/i;
 
 /** Whether `tsc` is only a type check: `--noEmit` as its own word (no `false` word, no emit or build option), `-p` naming `.` or a `tsconfig*.json` of `dir`, and no `tsconfig*.json` in `dir` or the project root `cwd` that holds a `TSCONFIG_WRITES` word. */
 function tscChecksOnly(rest: ListWord[], dir: string, cwd: string): boolean {

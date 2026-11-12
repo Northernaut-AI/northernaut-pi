@@ -412,7 +412,7 @@ describe("round 4: tsc is a type check only, ruff.toml `fix = true`, and Pi's sh
 			if (command.startsWith("npx")) continue; // needs node_modules/.bin below the folder: covered with the entry's own cases
 			assert.equal(at(plain, command).rule, "parts", command);
 		}
-		for (const key of ["incremental", "composite", "tsBuildInfoFile", "outDir", "outFile", "declarationDir", "OUTDIR", "Incremental"]) {
+		for (const key of ["incremental", "composite", "tsBuildInfoFile", "outDir", "outFile", "declarationDir", "OUTDIR", "Incremental", "extends"]) {
 			for (const name of ["tsconfig.json", "tsconfig.build.json", "tsconfig.app.json"]) {
 				const dir = mk(`ts-${key}-${name}`, { "tsconfig.json": "{}", [name]: `{"compilerOptions":{"${key}":true}}`, "sub/a.ts": "x\n" });
 				for (const command of ["tsc --noEmit", "cd ./sub && tsc --noEmit", "tsc --noEmit src"]) assert.notEqual(at(dir, command).verdict, "allow", `${key} in ${name}: ${command}`);
