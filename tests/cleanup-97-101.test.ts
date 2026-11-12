@@ -245,7 +245,8 @@ describe("#97: Windows aliases of a Tier 2 path are Tier 2", () => {
 		assert.deepEqual(outcome("echo x > OTHER~1", undefined, { cwd: plain, fsr: short() }), ["judge", "jev"], "a short name of another file");
 		assert.deepEqual(outcome("cd src && touch GEN~1", undefined, { fsr: short() }), ["refuse", "tier2"], "after a cd the short name is read from that folder");
 		assert.deepEqual(outcome("touch GEN~1", undefined, { fsr: short() }), ["judge", "jev"]);
-		assert.deepEqual(outcome("echo x > GITATT~1", undefined, { cwd: plain, fsr: new ShortNames(FS_BUDGET, "linux") }), ["judge", "jev"], "with Linux rules a bare word is no path, as before");
+		assert.deepEqual(outcome("touch GITATT~1", undefined, { cwd: plain, fsr: new ShortNames(FS_BUDGET, "linux") }), ["judge", "jev"], "with Linux rules a bare word that is no redirect target is no path, as before");
+		assert.deepEqual(outcome("touch GITATT~1", undefined, { cwd: plain, fsr: short() }), ["refuse", "tier2"]);
 	});
 	test("on Windows: the 8.3 short name of an existing Tier 2 file is Tier 2", { skip: process.platform !== "win32" && "8.3 short names exist on Windows only" }, (t) => {
 		const dir = tree("short", { ".gitattributes": "* text\n", "src/a.ts": "x\n" });
@@ -254,6 +255,53 @@ describe("#97: Windows aliases of a Tier 2 path are Tier 2", () => {
 		assert.ok(isTier2Path(dir, short), short);
 		assert.ok(isTier2Path(dir, `${short}.`), `${short}.`);
 		assert.deepEqual(outcome(`echo x > ${short}`, undefined, { cwd: dir }), ["refuse", "tier2"]);
+	});
+});
+
+describe("#97 round 3: a redirect target is always a path, read in the folder the earlier cds lead to", () => {
+	const redir = tree("redir", { "risk-map.yml": "tier2:\n  - Makefile\n  - src/gen.ts\n  - 2\n", Makefile: "x\n", "src/gen.ts": "x\n", "src/.gitattributes": "x\n", "out.txt": "x\n" });
+	const at = (c: string, more: More = {}) => outcome(c, undefined, { cwd: redir, ...more });
+	test("a Tier 2 name with no `.` or `/` is a Tier 2 write for every redirect operator", () => {
+		for (const c of ["echo x > Makefile", "echo x >> Makefile", "echo x >| Makefile", "echo x &> Makefile", "ls 2> Makefile", "ls 1> Makefile", "ls >& Makefile", "echo x >Makefile", "echo x > 'Makefile'", "ls; echo x > Makefile", "bash -c 'echo x > Makefile'"]) {
+			assert.deepEqual(at(c), ["refuse", "tier2"], c);
+			assert.deepEqual(at(c, { role: null }), ["refuse", "tier2"], `a person is asked: ${c}`);
+		}
+	});
+	test("after a cd the target is read from that folder", () => {
+		for (const c of ["cd src && echo x > gen.ts", "cd src; ls 2>gen.ts", "cd ./src && echo x >> gen.ts", "pushd src && echo x > gen.ts"]) assert.deepEqual(at(c), ["refuse", "tier2"], c);
+		assert.deepEqual(at("echo x > gen.ts"), ["judge", "jev"], "in the project folder it is another file");
+	});
+	test("PowerShell's Out-File, Set-Content and Add-Content name a path the same way", () => {
+		for (const c of ["echo hi | Out-File Makefile", "Set-Content -Path:Makefile x", "Add-Content Makefile x", "ac Makefile x", "echo hi | Out-File -FilePath Makefile", "cd src; echo x | Out-File gen.ts"]) assert.deepEqual(at(c, { tool: "powershell" }), ["refuse", "tier2"], c);
+		assert.deepEqual(at("Set-Content out.txt hello", { tool: "powershell" }), ["judge", "jev"]);
+	});
+	test("with Windows name rules a short name after a cd is the file it names", () => {
+		class ShortNames extends RealPaths {
+			real(abs: string) {
+				return super.real(abs).replace(/GITATT~1$/, ".gitattributes");
+			}
+		}
+		assert.deepEqual(outcome("cd src && echo x > GITATT~1", undefined, { cwd: proj, fsr: new ShortNames(FS_BUDGET, "win32") }), ["judge", "jev"], "a risk-map.yml that does not list .gitattributes");
+		const defaults = tree("redir-defaults", { "src/.gitattributes": "x\n", "src/a.ts": "x\n" });
+		// Only the folder after the cd holds the file: the resolver expands the name there and nowhere else.
+		class InSrc extends RealPaths {
+			real(abs: string) {
+				return super.real(abs).replace(/([\\/]src[\\/])GITATT~1$/, "$1.gitattributes");
+			}
+		}
+		assert.deepEqual(outcome("cd src && echo x > GITATT~1", undefined, { cwd: defaults, fsr: new InSrc(FS_BUDGET, "win32") }), ["refuse", "tier2"]);
+		assert.deepEqual(outcome("echo x > GITATT~1", undefined, { cwd: defaults, fsr: new InSrc(FS_BUDGET, "win32") }), ["judge", "jev"]);
+	});
+	test("unchanged: a plain target, /dev/null and fd copies", () => {
+		assert.deepEqual(at("echo x > out.txt"), ["judge", "jev"]);
+		assert.deepEqual(at("cd src && echo x > out.txt"), ["judge", "jev"]);
+		assert.deepEqual(at("ls > /dev/null"), ["allow", "readonly"]);
+		assert.deepEqual(at("ls 2>/dev/null"), ["allow", "readonly"]);
+		for (const c of ["npm test 2>&1", "ls >&2", "npm test 2>&1 | tail -5", "npm test > out.txt 2>&1", "exec 3>&-"]) assert.notEqual(at(c)[1], "tier2", c);
+		for (const c of ["echo Makefile", "cat Makefile"]) assert.deepEqual(at(c), ["allow", "readonly"], c);
+		assert.deepEqual(at("make"), ["judge", "jev"]);
+		assert.deepEqual(at("echo x > 2"), ["refuse", "tier2"], "a file named 2 that the risk map lists");
+		for (const c of ["echo x >&2", "npm test 2>&1"]) assert.deepEqual(at(c), ["judge", "jev"], `an fd copy names no file: ${c}`);
 	});
 });
 

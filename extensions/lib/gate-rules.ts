@@ -2072,7 +2072,7 @@ export function tier2PathsInCommand(cwd: string, command: string, extraGlobs: Ti
 	};
 	return [...new Set(scannedForms(command).flatMap((c) => {
 		const form = harmlessDropped(c, bash);
-		return [...pathsInCommand(cwd, form, check, true, crew, fsr, notPathWords(form), TIER2_TEXT_OPTIONS), ...folderWriterHits(cwd, form, extraGlobs, fsr), ...(bash ? [] : powershellBuiltOperands(form)), ...gitIndirectHits(cwd, form, matcher, fsr)];
+		return [...pathsInCommand(cwd, form, check, true, crew, fsr, notPathWords(form), TIER2_TEXT_OPTIONS), ...folderWriterHits(cwd, form, extraGlobs, fsr), ...(bash ? [] : powershellBuiltOperands(form)), ...gitIndirectHits(cwd, form, matcher, fsr), ...outputTargetHits(cwd, form, matcher, fsr)];
 	}))];
 }
 
@@ -2355,6 +2355,33 @@ function gitIndirectHits(cwd: string, command: string, matcher: (raw: string) =>
 			if (!names.size) return unread(`${file}: a patch that names no path`);
 			return [...names].filter(Boolean).flatMap((name) => via(matcher(name)));
 		});
+	});
+}
+
+const POWERSHELL_FILE_WRITERS = new Set(["out-file", "set-content", "add-content", "sc", "ac"]);
+/**
+ * Tier 2 hits of the files a command writes by redirection (`>`, `>>`, `>|`, `&>`, `2>`, `1>`) or with PowerShell's `Out-File`, `Set-Content` and `Add-Content` (#97). Such a word is always
+ * a path, whatever its spelling (`Makefile`, `GITATT~1`: no `.` or `/` needed), and it is read in the project folder and in each folder the earlier `cd`s lead to. `>&2` and `2>&1` name no file.
+ * For the PowerShell commands every word that is no option, and every `-Name:value`, is checked: the gate does not sort the path from the text.
+ */
+function outputTargetHits(cwd: string, command: string, matcher: (raw: string) => string | undefined, fsr: RealPaths): string[] {
+	const outputs: { word: string; op: string; n: number }[] = [];
+	const segments = shellSegments(command, false, outputs);
+	const targets = outputs.filter((o) => !(o.op.endsWith("&") && /^(\d+|-)$/.test(o.word))).map((o) => ({ word: o.word, n: o.n }));
+	segments.forEach((words, n) => {
+		const ci = commandIndex(words);
+		if (!POWERSHELL_FILE_WRITERS.has(commandName(words[ci] ?? ""))) return;
+		for (const w of words.slice(ci + 1)) {
+			const value = /^-[A-Za-z]+:(.+)$/.exec(w)?.[1] ?? (w.startsWith("-") ? undefined : w);
+			if (value) targets.push({ word: value, n });
+		}
+	});
+	return targets.flatMap(({ word, n }) => {
+		// A word with `$` is reported by the word scan already; a glob is left to it too.
+		if (!word || /[$`*?[]/.test(word)) return [];
+		const dirs = foldersAfterCds(cwd, segments, n, fsr) ?? [];
+		const moved = isAbsolute(word) || /^~|^[A-Za-z]:/.test(word) ? [] : dirs.map((dir) => join(dir, word));
+		return [word, ...moved].flatMap((p) => matcher(p) ?? []);
 	});
 }
 
@@ -2672,7 +2699,7 @@ function pathsInCommand(cwd: string, command: string, checkPath: (path: string) 
  * read as a search start (`grep -r KEY > out` searches `.`), and an input file (`<`, `<>`) becomes its own `cat <file>` command, which the
  * readers' checks still see; a here-document's word is dropped (#55 follow-up).
  */
-export function shellSegments(command: string, redirects = true): string[][] {
+export function shellSegments(command: string, redirects = true, outputs?: { word: string; op: string; n: number }[]): string[][] {
 	const segments: string[][] = [];
 	let words: string[] = [];
 	let cur = "";
@@ -2680,7 +2707,10 @@ export function shellSegments(command: string, redirects = true): string[][] {
 	let inWord = false;
 	let quoted = false; // the current word holds a quote: not an fd number
 	let target: "out" | "in" | "doc" | undefined; // the next word is a redirection's target
+	let targetOp = "";
 	const endWord = () => {
+		// `outputs`: each output target with its operator and the count of commands before its own (for the `cd`s that come first).
+		if (inWord && target === "out") outputs?.push({ word: cur, op: targetOp, n: segments.length });
 		if (inWord && target === "in") segments.push(["cat", cur]);
 		else if (inWord && !target) words.push(cur);
 		if (inWord) target = undefined;
@@ -2705,6 +2735,7 @@ export function shellSegments(command: string, redirects = true): string[][] {
 			let op = ch;
 			while (/[<>&]/.test(chars[i + 1] ?? "") || (op === ">" && chars[i + 1] === "|") || (op === "<<" && chars[i + 1] === "-")) op += chars[++i];
 			target = op.startsWith("<<") ? "doc" : op === "<" || op === "<>" ? "in" : "out";
+			targetOp = op;
 			continue;
 		}
 		if (escaped) {
