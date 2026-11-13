@@ -3,6 +3,9 @@
 All notable changes. Newest first. Versions follow SemVer.
 
 ## [Unreleased]
+### Added
+- Permission gate (`Tier 2: extensions/**`, ADR 0009): `CREW_TIER2_OFF=1`, for crew roles only, leaves only `CREW_TIER2_GLOBS` as Tier 2 (no `risk-map.yml` entries, no defaults, no always-Tier-2 entries), for crew's headless mode. Crew state, outbound, credential and dangerous checks stay. The gate marker echoes `vars.CREW_TIER2_OFF.set`.
+
 ### Fixed
 - Permission gate (`Tier 2: extensions/**`; a gap that was on main, found by the review of phase 3b): a harmless redirect (`2>&1`, `2>/dev/null`, `>/dev/null`, PowerShell's `> $null`) is removed before the checks only where it stands outside quotes. It was removed inside quotes too, so the gate checked another file name than the one bash opens: with a link named `k 2>&1 x` to `.env` (or to a file out of the project), `cat 'q/k 2>&1 x'`, `head`, `grep` and `wc` were allowed as plainly read-only, for a crew role and for a person, with no setting. They are now refused as `cat` of any other link to that file is.
 - Permission gate (`Tier 2: extensions/**`, found by the Windows test run): a redirect target after a `cd` is named from the real session folder. With the session folder in another spelling (a Windows 8.3 short name such as `C:\Users\FURKAN~1\...`, or a link), `cd src && echo x > out.txt` was refused as a path outside the project, and a Tier 2 target was reported as outside instead of by its name.

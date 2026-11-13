@@ -1797,16 +1797,17 @@ export function parseTier2Globs(raw: string | undefined): string[] {
 
 /**
  * Crew's changes to the Tier 2 list: `add` (CREW_TIER2_GLOBS) and `exclude` (CREW_TIER2_EXCLUDE, exact DEFAULT_TIER2
- * entries to drop). A plain array is `add` only.
+ * entries to drop). A plain array is `add` only. `off` (CREW_TIER2_OFF=1, ADR 0009): crew's headless mode, only `add` is Tier 2.
  */
-export type Tier2Extra = string[] | { add: string[]; exclude: string[] };
+export type Tier2Extra = string[] | { add: string[]; exclude: string[]; off?: boolean };
 
 /**
  * Tier 2 globs from risk-map.yml (items under `tier2:`), or the defaults when there is no map; crew's `add` is added to either.
- * Crew's `exclude` removes exact entries of the defaults only, never ALWAYS_TIER2, and is ignored when there is a map (ADR 0004).
+ * Crew's `exclude` removes exact entries of the defaults only, never ALWAYS_TIER2, and is ignored when there is a map (ADR 0004). Crew's `off`: only `add` (ADR 0009).
  */
 export function tier2Globs(cwd: string, extra: Tier2Extra = []): string[] {
-	const { add, exclude } = Array.isArray(extra) ? { add: extra, exclude: [] } : extra;
+	const { add, exclude, off } = Array.isArray(extra) ? { add: extra, exclude: [], off: false } : extra;
+	if (off) return [...add];
 	const file = join(cwd, "risk-map.yml");
 	if (!existsSync(file)) {
 		const removed = new Set(exclude.map((g) => g.trim()));
@@ -5098,9 +5099,9 @@ export const askVerdict = (title: string, detail: string, rule: string): GateVer
 export const crewStateNote = (role: string, tool: string, state: string) =>
 	ruleNote(`crew ${role} may not read or change crew's own state (the panel token, settings, job and run files): ${tool}: ${state}`, "crew-state");
 
-/** Tier 2 globs crew adds, and the built-in entries it removes (ADR 0004): for crew roles only. A bad CREW_TIER2_EXCLUDE parses to [] (no excludes). */
+/** Tier 2 globs crew adds, and the built-in entries it removes (ADR 0004): for crew roles only. A bad CREW_TIER2_EXCLUDE parses to [] (no excludes); only CREW_TIER2_OFF `1` is off (ADR 0009). */
 export const crewTier2Extra = (role: string | undefined, env: Readonly<Record<string, string | undefined>>): Tier2Extra =>
-	role ? { add: parseTier2Globs(env.CREW_TIER2_GLOBS), exclude: parseTier2Globs(env.CREW_TIER2_EXCLUDE) } : [];
+	role ? { add: parseTier2Globs(env.CREW_TIER2_GLOBS), exclude: parseTier2Globs(env.CREW_TIER2_EXCLUDE), off: env.CREW_TIER2_OFF === "1" } : [];
 
 export interface CommandGateInput {
 	tool: "bash" | "powershell";

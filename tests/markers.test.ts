@@ -152,6 +152,9 @@ describe("gate marker", () => {
 		assert.deepEqual(m.vars.CREW_TIER2_EXCLUDE, { set: false, sent: null, accepted: 0 });
 		assert.deepEqual([m.vars.CREW_SANDBOX, m.vars.CREW_HOME], [{ set: true }, { set: true }]);
 		assert.doesNotMatch(JSON.stringify(m), /SECRET|npm test|a\/\*\*/);
+		assert.deepEqual(m.vars.CREW_TIER2_OFF, { set: false });
+		assert.deepEqual(gateMarker({ CREW_ROLE: "worker", CREW_TIER2_OFF: "1" }).vars.CREW_TIER2_OFF, { set: true }, "set only when the gate reads it as on");
+		assert.deepEqual(gateMarker({ CREW_ROLE: "worker", CREW_TIER2_OFF: "yes" }).vars.CREW_TIER2_OFF, { set: false });
 	});
 	test("a failed marker has every field of the real one, all null, and says why", () => {
 		const f = gateMarkerFailed("boom");

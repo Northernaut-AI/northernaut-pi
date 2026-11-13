@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, s
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DEFAULT_TIER2, RealPaths, expandBraces, globMatcher, inCrewState, globMayExpandToOption, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
+import { DEFAULT_TIER2, RealPaths, crewTier2Extra,expandBraces, globMatcher, inCrewState, globMayExpandToOption, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 import { sh } from "./sh.ts";
 
 describe("isDangerous", () => {
@@ -436,6 +436,27 @@ describe("crew's Tier 2 globs (pure parts)", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+	test("tier2Globs: off (CREW_TIER2_OFF) keeps only crew's own globs, with a map or without (ADR 0009)", () => {
+		const dir = mkdtempSync(join(tmpdir(), "gate-off-"));
+		try {
+			const off = { add: ["web/**"], exclude: [], off: true };
+			assert.deepEqual(tier2Globs(dir, off), ["web/**"]);
+			for (const p of ["risk-map.yml", ".pi/settings.json", "package.json", ".github/workflows/ci.yml"]) assert.equal(isTier2Path(dir, p, off), undefined, p);
+			assert.ok(isTier2Path(dir, "web/a.ts", off));
+			assert.deepEqual(tier2PathsInCommand(dir, "sed -i s/a/b/ package.json risk-map.yml", off), []);
+			writeFileSync(join(dir, "risk-map.yml"), 'tier2:\n  - "src/payments/**"\n');
+			assert.deepEqual(tier2Globs(dir, off), ["web/**"]);
+			assert.equal(isTier2Path(dir, "src/payments/a.ts", off), undefined);
+			assert.ok(isTier2Path(dir, "src/payments/a.ts", { add: [], exclude: [] }), "without off the map still applies");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+	test("crewTier2Extra: CREW_TIER2_OFF=1 turns Tier 2 off for crew roles only", () => {
+		assert.deepEqual(crewTier2Extra("worker", { CREW_TIER2_OFF: "1" }), { add: [], exclude: [], off: true });
+		assert.deepEqual(crewTier2Extra("worker", { CREW_TIER2_OFF: "true" }), { add: [], exclude: [], off: false });
+		assert.deepEqual(crewTier2Extra(undefined, { CREW_TIER2_OFF: "1" }), []);
 	});
 });
 
