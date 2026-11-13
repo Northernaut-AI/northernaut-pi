@@ -433,7 +433,7 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 		for (const f of ["notes.txt", "notes.sh"]) writeFileSync(join(pin, f), "TOKEN: abc: PWNED-s3cr3t\n");
 		writeFileSync(join(pin, ".gofmt"), "PWNED\n");
 	};
-	test("every entry has a pin that runs: with the plants each tool gives the same result, prints no planted text and makes no file", () => {
+	test("every entry has a pin that runs: with the plants each tool gives the same result, prints no planted text and makes no file", { skip: process.platform !== "linux" && "the pins run GNU tools (stat -c, realpath --relative-to) and gofmt: Linux CI covers it" }, () => {
 		assert.deepEqual(Object.keys(PINS).sort(), RT.map((e) => e.id).sort()); // class X runs the repo's code by definition: no pin
 		const before = new Map(Object.values(PINS).flat().map((p) => [p, runTool(p.argv)]));
 		mkdirSync(join(pin, ".docker"), { recursive: true });
