@@ -38,6 +38,7 @@
  * - edit/write: the target (or where a symlink/junction really points) matches a Tier 2 glob from
  *   risk-map.yml (defaults when there is no map), or from CREW_TIER2_GLOBS for crew roles, or lies outside the project: ask.
  *   For crew roles with no map, CREW_TIER2_EXCLUDE removes exact default entries (never the gate's own), for bash too.
+ *   For crew roles, CREW_TIER2_OFF=1 (crew's headless mode, ADR 0009) leaves only CREW_TIER2_GLOBS: no map, no defaults, no gate's own.
  *
  * - crew roles, at the first agent run: one `northernaut.gate` marker with this gate's version and schema and what it read of crew's
  *   variables (ADR 0008 decision 6); crew refuses a step whose marker is missing or does not show its rules.
@@ -193,6 +194,7 @@ export function gateMarker(env: NodeJS.ProcessEnv, sandboxBash = false, piShell 
 			CREW_ALLOWED_COMMANDS: listVar(env.CREW_ALLOWED_COMMANDS, parseAllowedCommands),
 			CREW_TIER2_GLOBS: listVar(env.CREW_TIER2_GLOBS, parseTier2Globs),
 			CREW_TIER2_EXCLUDE: listVar(env.CREW_TIER2_EXCLUDE, parseTier2Globs),
+			CREW_TIER2_OFF: { set: env.CREW_TIER2_OFF === "1" },
 		},
 	};
 }
