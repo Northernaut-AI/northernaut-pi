@@ -6,6 +6,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
 import { MAX_GATE_FILE, MAX_READ_CHARS, RealPaths, bashSkipsDotfiles, credentialReadIn, gitConfigReads, readerLinkHits, tier2Globs, WALK_ENTRIES, homeCredentialMatch, homeCredentialPaths, shellSegments, isOutbound, isReadOnly, outsidePathsInCommand, printsCredentials, printsRemoteUrl, printsEnvironment, readsEnvironment, shellDrivePath, recursiveCredentialRead, recursiveEnvironReader, shellWords, tier2PathsInCommand, readerSuffixes, withNested } from "../extensions/lib/gate-rules.ts";
+import { noProcFs } from "./proc.ts";
 import { bareNativePath, sh } from "./sh.ts";
 
 /** A path as a git config value spells it: `/` for `\`, which git reads as an escape. */
@@ -2862,16 +2863,16 @@ describe("#80: a program the gate does not know as a wrapper no longer hides a r
 	});
 	test("a link to a credential file or to a process's environment is read through a wrapper too", { skip: process.platform === "win32" && "symlinks" }, async () => {
 		symlinkSync(".env", join(d, "lnk"));
-		symlinkSync("/proc/self/environ", join(d, "envlnk"));
+		if (!noProcFs) symlinkSync("/proc/self/environ", join(d, "envlnk"));
 		try {
-			for (const w of ["chronic", "setsid", "npx -y", "docker run --rm img"]) for (const c of [`${w} cat lnk`, `${w} head -n 1 lnk`, `${w} cat envlnk`, `${w} grep FAKE envlnk`]) {
+			for (const w of ["chronic", "setsid", "npx -y", "docker run --rm img"]) for (const c of [`${w} cat lnk`, `${w} head -n 1 lnk`, ...(noProcFs ? [] : [`${w} cat envlnk`, `${w} grep FAKE envlnk`])]) {
 				assert.ok(await crewRefused(c, d), c);
 				assert.ok(await asPerson(c, d), c);
 			}
 			for (const c of ["chronic cat src/a.ts", "setsid grep FAKE src/a.ts"]) assert.equal((await gateWith(c, crew, { rating: 0 }, d)).verdict, undefined, c);
 		} finally {
 			rmSync(join(d, "lnk"));
-			rmSync(join(d, "envlnk"));
+			rmSync(join(d, "envlnk"), { force: true });
 		}
 	});
 	test("xargs that feeds base64, tar, zip, jq or node is unchecked: refused for crew, asked for a person", async () => {

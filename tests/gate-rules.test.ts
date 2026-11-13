@@ -191,7 +191,8 @@ describe("isReadOnly: read-only compound commands (#42)", () => {
 		} catch {
 			// The upper-case path does not exist: a case-sensitive file system, another folder.
 		}
-		assert.equal(isReadOnly(upper, proj, true, "win32"), sameFolder);
+		// The disk is read only for the OS the gate runs on (`isProjectRoot`): "win32" on macOS would never ask it.
+		assert.equal(isReadOnly(upper, proj, true, process.platform === "darwin" ? "darwin" : "win32"), sameFolder);
 		assert.equal(isReadOnly(upper, proj, true, "linux"), proj.toUpperCase() === proj, "told it runs on Linux: case-sensitive, another folder");
 	});
 	test("without a project folder a cd is not read-only; the rest still is", () => {

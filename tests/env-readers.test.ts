@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
 import { MAX_READ_CHARS, readsFileOperands, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
+import { noProcFs } from "./proc.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -216,7 +217,7 @@ describe("a recursive read from /, /proc or below is an environment reader and n
 	const READERS = ["grep -r KEY /proc/self", "grep -R KEY /proc", "grep -rn KEY /", "grep --recursive KEY /proc/1", "grep -d recurse KEY /proc", "grep -drecurse KEY /proc", "grep --directories=recurse KEY /",
 		"grep -rn -e KEY /proc", "grep -rf pats /proc", "grep -r -A 3 KEY /", "rg KEY /proc", "rg KEY /", "rg KEY //", "rg KEY /.", "rg KEY /*", "rg KEY /pr?c", "rg KEY ../../../../../../../../..", "rg KEY /proc/self/root",
 		"rg KEY /proc/self/cwd", "rg -e KEY /proc", "sudo rg KEY /proc", "ag KEY /proc", "ack KEY /", "git grep --no-index KEY /proc", "find /proc -name x -exec cat {} ;", "find / -execdir grep KEY {} +", "find -P /proc -ok cat {} ;"];
-	test("each recursive reader and start path counts; a read-only one is not read-only", { skip: noProc }, () => {
+	test("each recursive reader and start path counts; a read-only one is not read-only", { skip: noProcFs }, () => {
 		for (const c of READERS) {
 			assert.equal(reads(c), "environ", c);
 			assert.equal(isReadOnly(c, proj, true), false, c);
@@ -249,7 +250,7 @@ describe("a recursive read from /, /proc or below is an environment reader and n
 			}
 		}
 	});
-	test("start paths through links: a link to /proc or / counts; a link that cannot be resolved fails closed", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, async () => {
+	test("start paths through links: a link to /proc or / counts; a link that cannot be resolved fails closed", { skip: noProcFs }, async () => {
 		const d = mkdtempSync(join(tmpdir(), "gate-env-rlinks-"));
 		try {
 			symlinkSync("/proc/self", join(d, "p"));
@@ -479,7 +480,7 @@ describe("/dev/null redirections are harmless for bash only", () => {
 });
 
 /** crew#221 review: a granted text is no grant for a link the worker makes after the grant. Links only: no real environ file is read. */
-describe("an environment reader is refused before the grants and the allowed list", { skip: process.platform === "win32" && "symlinks need admin rights on Windows" }, () => {
+describe("an environment reader is refused before the grants and the allowed list", { skip: noProcFs }, () => {
 	const d = mkdtempSync(join(tmpdir(), "gate-221-grant-"));
 	after(() => rmSync(d, { recursive: true, force: true }));
 	mkdirSync(join(d, "src"));
