@@ -1591,7 +1591,9 @@ export function readOnlyParts(command: string): string[] | undefined {
 		const c = command[i];
 		// `$`, backticks and `\` are rejected inside double quotes too, where they still work; single quotes keep everything literal. A `cd`
 		// target in double quotes may hold a `\` that bash keeps (not before `$`, a backtick, `"`, `\` or a newline): `cd "C:\Users\x"` (#64).
-		const literalBackslash = c === "\\" && quote === '"' && /^\s*cd\s+"[^"]*$/.test(cur) && !/["\\$`\r\n]/.test(command[i + 1] ?? "\n");
+		// In any part, bash keeps a `\` in double quotes before a regex operator too: `grep "a\|b"` (crew#338). Not before a letter, a `.` or a
+		// path separator: on Windows a kept `\` there is a path separator (`cat "sub\.env"`).
+		const literalBackslash = c === "\\" && quote === '"' && (/^\s*cd\s+"[^"]*$/.test(cur) ? !/["\\$`\r\n]/.test(command[i + 1] ?? "\n") : /^[|(){}+?]$/.test(command[i + 1] ?? ""));
 		if (quote !== "'" && /[\r\n`$\\]/.test(c) && !literalBackslash) return undefined;
 		if (!quote && /[<>(){}]/.test(c)) return undefined;
 		if (quote) {
@@ -1632,6 +1634,8 @@ function isSingleReadOnly(command: string): boolean {
 	if (/^\s*jq(\s|$)/.test(command) && shellWords(command).some((w) => JQ_RUNS.test(w) || /^-[^-]*[fL]/.test(w))) return false;
 	if (/^\s*git\s+branch\b/.test(command)) return GIT_BRANCH_LIST.test(command);
 	if (/^\s*git\s+remote\b/.test(command)) return GIT_REMOTE_LIST.test(command);
+	// The only sed that is read-only: `sed -n <N[,M]>p [files]`, which prints lines and can write or run nothing (crew#338). Its file words get `cat`'s checks (READS_FILES).
+	if (/^\s*sed(\s|$)/.test(command)) return sedPrintsLines(shellWords(command).slice(1));
 	return READ_ONLY.test(command);
 }
 
@@ -4900,14 +4904,14 @@ function mayBeEnvironFile(p: string, segs = p.split("/"), from = 0, s: string[] 
 }
 
 /** Version of what this file decides (ADR 0008); the gate marker sends it so crew can see whether the gate's copy is the one crew tested. Raise it with a rule change crew must know of. */
-export const GATE_RULES_SCHEMA = 5;
+export const GATE_RULES_SCHEMA = 6;
 
 // ---- ADR 0008 phase 2a: rule ids, GATE_ROWS and the one order function (no change to any verdict) ----
 
 /** A built-in row of the gate: `locked` rows can never be turned off by an owner (ADR 0008 decision 4.4; `parseCommandRules` ignores an `off` id of one). */
 export interface GateRow {
 	id: string;
-	kind: "danger" | "outbound" | "crew-state" | "credential" | "environment" | "outside" | "tier2" | "sandbox" | "list";
+	kind: "danger" | "outbound" | "crew-state" | "credential" | "environment" | "outside" | "tier2" | "sandbox" | "list" | "repo";
 	reason: string;
 	locked: boolean;
 }
@@ -4999,7 +5003,6 @@ const PM_REFUSED = "-C --prefix --dir --cwd --userconfig --globalconfig --script
  */
 export const ALLOW_LIST: readonly ListEntry[] = [
 	listEntry("R", "find", "-print -print0 -prune -o -not -a", "-name -iname -path -type -maxdepth -mindepth -mtime -size -newer", { operands: "name" }), // read by `findArgs`
-	listEntry("R", "sed", "-n", "", { operands: "read" }), // only `sed -n <N[,M]>p <files>` (`sedArgs`)
 	listEntry("R", "uniq", "-c -d -u -i --count --repeated --unique --ignore-case", "-f -s -w --skip-fields --skip-chars --check-chars", { operands: "read", max: 1 }), // a second operand is the file it writes
 	listEntry("R", "cut", "-s -z --complement --only-delimited --zero-terminated", "-b -c -f -d --bytes --characters --fields --delimiter --output-delimiter", { operands: "read" }),
 	listEntry("R", "tr", "-c -C -d -s --complement --delete --squeeze-repeats", "", { operands: "text", min: 1, max: 2 }),
@@ -5058,6 +5061,8 @@ export const GATE_ROWS: readonly GateRow[] = [
 	{ id: "outbound:gh", kind: "outbound", reason: "gh commands that write to GitHub", locked: true },
 	{ id: "outbound:crew-person", kind: "outbound", reason: "crew approve, merge, run and the other person-only commands", locked: true },
 	...DANGER_ROWS.map(({ pattern: _pattern, ...row }): GateRow => row),
+	{ id: "nested-repo", kind: "repo", reason: "git clone, git init, git worktree add and git submodule add make a repository inside the project that a step cannot remove again (crew#335)", locked: true },
+	{ id: "worktree-delete", kind: "repo", reason: "a plain rm inside crew's job worktree runs when no path is .git, a credential file or Tier 2: git and the checkpoint restore it (crew#389)", locked: true },
 	{ id: "outside", kind: "outside", reason: "a command that names a place outside the project (or builds one from a variable) is refused", locked: true },
 	{ id: "credential", kind: "credential", reason: ".env files, ~/.git-credentials, a git config with a token and a recursive read that reaches a credential file are refused before any grant", locked: true },
 	{ id: "environment", kind: "environment", reason: "printenv, /proc/self/environ and the other environment readers are refused before any grant", locked: true },
@@ -5146,14 +5151,19 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	const extraTier2 = crewTier2Extra(role, env);
 	// 2. outbound and crew's person-only commands
 	if (role && isOutbound(command)) return { verdict: "refuse", rule: "outbound", note: ruleNote(`crew ${role} may not send work outside (the crew pushes after a human approves): ${command}`, "outbound") };
-	// 3. dangerous patterns
+	// 2b. crew roles: a command that makes a git repository inside the project (crew#335, ADR 0010), refused at the start, not stuck at the end
+	const repo = role ? nestedRepoCommand(command) : undefined;
+	if (repo) return askVerdict(`Nested repository (${repo} makes a git repository a step cannot remove again)`, command, "nested-repo");
+	// 3. dangerous patterns; for crew roles not a plain rm inside the job's worktree that git and the checkpoint restore (crew#389, ADR 0010)
 	const rulesRead = role ? crewCommandRules(env) : undefined;
 	const rules = rulesRead?.status === "ok" ? rulesRead.rules : undefined;
-	const danger = isDangerous(command) ? dangerRule(command, rules?.off) : undefined;
+	const deletes = !!role && isDangerous(command) && worktreeDelete(cwd, command, env.CREW_HOME, extraTier2, fsr);
+	const danger = isDangerous(command) && !deletes ? dangerRule(command, rules?.off) : undefined;
 	if (danger) return askVerdict("Dangerous command", command, danger);
 	// 4. owner block rows: refused before the read-only allow, a grant or Jev
 	const blocked = rules && rowHit(command, cwd, rules.rows.filter((r) => r.do === "block"));
 	if (blocked) return { verdict: "refuse", rule: `row:${blocked.id}`, note: ruleNote(settingText(blocked), `row:${blocked.id}`) };
+	if (deletes) return { verdict: "allow", rule: "worktree-delete" };
 	let outsideRow: GateVerdict | undefined;
 	let readOnly: boolean;
 	let tier2: string[];
@@ -5956,11 +5966,83 @@ function findArgs(e: ListEntry, words: ListWord[]): ListArgs | undefined {
 	return { opts: new Set(), operands };
 }
 
-/** The only sed: `sed -n <N[,M]>p <files>`, which prints lines and can write or run nothing. */
-function sedArgs(words: ListWord[]): ListArgs | undefined {
-	const [n, script, ...files] = words;
-	if (n?.text !== "-n" || !script || !/^\d+(,\d+)?p$/.test(script.text) || files.some((f) => f.text.startsWith("-"))) return undefined;
-	return { opts: new Set(["-n"]), operands: files };
+// ---- crew#335 and crew#389: nested repositories and deletes inside crew's job worktree (ADR 0010) ----
+
+/** git's own options that take the next word as their value (`git -C dir`, `git -c k=v`). */
+const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"]);
+
+/**
+ * What a command does that makes a git repository inside the project, or undefined (crew#335): `git clone`, `git init`, `git worktree add`
+ * or `git submodule add` in any part. A step that makes one cannot remove it again (crew's stop list parks `git worktree remove`), and crew
+ * then refuses to work in the repo, so a crew role is refused at the start instead (`nested-repo`).
+ */
+export function nestedRepoCommand(command: string): string | undefined {
+	for (const words of shellSegments(command)) {
+		if (commandName(words[0] ?? "") !== "git") continue;
+		let i = 1;
+		while (i < words.length && words[i].startsWith("-")) i += GIT_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
+		const [sub, ...rest] = words.slice(i);
+		const next = rest.find((w) => !w.startsWith("-"));
+		if (sub === "clone" || sub === "init") return `git ${sub}`;
+		if ((sub === "worktree" || sub === "submodule") && next === "add") return `git ${sub} add`;
+	}
+	return undefined;
+}
+
+/** rm's options a worktree delete may have: recursive and force, nothing that changes what is removed (`--no-preserve-root`, `-d`, `-i`). */
+const RM_OPTIONS = /^(-[rRf]+|--recursive|--force)$/;
+/** An rm operand the check reads as it is: plain path characters, no glob, quote, `~`, `$` or `\`. */
+const RM_OPERAND = /^[\w.@%+=,/-]+$/;
+/** How many entries a deleted folder may hold before the check gives up (fails closed: the command stays dangerous). */
+const DELETE_WALK_LIMIT = 2000;
+
+/**
+ * Whether `command` is a plain `rm` of paths inside crew's job worktree that git and crew's checkpoint can restore (crew#389, ADR 0010):
+ * `cwd` is a linked worktree (its `.git` is a file) under `<crewHome>/worktrees/`; the command is one `rm` with only `-r`, `-R`, `-f`
+ * (`--recursive`, `--force`) and at least one plain relative operand; each operand, through every link of its folders, lies inside `cwd`
+ * and is not `cwd` itself, with no trailing `/`; and neither it nor anything below it (walked without following links, at most
+ * DELETE_WALK_LIMIT entries) is `.git`, a credential file or a Tier 2 path (`extraGlobs`, as for the step). Anything that cannot be
+ * checked (a budget, an error) is false: the command stays a dangerous one.
+ */
+export function worktreeDelete(cwd: string, command: string, crewHome: string | undefined, extraGlobs: Tier2Extra, fsr: RealPaths): boolean {
+	try {
+		if (NOT_PLAIN.test(command) || SHELL_SYNTAX.test(command) || /['"]/.test(command)) return false;
+		const words = command.trim().split(/[ \t]+/);
+		if (words[0] !== "rm") return false;
+		const dash = words.indexOf("--");
+		const opts = words.slice(1, dash < 0 ? undefined : dash).filter((w) => w.startsWith("-"));
+		const operands = dash < 0 ? words.slice(1).filter((w) => !w.startsWith("-")) : [...words.slice(1, dash).filter((w) => !w.startsWith("-")), ...words.slice(dash + 1)];
+		if (!operands.length || !opts.every((o) => RM_OPTIONS.test(o)) || !operands.every((o) => RM_OPERAND.test(o) && !o.startsWith("-") && !o.startsWith("/") && !o.endsWith("/"))) return false;
+		const home = crewHome ? resolve(crewHome) : join(homedir(), ".crew");
+		const root = fsr.real(resolve(cwd));
+		const worktrees = fsr.real(join(home, "worktrees"));
+		if (root === worktrees || !isUnder(root, worktrees) || !lstatSafe(join(root, ".git"))?.isFile()) return false;
+		const tier2 = tier2Matcher(cwd, extraGlobs, fsr);
+		const refused = (abs: string) => {
+			const rel = relative(root, abs).split(sep).join("/");
+			return !rel || rel.startsWith("..") || GIT_DIR.test(rel) || isCredentialName(rel) || tier2(rel) !== undefined;
+		};
+		let left = DELETE_WALK_LIMIT;
+		const walk = (abs: string): boolean => {
+			if (--left < 0 || refused(abs)) return false;
+			const st = lstatSafe(abs);
+			if (!st?.isDirectory()) return true; // a file, a link (rm removes the link, not its target) or nothing (rm -f)
+			return (fsr.entries(abs) ?? []).every((d) => walk(join(abs, d.name)));
+		};
+		return operands.every((o) => {
+			const abs = resolve(root, o);
+			// Its folders through every link: a link folder out of the worktree makes rm delete there.
+			return isUnder(fsr.real(dirname(abs)), root) && abs !== root && walk(join(fsr.real(dirname(abs)), basename(abs)));
+		});
+	} catch {
+		return false;
+	}
+}
+
+/** Whether `sed`'s words (after the program) are exactly `-n`, a script `<N>p` or `<N>,<M>p`, and files that start with no `-`. */
+function sedPrintsLines(args: string[]): boolean {
+	const [n, script, ...files] = args;
+	return n === "-n" && !!script && /^\d+(,\d+)?p$/.test(script) && !files.some((f) => f.startsWith("-"));
 }
 
 /**
@@ -5982,7 +6064,7 @@ function listedPart(part: string, dir: string, cwd: string, rules: CommandRules,
 		if (globMayExpandToOption(dir, part, fsr)) return undefined;
 		const rest = words.slice(e.cmd.split(" ").length);
 		if (e.class === "X") return listedX(e, rest, dir, cwd, rules, fsr, tier2) ? e.id : undefined;
-		const args = e.id === "list:find" ? findArgs(e, rest) : e.id === "list:sed" ? sedArgs(rest) : listArgs(e, rest);
+		const args = e.id === "list:find" ? findArgs(e, rest) : listArgs(e, rest);
 		if (!args || args.operands.length < (e.min ?? 0) || args.operands.length > (e.max ?? (e.operands ? Infinity : 0)) || args.operands.some((o) => e.operand && !e.operand.test(o.text))) return undefined;
 		const files = e.operands === "text" ? [] : args.operands.map((o) => o.text);
 		return listFilesOk(e, files, args.opts.has(e.writes ?? ""), dir, cwd, fsr, tier2) ? e.id : undefined;
