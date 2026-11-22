@@ -7,7 +7,9 @@
  *   through symlinks, and each word of a shell command against the folder it runs in (following `cd`).
  * - bash/powershell, in this order:
  *   1. crew roles may never send work outside (git push, gh pr create, curl POST, crew merge...): blocked.
- *   2. dangerous patterns (rm -rf, force-push, db reset...): ask.
+ *   2. dangerous patterns (rm -rf, force-push, db reset...): ask. For crew roles first: a command that makes a git repository inside the
+ *      project (`git clone`, `git init`, `git worktree add`, `git submodule add`): ask, rule `nested-repo` (crew#335); and a plain `rm`
+ *      inside crew's job worktree with no `.git`, credential or Tier 2 path is no dangerous command: allowed, rule `worktree-delete` (crew#389, ADR 0010).
  *   3. a plainly read-only command (no shell syntax, no writing options), or for bash read-only parts joined by &&, ||, ; or |,
  *      with `cd` to the project root, 2>&1, 2>/dev/null and >/dev/null allowed (bash only, also for the scanners): allowed. No Unicode quote marks, for any tool. For crew roles only when it names no path outside the project
  *      and no recursive read in it reaches a credential file (#48).

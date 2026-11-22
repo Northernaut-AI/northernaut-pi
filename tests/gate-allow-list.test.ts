@@ -61,10 +61,6 @@ const ENTRIES: Record<string, { ok: string[]; not: string[] }> = {
 		ok: ["find", "find . -name '*.ts'", "find src sub -type f -maxdepth 2 -print", "find . -name a.txt -o -iname '*.TS' -not -path './sub/*' -prune", "find . -newer a.txt -mtime -1 -size +1k -mindepth 1 -print0", "find src/*.ts -type f", "find . -name '*.ts' -a -type f | sort | head -3"],
 		not: ["find . -exec cat {} ;", "find . -execdir ls ;", "find . -ok rm {} ;", "find . -okdir ls ;", "find . -delete", "find . -fprint out", "find . -fprint0 out", "find . -fprintf out %p", "find . -fls out", "find . -files0-from list", "find -L . -name x", "find -H .", "find . -name *.ts", "find . -regex '.*'", "find . -printf %p", "find . ! -name x", "find . -name", "find . -newer", "find . -newermt x", "find . '(' -name x ')'", "find . -type f -ls", "find . -quit -exec id ;"],
 	},
-	"list:sed": {
-		ok: ["sed -n 2p a.txt", "sed -n 1,2p a.txt b.txt", "sed -n '3,4p' src/a.ts", "ls | sed -n 1p", "sed -n 1p *.txt"],
-		not: ["sed -i s/a/b/ a.txt", "sed -n 1p -i a.txt", "sed -n '1,2p;w out' a.txt", "sed -n -e 1p a.txt", "sed -n 1p -f s.sed", "sed 1p a.txt", "sed -n '/x/p' a.txt", "sed -n '1e id' a.txt", "sed -n 1w a.txt", "sed -n '1w out' a.txt", "sed -ns 1p a.txt", "sed -n '$p' a.txt", "sed --quiet 1p a.txt", "sed -n 1p a.txt -i", "sed -n", "sed -n 1,p a.txt", "sed -n 1p\\;w a.txt", "sed -n 1,2p -- a.txt", "sed -n [1]p a.txt", "sed -n 1!p a.txt"],
-	},
 	"list:uniq": { ok: ["uniq a.txt", "sort a.txt | uniq -c", "uniq -cd -f 1 -s2 a.txt", "uniq --count --skip-fields=1 a.txt"], not: ["uniq a.txt out.txt", "uniq -c a.txt b.txt", "uniq *.txt", "uniq a.txt -c", "uniq --group a.txt", "uniq -- a.txt out.txt", "uniq *'.txt'", "uniq 'a'*", "uniq a.txt\tout.txt"] },
 	"list:cut": { ok: ["cut -d: -f1 a.txt", "cut -c 1-3 a.txt b.txt", "cut --delimiter=, --fields 2 a.txt", "cat a.txt | cut -sf2 -d ' '"], not: ["cut -f1 a.txt -z", "cut --files0-from=x", "cut -x a.txt", "cut -f", "cut -f *.txt"] },
 	"list:tr": { ok: ["cat a.txt | tr a-z A-Z", "cat a.txt | tr -d x", "cat a.txt | tr -cs 'a-z' ' '"], not: ["tr", "tr a b c", "tr -d [:space:]", "tr -t a b", "tr a b -d"] },
@@ -106,7 +102,7 @@ describe("every entry: its commands are allowed with its id as the part's rule, 
 		assert.deepEqual(Object.keys(ENTRIES).sort(), RT.map((e) => e.id).sort());
 		const rows = GATE_ROWS.filter((r) => r.kind === "list");
 		assert.deepEqual(rows.map((r) => r.id).sort(), ALLOW_LIST.map((e) => e.id).sort());
-		assert.deepEqual([RT.length, rows.length], [27, 57]);
+		assert.deepEqual([RT.length, rows.length], [26, 56]);
 		for (const r of rows) assert.ok(!r.locked && r.reason && /^[A-Za-z0-9._:-]{1,64}$/.test(r.id), r.id);
 		assert.deepEqual([...new Set(RT.map((e) => e.class))].sort(), [...LIST_CLASSES].sort());
 		assert.deepEqual(ALLOW_LIST.filter((e) => e.class === "T").map((e) => e.id), ["list:gofmt"]);
@@ -121,9 +117,14 @@ describe("every entry: its commands are allowed with its id as the part's rule, 
 			for (const command of not) unlisted(command);
 		});
 	}
+	test("sed -n <N[,M]>p is read-only at step 5, as cat is (crew#338): no list entry, and every other sed is not", () => {
+		for (const command of ["sed -n 2p a.txt", "sed -n 1,2p a.txt b.txt", "sed -n '3,4p' src/a.ts", "ls | sed -n 1p", "sed -n 1p *.txt"]) assert.deepEqual([verdict(command).verdict, verdict(command).rule], ["allow", "readonly"], command);
+		for (const command of ["sed -i s/a/b/ a.txt", "sed -n 1p -i a.txt", "sed -n '1,2p;w out' a.txt", "sed -n -e 1p a.txt", "sed -n 1p -f s.sed", "sed 1p a.txt", "sed -n '/x/p' a.txt", "sed -n '1e id' a.txt", "sed -n 1w a.txt", "sed -n '1w out' a.txt", "sed -ns 1p a.txt", "sed -n '$p' a.txt", "sed --quiet 1p a.txt", "sed -n 1p a.txt -i", "sed -n", "sed -n 1,p a.txt", "sed -n 1p\\;w a.txt", "sed -n 1,2p -- a.txt", "sed -n [1]p a.txt", "sed -n 1!p a.txt"]) unlisted(command);
+		assert.ok(!ALLOW_LIST.some((e) => e.id === "list:sed"), "no entry: an owner's off of list:sed is an unknown id");
+	});
 	test("the rule of each part, in order", () => {
 		assert.deepEqual(parts("uname -s; docker info"), ["list:uname", "list:docker-info"]);
-		assert.deepEqual(parts("cd ./sub && sed -n 100,200p c.txt && cat c.txt"), ["cd", "list:sed", "readonly"]);
+		assert.deepEqual(parts("cd ./sub && sed -n 100,200p c.txt && uname -s"), ["cd", "readonly", "list:uname"], "sed -n Np is a read-only part (crew#338)");
 		assert.deepEqual(parts("LC_ALL=C uniq a.txt | wc -l; CI=1 uname -s"), ["list:uniq", "readonly", "list:uname"]);
 		assert.deepEqual(parts("uname -s"), ["list:uname"], "a single part too");
 		assert.deepEqual(parts("ls"), ["allow", "readonly"], "a read-only command keeps step 5 and its own rule");
@@ -169,7 +170,7 @@ describe("how an entry matches (decision 1)", () => {
 		for (const command of ["du -[s] .", "stat -c src/* a.txt", "du -d * src", "du --max-depth=* src", "du -d* src", "cut -f? a.txt", "stat --format=* a.txt", "docker ps --format *", "uniq -f * a.txt", "nl -[b]a a.txt"]) unlisted(command);
 	});
 	test("without list, with list 0, with no value, with no role, for powershell, or with a PATH entry inside the project: as before", () => {
-		for (const command of ["uname -s; docker info", "sed -n 1,2p a.txt", "gofmt -l go", "find . -name '*.ts'", "docker ps"]) {
+		for (const command of ["uname -s; docker info", "uniq a.txt", "gofmt -l go", "find . -name '*.ts'", "docker ps"]) {
 			judged(command, env({}, rules({ list: undefined })));
 			judged(command, env({}, rules({ list: 0 })));
 			judged(command, env({}, null));
@@ -195,7 +196,7 @@ describe("every file operand goes through the existing checks", () => {
 	const readers = ["sed -n 1p F", "uniq F", "cut -c1 F", "nl F", "diff F a.txt", "diff a.txt F", "cmp F a.txt", "gofmt -d F", "file F", "stat F", "du F", "realpath F", "find F -type f", "find . -newer F"];
 	test("a credential file by name", () => {
 		for (const r of readers) unlisted(r.replace("F", "creds/.env"));
-		for (const command of ["uniq creds/.e*", "cd ./creds && sed -n 1p .env && ls", "cd ./creds && nl .e* && ls", "sed -n 1,9p .git/config", "stat ~/.git-credentials", "sed -n 1p ~/.npmrc"]) unlisted(command);
+		for (const command of ["uniq creds/.e*", "cd ./creds && sed -n 1p .env && ls", "cd ./creds && nl .e* && ls", "nl .git/config", "stat ~/.git-credentials", "sed -n 1p ~/.npmrc"]) unlisted(command);
 	});
 	test("a link to a credential file, out of the project, or to nowhere", { skip: !links && "no symlinks" }, () => {
 		for (const r of readers) for (const link of ["links/k", "links/ko", "links/kd"]) unlisted(r.replace("F", link));
@@ -205,7 +206,7 @@ describe("every file operand goes through the existing checks", () => {
 		for (const r of ["sed -n 1p F", "sed -i s/a/b/ F", "uniq F", "cut -c1 F", "nl F", "column F", "diff F a.txt", "cmp F a.txt", "gofmt -d F"]) {
 			for (const e of [env({}, null), env({}, rules({ list: 0 }))]) assert.equal(verdict(r.replace("F", "links/k"), e).verdict, "refuse", r);
 		}
-		judged("sed -n 1p a.txt", env({}, null));
+		judged("uniq a.txt", env({}, null));
 		// With `.env*` taken out of Tier 2 by the owner, the reader check is what refuses the credential file and the link to it.
 		const freed = env({ CREW_TIER2_EXCLUDE: JSON.stringify([".env*", "**/.env*"]) }, null);
 		for (const command of ["uniq creds/.env", "column creds/.env", "uniq links/k", "column links/k", "sed -n 1p links/k", "nl links/k", "cut -c1 links/k", "diff links/k a.txt", "cmp links/k a.txt", "gofmt -d links/k"]) assert.deepEqual([verdict(command, freed).verdict, verdict(command, freed).rule], ["refuse", "credential"], command);
@@ -224,7 +225,7 @@ describe("every file operand goes through the existing checks", () => {
 		unlisted("cd ./sub && sed -n 1p ../a.txt && cat c.txt"); // step 6 reads `..` from the session folder, as for `cat`
 	});
 	test("an entry that prints content takes no folder (diff reads every file of two folders)", () => {
-		for (const command of ["diff src sub", "diff a.txt src", "cmp src a.txt", "sed -n 1p src", "nl src", "cut -c1 src", "uniq src"]) unlisted(command);
+		for (const command of ["diff src sub", "diff a.txt src", "cmp src a.txt", "nl src", "cut -c1 src", "uniq src"]) unlisted(command);
 		assert.equal(verdict("du src").rule, "parts");
 		assert.equal(verdict("stat src").rule, "parts");
 	});
@@ -282,10 +283,10 @@ describe("off, the schema and the marker", () => {
 		assert.ok(read.status === "ok");
 		assert.deepEqual([read.rules.off, read.offIgnored], [["list:uname", "list:gofmt"], ["list:shfmt", "list:xargs", "list:column", "list:sw_vers", "list:nope", "list:cat", "list:black", "danger:sudo"]]);
 	});
-	test("schema 5; listClasses names R and T only when per-part allowing is live", () => {
-		assert.equal(GATE_RULES_SCHEMA, 5);
+	test("schema 6; listClasses names R and T only when per-part allowing is live", () => {
+		assert.equal(GATE_RULES_SCHEMA, 6);
 		const m = (over: Record<string, string | undefined>, r: string | null = rules()) => gateMarker({ CREW_HOME: crewHome, PATH: SAFE_PATH, ...(r === null ? {} : { CREW_COMMAND_RULES: r }), ...over });
-		assert.deepEqual([m({}).schema, m({}).list, m({}).listLive, m({}).listClasses, m({}).path], [5, 1, true, ["R", "T"], null]);
+		assert.deepEqual([m({}).schema, m({}).list, m({}).listLive, m({}).listClasses, m({}).path], [6, 1, true, ["R", "T"], null]);
 		assert.deepEqual([m({ PATH: "" }).listLive, m({ PATH: "" }).listClasses], [false, []]);
 		assert.deepEqual([m({ CDPATH: "/x" }).listLive, m({ CDPATH: "/x" }).listClasses], [false, []]);
 		assert.deepEqual([m({}, rules({ list: 0 })).listLive, m({}, rules({ list: 0 })).listClasses], [false, []]);
@@ -322,7 +323,7 @@ describe("a harmless redirect is removed only outside quotes (review C3): quoted
 			assert.deepEqual([verdict(command, env({}, null)).verdict, verdict(command, env({}, null)).rule], ["allow", "readonly"], command);
 			assert.equal(person(command).verdict, "allow", command);
 		}
-		assert.deepEqual(parts("uname -s 2>&1; sed -n 1p a.txt 2>/dev/null"), ["list:uname", "list:sed"]);
+		assert.deepEqual(parts("uname -s 2>&1; sed -n 1p a.txt 2>/dev/null"), ["list:uname", "readonly"]);
 	});
 });
 
@@ -380,9 +381,9 @@ describe("the replayed cases (success bar 1, the R and T half), with a Jev that 
 		const log = join(root, "gate.log");
 		writeFileSync(log, "");
 		await run("uname -s; docker info", { CREW_GATE_LOG: log });
-		await run("cd ./sub && sed -n 100,200p c.txt && cat c.txt", { CREW_GATE_LOG: log });
+		await run("cd ./sub && sed -n 100,200p c.txt && uname -s", { CREW_GATE_LOG: log });
 		const lines = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { decision: string; rule: string; parts: string[] | null });
-		assert.deepEqual(lines.map((l) => [l.decision, l.rule, l.parts]), [["allow", "parts", ["list:uname", "list:docker-info"]], ["allow", "parts", ["cd", "list:sed", "readonly"]]]);
+		assert.deepEqual(lines.map((l) => [l.decision, l.rule, l.parts]), [["allow", "parts", ["list:uname", "list:docker-info"]], ["allow", "parts", ["cd", "readonly", "list:uname"]]]);
 	});
 	test("still judged: class X (phase 3c), and the formatters whose pin fails (black, dart format)", async () => {
 		for (const command of ["flutter test", "dart format lib test 2>&1 | tail -3", "dart format lib test 2>&1 | tail -3; flutter test 2>&1", "black . 2>&1 | tail -3", "shfmt -d go", "cd ./sub && sed -n 100,200p c.txt; cat c.txt"]) {
@@ -406,7 +407,7 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 	};
 	/** One real command per entry, in the form the gate lists. `loose`: the output moves between two runs (free disk space, a running daemon), so only the exit status is compared. */
 	const PINS: Record<string, { argv: string[]; loose?: true }[]> = {
-		"list:find": [{ argv: ["find", "data", "-name", "*.txt"] }], "list:sed": [{ argv: ["sed", "-n", "1,2p", "data/x.txt"] }], "list:uniq": [{ argv: ["uniq", "-c", "data/x.txt"] }], "list:cut": [{ argv: ["cut", "-c1", "data/x.txt"] }],
+		"list:find": [{ argv: ["find", "data", "-name", "*.txt"] }], "list:uniq": [{ argv: ["uniq", "-c", "data/x.txt"] }], "list:cut": [{ argv: ["cut", "-c1", "data/x.txt"] }],
 		"list:tr": [{ argv: ["tr", "a-c", "A-C"] }], "list:nl": [{ argv: ["nl", "data/x.txt"] }], "list:diff": [{ argv: ["diff", "-u", "data/x.txt", "data/x.txt"] }],
 		"list:cmp": [{ argv: ["cmp", "data/x.txt", "data/y.txt"] }], "list:stat": [{ argv: ["stat", "-c", "%s", "data/x.txt"] }], "list:file": [{ argv: ["file", "-b", "data/x.txt"] }, { argv: ["file", "-b", "--mime-type", "data/a.go"] }],
 		"list:basename": [{ argv: ["basename", "data/x.txt", ".txt"] }], "list:dirname": [{ argv: ["dirname", "data/x.txt"] }], "list:realpath": [{ argv: ["realpath", "--relative-to=.", "data"] }], "list:du": [{ argv: ["du", "-s", "data"] }],

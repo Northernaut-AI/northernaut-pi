@@ -193,7 +193,7 @@ describe("when class X applies (decision 4.5): never without `list: 1` and `run:
 	});
 	test("an unscrubbed environment unlists class X only: R and T parts, read-only parts and owner rows keep their rule, and nothing is refused that was not", () => {
 		const dirty = env({ GITHUB_TOKEN: "x" });
-		assert.deepEqual(outcome("uname -s; sed -n 1p src/a.ts", dirty), ["list:uname", "list:sed"]);
+		assert.deepEqual(outcome("uname -s; sed -n 1p src/a.ts", dirty), ["list:uname", "readonly"]);
 		assert.deepEqual(outcome("ls", dirty), ["allow", "readonly"]);
 		judged("node x.js", dirty);
 		judged("npm install", dirty);
@@ -304,9 +304,9 @@ describe("off, runs-code, the rows, the schema and the marker", () => {
 		assert.ok(read.status === "ok");
 		assert.deepEqual([read.rules.off, read.offIgnored], [X.map((e) => e.id), ["env-not-scrubbed", "list:dart-format", "list:jest"]]);
 	});
-	test("env-not-scrubbed is a locked row; the schema is 5", () => {
+	test("env-not-scrubbed is a locked row; the schema is 6", () => {
 		assert.deepEqual(GATE_ROWS.filter((r) => r.id === "env-not-scrubbed").map((r) => [r.kind, r.locked]), [["environment", true]]);
-		assert.equal(GATE_RULES_SCHEMA, 5);
+		assert.equal(GATE_RULES_SCHEMA, 6);
 	});
 	test("runs-code stays shadow only: with run 1 no part is counted, with run 0 a class X part is counted as before", () => {
 		const shadow = (command: string, o: Record<string, unknown>, over: Env = {}) => verdict(command, env(over, rules(o))).shadow?.runsCode;
@@ -322,7 +322,7 @@ describe("off, runs-code, the rows, the schema and the marker", () => {
 	});
 	test("the marker's listClasses names X only when class X applies at session start", () => {
 		const m = (over: Env, r: string | null = rules(), sandboxBash?: boolean) => gateMarker({ CREW_HOME: crewHome, PATH: SAFE_PATH, ...NO_GIT_LOGIN, ...(r === null ? {} : { CREW_COMMAND_RULES: r }), ...over } as NodeJS.ProcessEnv, sandboxBash);
-		assert.deepEqual([m({}).schema, m({}).run, m({}).listLive, m({}).listClasses], [5, 1, true, ["R", "T", "X"]]);
+		assert.deepEqual([m({}).schema, m({}).run, m({}).listLive, m({}).listClasses], [6, 1, true, ["R", "T", "X"]]);
 		assert.deepEqual(m({}, rules({ run: 0 })).listClasses, ["R", "T"]);
 		assert.deepEqual(m({}, JSON.stringify({ v: 1, list: 1 })).listClasses, ["R", "T"]);
 		assert.deepEqual(m({ GITHUB_TOKEN: "x" }).listClasses, ["R", "T"]);
