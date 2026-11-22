@@ -33,7 +33,7 @@ after(() => rmSync(root, { recursive: true, force: true }));
 const env = { CREW_HOME: crewHome };
 const verdict = (command: string, cwd = wt, role: string | null = "worker", more: Partial<CommandGateInput> = {}) =>
 	commandVerdict({ tool: "bash", input: { command }, cwd, role: role ?? undefined, env, ...more });
-const deletes = (command: string, cwd = wt) => worktreeDelete(cwd, command, crewHome, [], new RealPaths(Infinity));
+const deletes = (command: string, cwd = wt, bash = true) => worktreeDelete(cwd, command, crewHome, [], new RealPaths(Infinity), bash);
 
 describe("crew#338: sed -n <N[,M]>p and a grep pattern with \\| are read-only", () => {
 	const ro = (c: string) => isReadOnly(c, wt, true, process.platform, new RealPaths(Infinity), true);
@@ -56,7 +56,7 @@ describe("crew#338: sed -n <N[,M]>p and a grep pattern with \\| are read-only", 
 describe("crew#335: a git repository inside the project is refused at the start for a crew role", () => {
 	test("which commands make one", () => {
 		for (const [c, want] of [["git clone https://x/y.git y", "git clone"], ["git init", "git init"], ["git -C sub init", "git init"], ["git worktree add .review-base HEAD", "git worktree add"], ["git -c core.x=1 worktree add -f .b HEAD", "git worktree add"], ["git submodule add https://x/y", "git submodule add"], ["ls && git init x", "git init"]] as const) assert.equal(nestedRepoCommand(c), want, c);
-		for (const c of ["git commit -m init", "git log --grep clone", "git worktree list", "git worktree remove x", "git submodule status", "git status", "echo git init"]) assert.equal(nestedRepoCommand(c), undefined, c);
+		for (const c of ["git clone --help", "git worktree add -h", "git commit -m init", "git log --grep clone", "git worktree list", "git worktree remove x", "git submodule status", "git status", "echo git init"]) assert.equal(nestedRepoCommand(c), undefined, c);
 	});
 	test("a crew role is refused with rule nested-repo; a person's session is not", () => {
 		const v = verdict("git worktree add .review-base HEAD");
@@ -91,14 +91,37 @@ describe("crew#389: a plain rm inside crew's job worktree runs", () => {
 		assert.equal(deletes("rm -rf build", plain), false, "a repo that is not under <CREW_HOME>/worktrees");
 		assert.equal(verdict("rm -rf build", plain).rule, "danger:rm-rf");
 		assert.equal(verdict("rm -rf build", wt, null).rule, "danger:rm-rf", "a person's session asks as before");
-		assert.equal(worktreeDelete(wt, "rm -rf build", join(root, "other-home"), [], new RealPaths(Infinity)), false, "another crew home");
+		assert.equal(worktreeDelete(wt, "rm -rf build", join(root, "other-home"), [], new RealPaths(Infinity), true), false, "another crew home");
 	});
 	test("crew's Tier 2 globs count, also with CREW_TIER2_OFF", () => {
-		assert.equal(worktreeDelete(wt, "rm -rf build", crewHome, ["build/**"], new RealPaths(Infinity)), false);
-		assert.equal(worktreeDelete(wt, "rm -rf build", crewHome, { add: ["build/deep/*.js"], exclude: [], off: true }, new RealPaths(Infinity)), false);
-		assert.equal(worktreeDelete(wt, "rm -r cfg", crewHome, { add: [], exclude: [], off: true }, new RealPaths(Infinity)), false, "a credential file needs no Tier 2 glob");
+		assert.equal(worktreeDelete(wt, "rm -rf build", crewHome, ["build/**"], new RealPaths(Infinity), true), false);
+		assert.equal(worktreeDelete(wt, "rm -rf build", crewHome, { add: ["build/deep/*.js"], exclude: [], off: true }, new RealPaths(Infinity), true), false);
+		assert.equal(worktreeDelete(wt, "rm -r cfg", crewHome, { add: [], exclude: [], off: true }, new RealPaths(Infinity), true), false, "a credential file needs no Tier 2 glob");
+	});
+	test("review C1: no . or .. segment, so a link followed by .. cannot leave the worktree", () => {
+		for (const c of ["rm -rf build/../main", "rm -rf ./build", "rm -rf build/./deep", "rm -rf build//deep", "rm -rf out/../victim"]) {
+			assert.equal(deletes(c), false, c);
+			assert.equal(verdict(c).verdict, "refuse", c);
+		}
+	});
+	test("review C2 and I2: the powershell tool gets neither the delete nor a read-only sed", () => {
+		assert.equal(deletes("rm -r build", wt, false), false);
+		assert.equal(verdict("rm -r build", wt, "worker", { tool: "powershell" }).rule, "danger:rm-rf");
+		assert.equal(verdict("rm -r x,../../z", wt, "worker", { tool: "powershell" }).verdict, "refuse");
+		assert.equal(isReadOnly("sed -n 1p x,-e,1wpackage.json", wt, false, process.platform, new RealPaths(Infinity), true), false);
+		assert.equal(isReadOnly("sed -n 1p main/x.py", wt, false, process.platform, new RealPaths(Infinity), true), false, "no sed for PowerShell at all");
+	});
+	test("review I1: not while the owner's rules are unreadable, and not over an owner's ask row", () => {
+		const unreadable = verdict("rm -r build", wt, "worker", { env: { ...env, CREW_COMMAND_RULES: JSON.stringify({ v: 2 }) } });
+		assert.equal(unreadable.rule, "danger:rm-rf");
+		const asked = verdict("rm -r build", wt, "worker", { env: { ...env, CREW_COMMAND_RULES: JSON.stringify({ v: 1, rows: [{ id: "rm", do: "ask", cmd: "rm *" }] }) } });
+		assert.equal(asked.rule, "danger:rm-rf", "an ask row on rm keeps the person in the loop");
+		const blocked = verdict("rm -r build", wt, "worker", { env: { ...env, CREW_COMMAND_RULES: JSON.stringify({ v: 1, rows: [{ id: "rm", do: "block", cmd: "rm *" }] }) } });
+		assert.deepEqual([blocked.verdict, blocked.rule], ["refuse", "row:rm"]);
+		const fine = verdict("rm -r build", wt, "worker", { env: { ...env, CREW_COMMAND_RULES: JSON.stringify({ v: 1 }) } });
+		assert.equal(fine.rule, "worktree-delete", "readable rules with no row on rm: allowed");
 	});
 	test("a folder too large to walk stays dangerous (fails closed)", () => {
-		assert.equal(worktreeDelete(wt, "rm -rf build", crewHome, [], new RealPaths(1)), false);
+		assert.equal(worktreeDelete(wt, "rm -rf build", crewHome, [], new RealPaths(1), true), false);
 	});
 });

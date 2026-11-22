@@ -96,7 +96,8 @@ const ENV_DRIVE = /(^|[\s(;|&,=])env:|\benvironment::|\b(hkcu|hklm|hkey_current_
 // The resolver follows `platform`: on win32 a name the folder does not list (an 8.3 `ENV~1`) goes to realpathSync.native, which expands it.
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform), crew = false): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command) || (!bash && ENV_DRIVE.test(command.replace(/['"`]/g, ""))) || homeCredentialPaths(command, cwd).length) return false;
-	if (!bash) return !SHELL_SYNTAX.test(command) && isSingleReadOnly(command) && !globMayExpandToOption(cwd, command, fsr) && !readsLinkedEnviron(cwd, command, fsr, crew);
+	// sed is read-only for bash only: PowerShell splits `x,-e,1wfile` into more words than the gate reads (crew#338 review).
+	if (!bash) return !SHELL_SYNTAX.test(command) && !/^\s*sed(\s|$)/i.test(command) && isSingleReadOnly(command) && !globMayExpandToOption(cwd, command, fsr) && !readsLinkedEnviron(cwd, command, fsr, crew);
 	const parts = readOnlyParts(dropHarmless(command));
 	if (!parts) return false;
 	for (const part of parts) {
@@ -5157,7 +5158,9 @@ export function commandVerdict(i: CommandGateInput): GateVerdict {
 	// 3. dangerous patterns; for crew roles not a plain rm inside the job's worktree that git and the checkpoint restore (crew#389, ADR 0010)
 	const rulesRead = role ? crewCommandRules(env) : undefined;
 	const rules = rulesRead?.status === "ok" ? rulesRead.rules : undefined;
-	const deletes = !!role && isDangerous(command) && worktreeDelete(cwd, command, env.CREW_HOME, extraTier2, fsr);
+	// Not while the owner's rules are unreadable (only a read-only command runs then), and not over an owner's ask row (review I1).
+	const askRows = rules?.rows.filter((r) => r.do === "ask") ?? [];
+	const deletes = !!role && rulesRead?.status !== "unreadable" && isDangerous(command) && worktreeDelete(cwd, command, env.CREW_HOME, extraTier2, fsr, tool === "bash") && !rowHit(command, cwd, askRows);
 	const danger = isDangerous(command) && !deletes ? dangerRule(command, rules?.off) : undefined;
 	if (danger) return askVerdict("Dangerous command", command, danger);
 	// 4. owner block rows: refused before the read-only allow, a grant or Jev
@@ -5969,7 +5972,7 @@ function findArgs(e: ListEntry, words: ListWord[]): ListArgs | undefined {
 // ---- crew#335 and crew#389: nested repositories and deletes inside crew's job worktree (ADR 0010) ----
 
 /** git's own options that take the next word as their value (`git -C dir`, `git -c k=v`). */
-const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"]);
+const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source"]);
 
 /**
  * What a command does that makes a git repository inside the project, or undefined (crew#335): `git clone`, `git init`, `git worktree add`
@@ -5983,6 +5986,7 @@ export function nestedRepoCommand(command: string): string | undefined {
 		while (i < words.length && words[i].startsWith("-")) i += GIT_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
 		const [sub, ...rest] = words.slice(i);
 		const next = rest.find((w) => !w.startsWith("-"));
+		if (rest.includes("--help") || rest.includes("-h")) continue; // prints the usage, makes nothing
 		if (sub === "clone" || sub === "init") return `git ${sub}`;
 		if ((sub === "worktree" || sub === "submodule") && next === "add") return `git ${sub} add`;
 	}
@@ -5999,20 +6003,23 @@ const DELETE_WALK_LIMIT = 2000;
 /**
  * Whether `command` is a plain `rm` of paths inside crew's job worktree that git and crew's checkpoint can restore (crew#389, ADR 0010):
  * `cwd` is a linked worktree (its `.git` is a file) under `<crewHome>/worktrees/`; the command is one `rm` with only `-r`, `-R`, `-f`
- * (`--recursive`, `--force`) and at least one plain relative operand; each operand, through every link of its folders, lies inside `cwd`
- * and is not `cwd` itself, with no trailing `/`; and neither it nor anything below it (walked without following links, at most
+ * (`--recursive`, `--force`) and at least one plain relative operand with no `.` or `..` segment, for the bash tool only; each operand,
+ * through every link of its folders, lies inside `cwd` and is not `cwd` itself, with no trailing `/`; and neither it nor anything below it (walked without following links, at most
  * DELETE_WALK_LIMIT entries) is `.git`, a credential file or a Tier 2 path (`extraGlobs`, as for the step). Anything that cannot be
  * checked (a budget, an error) is false: the command stays a dangerous one.
  */
-export function worktreeDelete(cwd: string, command: string, crewHome: string | undefined, extraGlobs: Tier2Extra, fsr: RealPaths): boolean {
+export function worktreeDelete(cwd: string, command: string, crewHome: string | undefined, extraGlobs: Tier2Extra, fsr: RealPaths, bash: boolean): boolean {
 	try {
-		if (NOT_PLAIN.test(command) || SHELL_SYNTAX.test(command) || /['"]/.test(command)) return false;
+		// bash only: PowerShell's rm is Remove-Item, which reads `,` and `@` as lists and splats and follows junctions (review C2).
+		if (!bash || NOT_PLAIN.test(command) || SHELL_SYNTAX.test(command) || /['"]/.test(command)) return false;
 		const words = command.trim().split(/[ \t]+/);
 		if (words[0] !== "rm") return false;
 		const dash = words.indexOf("--");
 		const opts = words.slice(1, dash < 0 ? undefined : dash).filter((w) => w.startsWith("-"));
 		const operands = dash < 0 ? words.slice(1).filter((w) => !w.startsWith("-")) : [...words.slice(1, dash).filter((w) => !w.startsWith("-")), ...words.slice(dash + 1)];
-		if (!operands.length || !opts.every((o) => RM_OPTIONS.test(o)) || !operands.every((o) => RM_OPERAND.test(o) && !o.startsWith("-") && !o.startsWith("/") && !o.endsWith("/"))) return false;
+		// No `.` or `..` segment: the kernel follows a link before `..`, so `link/../x` leaves the worktree although the text stays inside (review C1).
+		const plainPath = (o: string) => RM_OPERAND.test(o) && !o.startsWith("-") && !o.startsWith("/") && !o.endsWith("/") && o.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+		if (!operands.length || !opts.every((o) => RM_OPTIONS.test(o)) || !operands.every(plainPath)) return false;
 		const home = crewHome ? resolve(crewHome) : join(homedir(), ".crew");
 		const root = fsr.real(resolve(cwd));
 		const worktrees = fsr.real(join(home, "worktrees"));
@@ -6027,7 +6034,8 @@ export function worktreeDelete(cwd: string, command: string, crewHome: string | 
 			if (--left < 0 || refused(abs)) return false;
 			const st = lstatSafe(abs);
 			if (!st?.isDirectory()) return true; // a file, a link (rm removes the link, not its target) or nothing (rm -f)
-			return (fsr.entries(abs) ?? []).every((d) => walk(join(abs, d.name)));
+			const entries = fsr.entries(abs);
+			return entries !== undefined && entries.every((d) => walk(join(abs, d.name))); // a folder it cannot list is not checked: fails closed
 		};
 		return operands.every((o) => {
 			const abs = resolve(root, o);
