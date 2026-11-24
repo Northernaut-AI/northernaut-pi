@@ -1,4 +1,4 @@
-# Tier 2 paths need an approval from an owner (Furkan or his friend, whoever sees it first).
+# Tier 2 paths need an approval from one code owner.
 /extensions/   @furkanemirsefa @oecer
 /package.json  @furkanemirsefa @oecer
 /risk-map.yml  @furkanemirsefa @oecer

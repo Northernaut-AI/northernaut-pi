@@ -1,6 +1,6 @@
 # Software Quality Checklist — scoring guide
 
-Source: Furkan's 12-point checklist (12 x 5 = 60). An item without evidence counts as 1.
+Source: the project's 12-point checklist (12 x 5 = 60). An item without evidence counts as 1.
 Standards behind it: ISO/IEC 25010, 5055, 12207, 29119, 27001, 27701 + KVKK, 42010, OWASP ASVS.
 
 Levels: 1 = no evidence, 2 = started, 3 = in place but partial, 4 = in place and enforced, 5 = enforced and measured.

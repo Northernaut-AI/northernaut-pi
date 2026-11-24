@@ -12,7 +12,7 @@ description: Prepares a SemVer release locally (risk check, changelog, version b
 5. Update `CHANGELOG.md`, newest release first: `## <version> - YYYY-MM-DD` with Added, Changed, Fixed, Security (leave out empty sections).
 6. Bump `version` in `package.json`. For Expo apps also bump `expo.version` in `app.json`.
 7. Commit on `release/<version>`. Do not push and do not open a PR.
-8. STOP. Ask Furkan or his friend for approval (whoever sees it first) with the report below. Do nothing more until approved.
+8. STOP. Ask a maintainer for approval with the report below. Do nothing more until approved.
 9. After approval: push the branch, open the PR, merge, tag `v<version>`, and deploy as described in `product-pack.yml`.
 10. App store submissions (App Store, Google Play) stay manual. Never submit them.
 
@@ -31,5 +31,5 @@ Changes:
 Highest tier: 0 | 1 | 2
 Tier 2 items: <paths and actions, or "none">
 Rollback: <how to undo, e.g. redeploy v<previous> / revert PR>
-Waiting for approval (Furkan or friend).
+Waiting for approval (a maintainer).
 ```

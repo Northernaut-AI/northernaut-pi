@@ -1,6 +1,20 @@
 # northernaut-pi
 
-Shared Pi package for every Northernaut project: skills, prompt templates and extensions. Improve something here once and every project gets it.
+**A permission gate, a model router and a set of skills for the [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) coding agent.** Install it once, and every Pi session in every project gets it. Improve a skill here once, and every project gets the better version.
+
+> **Status: alpha.** The maintainers use it every day with [crew](https://github.com/Northernaut-AI/crew). The gate rules and the settings can still change between minor versions. Read [SECURITY.md](SECURITY.md) for what the gate does and does not catch.
+
+northernaut-pi is not part of the upstream Pi project.
+
+## What you get
+
+| Part | What it does |
+| --- | --- |
+| Permission gate (`extensions/permission-gate.ts`) | Checks every tool call before it runs. Known-safe commands run. Tier 2 files (CI, `package.json`, `.env*`, the gate itself) and dangerous commands need a person. Other commands go to Jev, a classifier, and to a person only if Jev says no. |
+| Jev router (`northernaut/auto`) | Rates each request as trivial, standard or hard, and picks the planning and the implementation model for it. |
+| Sandbox bash (`extensions/sandbox-bash.ts`) | Runs Pi's `bash` tool inside a Docker container when crew asks for it. |
+| Skills and prompts | planner, researcher, reproducer, fixer, implementer, reviewer, release, writer, doc-adr, ui-expert, quality; `/plan`, `/fix`, `/review`, `/release` and more. |
+| crew support | The gate is also crew's gate: it keeps crew's steps out of crew's own state and reads crew's per-job rules. |
 
 ## Requirements
 - Node.js 24 (see `.node-version`; minimum 22.19)
@@ -10,7 +24,11 @@ Shared Pi package for every Northernaut project: skills, prompt templates and ex
 
 ## Install (personal, all projects)
 
+    npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.5.2
     pi install git:github.com/Northernaut-AI/northernaut-pi
+    pi                                 # then /login for your model providers
+
+Then start Pi in any project. The gate is on in every session. To use the router, start Pi with `pi --model northernaut/auto`. Jev needs a Typesafe key (`TYPESAFE_API_KEY`); without it, a command that the gate would ask Jev about goes to you.
 
 ## Develop
 
@@ -112,4 +130,16 @@ With `CREW_SANDBOX` set, the permission gate also blocks a `bash` call when the 
 
 Self-improvement lives in crew (`crew improve`).
 
-Decisions: `docs/adr/`. How to contribute: `CONTRIBUTING.md`. Security: `SECURITY.md`.
+Decisions: `docs/adr/`.
+
+## Contributing
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: it has the tests to run, the tiers that decide who approves a change, and the sign-off we ask for. A change to the gate needs a matching change in crew, because crew keeps a copy of `extensions/lib/gate-rules.ts`. Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Security
+
+Do not open a public issue for a vulnerability. Report it privately as [SECURITY.md](SECURITY.md) explains.
+
+## Licence
+
+Copyright 2026 Northernaut-AI and the northernaut-pi contributors. Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE).
