@@ -11,15 +11,20 @@ import { fileURLToPath } from "node:url";
 
 /** The command word `rm` (`/bin/rm`, `\rm`, `rm.exe`; not `git rm`, `--rm` or `x.rm`) with `-r` or `-f`, or a long flag that starts `--r` or `--f`, anywhere after it (#112, #114). `git` counts only as a whole word: `X=git rm` is rm. */
 const RM_PATTERN = /(?<![\w.-]|(?:^|[\s;&|(])git\s+)rm(\.exe)?\s+(.*\s)?(-[a-z]*[rf]|--[rf])/i;
-/** One plain word of a `git rm` that only untracks: a known safe option or a path with no comment, redirect or shell character. */
-const GIT_RM_WORD = String.raw`(?:-[rfqn]+|--(?:cached|quiet|ignore-unmatch|dry-run|sparse|force|recursive)|[^- \t\n#<>;&|()$\`'"\\][^ \t\n#<>;&|()$\`'"\\]*)`;
+/** A path character: not a space, comment, redirect, shell character, brace or glob (bash would turn `{--no-cached,a}` or `*` into new words). */
+const GIT_RM_PATH = String.raw`[^ \t\n#<>;&|()$\`'"\\{}*?[\]~]`;
+const GIT_RM_SAFE = String.raw`-[rfqn]+|--(?:quiet|ignore-unmatch|dry-run|sparse|force|recursive)|(?!-)${GIT_RM_PATH}+`;
+/** Before `--cached` a word may not be `--cached` itself, so the search does not try every split of a repeated `--cached` (review: quadratic). */
+const GIT_RM_WORD_BEFORE = `(?:${GIT_RM_SAFE})`;
+/** The plain words of a `git rm` that only untracks: `--cached`, a known safe option, or a path. */
+const GIT_RM_WORD = `(?:--cached|${GIT_RM_SAFE})`;
 /**
  * `git rm` (or `git-rm`) with `-r`, `-f` or a long `--r`/`--f` flag, unless the whole part is a plain untracking: `--cached` before any `--`,
  * and every other word a safe option or a plain path. Anything else (`--no-cached`, `--end-of-options`, `--pathspec-from-file`, a `#` or a
  * redirect) keeps it dangerous (#112, ADR 0011).
  */
 const GIT_RM_PATTERN = new RegExp(
-	String.raw`\bgit(?:[ \t]+|-)rm(?![ \t]+(?:${GIT_RM_WORD}[ \t]+)*?--cached(?:[ \t]+${GIT_RM_WORD})*(?:[ \t]+--(?:[ \t]+[^ \t\n#<>;&|()$\`'"\\]+)*)?[ \t]*(?:\n|$))[ \t]+(.*[ \t])?(-[a-z]*[rf]|--[rf])`,
+	String.raw`\bgit(?:[ \t]+|-)rm(?![ \t]+(?:${GIT_RM_WORD_BEFORE}[ \t]+)*--cached(?:[ \t]+${GIT_RM_WORD})*(?:[ \t]+--(?:[ \t]+${GIT_RM_PATH}+)*)?[ \t]*(?:\n|$))[ \t]+(.*[ \t])?(-[a-z]*[rf]|--[rf])`,
 	"i",
 );
 

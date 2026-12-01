@@ -35,6 +35,7 @@ describe("#112: `git rm --cached` keeps the files, so it is not the rm row", () 
 			"X=git rm -rf / # --cached", "env X=git rm -rf / > --cached", "chroot /srv/git rm -rf / # --cached",
 			"git rm -r --cached --no-cached src", "git rm -r --cached --no-c src", "git rm -r --ignore-unmatch --end-of-options --cached f",
 			"git rm -rf --pathspec-from-file --cached", "git rm -rf c # --cached", "git rm -rf d > --cached", "git rm -rf d 2> --cached", "git rm -rf d << --cached",
+			"git rm -r --cached {--no-cached,a}", "git rm -r --cached *", "git rm -r --cached [-]-no-cached src", "git rm -r --cached -- *",
 			"/usr/lib/git-core/git-rm -rf g", "git-rm -rf g", "rm.exe -rf x", "command rm -rf x", "busybox rm -rf x",
 		]) assert.equal(isDangerous(c), true, c);
 		for (const c of ["command git rm -r --cached x", "git rm -rq --cached src/x.ts"]) assert.equal(isDangerous(c), false, c);
