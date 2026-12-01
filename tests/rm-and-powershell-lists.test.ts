@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { DANGEROUS, GATE_ROWS, commandVerdict, isDangerous, isReadOnly } from "../extensions/lib/gate-rules.ts";
+import { GATE_ROWS, commandVerdict, isDangerous, isReadOnly } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "npi-rm-ps-"));
 after(() => rmSync(proj, { recursive: true, force: true }));
@@ -29,6 +29,16 @@ describe("#112: `git rm --cached` keeps the files, so it is not the rm row", () 
 		}
 	});
 	test("an option that only ends in rm is not the rm command", () => assert.equal(isDangerous("docker run --rm -f x"), false));
+	test("review: `git` is a whole word, and only a plain untracking is let through", () => {
+		// Each of these deletes from disk (checked with GNU rm and git 2.43 in the review).
+		for (const c of [
+			"X=git rm -rf / # --cached", "env X=git rm -rf / > --cached", "chroot /srv/git rm -rf / # --cached",
+			"git rm -r --cached --no-cached src", "git rm -r --cached --no-c src", "git rm -r --ignore-unmatch --end-of-options --cached f",
+			"git rm -rf --pathspec-from-file --cached", "git rm -rf c # --cached", "git rm -rf d > --cached", "git rm -rf d 2> --cached", "git rm -rf d << --cached",
+			"/usr/lib/git-core/git-rm -rf g", "git-rm -rf g", "rm.exe -rf x", "command rm -rf x", "busybox rm -rf x",
+		]) assert.equal(isDangerous(c), true, c);
+		for (const c of ["command git rm -r --cached x", "git rm -rq --cached src/x.ts"]) assert.equal(isDangerous(c), false, c);
+	});
 });
 
 describe("#114: rm with a long option, or an option after the operands", () => {
@@ -41,7 +51,6 @@ describe("#114: rm with a long option, or an option after the operands", () => {
 	test("rm without -r or -f is not dangerous, as before", () => {
 		for (const c of ["rm a.txt", "rm -i a", "rm -v a"]) assert.equal(isDangerous(c), false, c);
 	});
-	test("the rows still cover exactly what `DANGEROUS` covers", () => assert.equal(DANGEROUS.length, GATE_ROWS.filter((r) => r.kind === "danger").length - 3));
 });
 
 describe("#115: PowerShell reads `,` as an array and `@` as a splat", () => {

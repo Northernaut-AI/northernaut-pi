@@ -14,13 +14,13 @@ Three gaps in the gate's command rules were filed after the open-source review.
 crew keeps a verbatim copy of `gate-rules.ts` and pins the `DANGEROUS` list, so the rows must stay one to one with it.
 
 ## Decision
-- The rm row matches the command word `rm` only: not after `git `, and not inside a longer word such as `--rm`. A path before it (`/bin/rm`) or a `\` (`\rm`) still counts. Its flag may stand anywhere after `rm`, and a long flag counts by its start (`--r`, `--f`), which also covers every abbreviation GNU rm takes.
-- A new row, `danger:git-rm`, matches `git rm` with `-r`, `-f`, `--recursive` or `--force`, unless `--cached` stands before any `--`. Words after `--` are paths, so `git rm -r -- --cached` stays dangerous. It is unlocked, as `danger:rm-rf` is: it deletes only what a checkout brings back (ADR 0008 decision 4.4).
+- The rm row matches the command word `rm` only: not after the whole word `git` (`X=git rm` and `/srv/git rm` are still rm), and not inside a longer word such as `--rm`. A path before it (`/bin/rm`), a `\` (`\rm`) and `rm.exe` still count. Its flag may stand anywhere after `rm`, and a long flag counts by its start (`--r`, `--f`), which also covers every abbreviation GNU rm takes.
+- A new row, `danger:git-rm`, matches `git rm` (and the dashed `git-rm`) with `-r`, `-f`, `--recursive` or `--force`, unless the whole part is a plain untracking: `--cached` before any `--`, every other option one of `-r`, `-f`, `-q`, `-n`, `--quiet`, `--ignore-unmatch`, `--dry-run`, `--sparse`, `--force`, `--recursive`, and every other word a plain path with no `#`, redirect or shell character. Words after `--` are paths, so `git rm -r -- --cached` stays dangerous; so do `--no-cached` (the last one wins), `--end-of-options`, `--pathspec-from-file` (it reads `--cached` as a file name), a comment (`# --cached`) and a redirect (`> --cached`). The review of this change found those six ways past a looser check. It is unlocked, as `danger:rm-rf` is: it deletes only what a checkout brings back (ADR 0008 decision 4.4).
 - In PowerShell (`bash = false`), a command with `,` or `@` outside quotes is not read-only.
 - `GATE_RULES_SCHEMA` stays 6. crew reads the rows from the installed gate (`GATE_ROWS`), and every crew check is "schema N or later", so a new row needs no new schema.
 
 ## Options considered
-- Keep one rm row and add `(?!.*--cached)`: `git rm -rf a; echo --cached` and `git rm -r -- --cached` would pass. Rejected.
+- Keep one rm row and add `(?!.*--cached)`, or exempt any part with a later `--cached` word: `git rm -rf a # --cached`, `git rm -r --cached --no-cached a` and `git rm -r -- --cached` would pass. Rejected for an allow list of words.
 - Parse `rm` and `git rm` words in code, not in a pattern: exact, but crew pins `DANGEROUS` as patterns, and `isDangerous` must stay a list of patterns.
 - In PowerShell, refuse only `, ` (with a space) and `@` at the start of a word: PowerShell 7 and every cmdlet also read `a,b` as an array, so it fails open. Rejected.
 - Do nothing: crew jobs stay stuck on `git rm --cached`, long rm flags skip the danger rows, and a PowerShell `,` runs a program as a read.

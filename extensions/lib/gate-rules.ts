@@ -9,9 +9,23 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
+/** The command word `rm` (`/bin/rm`, `\rm`, `rm.exe`; not `git rm`, `--rm` or `x.rm`) with `-r` or `-f`, or a long flag that starts `--r` or `--f`, anywhere after it (#112, #114). `git` counts only as a whole word: `X=git rm` is rm. */
+const RM_PATTERN = /(?<![\w.-]|(?:^|[\s;&|(])git\s+)rm(\.exe)?\s+(.*\s)?(-[a-z]*[rf]|--[rf])/i;
+/** One plain word of a `git rm` that only untracks: a known safe option or a path with no comment, redirect or shell character. */
+const GIT_RM_WORD = String.raw`(?:-[rfqn]+|--(?:cached|quiet|ignore-unmatch|dry-run|sparse|force|recursive)|[^- \t\n#<>;&|()$\`'"\\][^ \t\n#<>;&|()$\`'"\\]*)`;
+/**
+ * `git rm` (or `git-rm`) with `-r`, `-f` or a long `--r`/`--f` flag, unless the whole part is a plain untracking: `--cached` before any `--`,
+ * and every other word a safe option or a plain path. Anything else (`--no-cached`, `--end-of-options`, `--pathspec-from-file`, a `#` or a
+ * redirect) keeps it dangerous (#112, ADR 0011).
+ */
+const GIT_RM_PATTERN = new RegExp(
+	String.raw`\bgit(?:[ \t]+|-)rm(?![ \t]+(?:${GIT_RM_WORD}[ \t]+)*?--cached(?:[ \t]+${GIT_RM_WORD})*(?:[ \t]+--(?:[ \t]+[^ \t\n#<>;&|()$\`'"\\]+)*)?[ \t]*(?:\n|$))[ \t]+(.*[ \t])?(-[a-z]*[rf]|--[rf])`,
+	"i",
+);
+
 export const DANGEROUS: RegExp[] = [
-	/(?<![\w.-]|\bgit\s+)rm\s+(.*\s)?(-[a-z]*[rf]|--[rf])/i,
-	/\bgit\s+rm(?!(?:[ \t]+(?!--(?:[ \t\n]|$))[^ \t\n]+)*?[ \t]+--cached(?:[ \t\n]|$))[ \t]+(.*[ \t])?(-[a-z]*[rf]|--[rf])/i,
+	RM_PATTERN,
+	GIT_RM_PATTERN,
 	/\bfind\b.*\s-(delete|exec(dir)?\s)/i,
 	/\b(shred|wipefs|mkfs)\b|\bdd\s+if=/i,
 	/\bxargs\b.*\brm\b/i,
@@ -4925,8 +4939,8 @@ export interface GateRow {
  */
 const DANGER_ROWS: (GateRow & { pattern: RegExp })[] = (
 	[
-		["rm-rf", false, /(?<![\w.-]|\bgit\s+)rm\s+(.*\s)?(-[a-z]*[rf]|--[rf])/i, "rm -r or rm -f deletes files and folders"],
-		["git-rm", false, /\bgit\s+rm(?!(?:[ \t]+(?!--(?:[ \t\n]|$))[^ \t\n]+)*?[ \t]+--cached(?:[ \t\n]|$))[ \t]+(.*[ \t])?(-[a-z]*[rf]|--[rf])/i, "git rm -r or -f deletes files and folders (not with --cached)"],
+		["rm-rf", false, RM_PATTERN, "rm -r or rm -f deletes files and folders"],
+		["git-rm", false, GIT_RM_PATTERN, "git rm -r or -f deletes files and folders (not with --cached)"],
 		["find-delete", false, /\bfind\b.*\s-delete/i, "find -delete deletes every match"],
 		["find-exec", true, /\bfind\b.*\s-exec(dir)?\s/i, "find -exec runs a program on every match"],
 		["disk-wipe", true, /\b(shred|wipefs|mkfs)\b|\bdd\s+if=/i, "wipes or formats a disk or a file"],
