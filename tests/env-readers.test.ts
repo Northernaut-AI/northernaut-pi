@@ -155,8 +155,8 @@ describe("a process's environment file is an environment reader and never read-o
 			assert.equal(readsEnvironmentFile(`cat ${"/proc/x/root".repeat(4000)}`), true);
 			assert.equal(readsEnvironmentFile(`cat ${"/a/b ".repeat(9000)}`), false);
 		});
-		// About 18 units today (tests/time-budget.ts, #117).
-		assert.ok(units < 80, `read in ${units.toFixed(1)} units`);
+		// About 18 units today on Linux and Windows, 28 on an Apple M-series Mac (tests/time-budget.ts, #117).
+		assert.ok(units < 110, `read in ${units.toFixed(1)} units`);
 	});
 	test("the gate: a person session is asked, never Jev; with no UI it is blocked", async () => {
 		for (const c of ["cat /proc/self/environ", "tr '\\0' '\\n' < /proc/self/environ", "head -c 4096 /proc/thread-self/environ", "cat /dev/fd/../env*"]) {

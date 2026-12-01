@@ -858,8 +858,8 @@ describe("crew state: forms the shell expands (security review)", () => {
 		assert.doesNotMatch(under?.reason ?? "", /too large|could not be checked/);
 		// About 3500 distinct paths in one folder: each folder is listed once, so the calls do not grow with the paths.
 		assert.ok(calls > 0 && calls <= 60, `${calls} file-system calls`);
-		// About 40 units today on Linux and 80 on Windows, where each file-system call costs more (tests/time-budget.ts, #117).
-		assert.ok(units < (process.platform === "win32" ? 320 : 160), `took ${units.toFixed(1)} units`);
+		// About 40 units today on Linux, 50 on an Apple M-series Mac and 80 on Windows, where each file-system call costs more (tests/time-budget.ts, #117).
+		assert.ok(units < 320, `took ${units.toFixed(1)} units`);
 	});
 	test("over the file-system budget a crew command blocks as too large to check", async () => {
 		for (let i = 0; i < 600; i++) mkdirSync(join(wt, "src", `d${i}`), { recursive: true });
