@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { DEFAULT_TIER2, RealPaths, crewTier2Extra,expandBraces, globMatcher, inCrewState, globMayExpandToOption, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 import { sh } from "./sh.ts";
-import { timeInUnits } from "./time-budget.ts";
+import { performance } from "node:perf_hooks";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -484,21 +484,30 @@ describe("globMatcher: linear time, same meaning", () => {
 		assert.ok(m("a[1].txt", "a[1].txt") && !m("a[1].txt", "a1.txt"));
 		assert.ok(globMatcher("a[!0-9]", true).test("ab") && !globMatcher("a[!0-9]", true).test("a1"));
 	});
-	test("M2: **a x10 + b runs in linear time", async () => {
-		// Best of 3, in units of this machine's speed (tests/time-budget.ts, #117; about 1 today on Linux, 2 on an Apple M-series Mac): a backtracking blow-up is exponential and misses the
-		// limit in every run, a loaded machine only in some.
-		const took: number[] = [];
-		for (let i = 0; i < 3; i++) {
-			// 10 rounds, so the call takes about as long as one unit and a slice of the scheduler weighs the same on both.
-			const { units } = await timeInUnits(() => {
-				for (let r = 0; r < 10; r++) {
-					assert.equal(globMatcher(`${"**a".repeat(10)}b`).test("a".repeat(5000)), false);
-					assert.equal(globMatcher(`${"*a".repeat(30)}b`, true).test("a".repeat(255)), false);
-				}
-			}, "loop");
-			took.push(units);
+	test("M2: **a x10 + b runs in linear time", () => {
+		// A growth check, not a limit in ms (#117): the same calls on a text 4 times longer, in the same process and under the same load, take
+		// about 4 times as long when the matcher is linear (16 times when quadratic; a backtracking blow-up never ends). Best of 5 for each
+		// size, the sizes taken in turn, so a slice of the scheduler lands on both alike. A loaded or slow machine changes both sides, an
+		// Apple M-series chip too.
+		const a = globMatcher(`${"**a".repeat(10)}b`);
+		const b = globMatcher(`${"*a".repeat(30)}b`, true);
+		const time = (n: number) => {
+			const start = performance.now();
+			for (let r = 0; r < 20; r++) {
+				assert.equal(a.test("a".repeat(n * 20)), false);
+				assert.equal(b.test("a".repeat(n)), false);
+			}
+			return performance.now() - start;
+		};
+		time(255); // warm up
+		const small: number[] = [];
+		const large: number[] = [];
+		for (let i = 0; i < 5; i++) {
+			small.push(time(64));
+			large.push(time(255));
 		}
-		assert.ok(Math.min(...took) < 8, `took ${took.map((u) => u.toFixed(2)).join(", ")} units`);
+		const growth = Math.min(...large) / Math.min(...small);
+		assert.ok(growth < 10, `4 times the text took ${growth.toFixed(1)} times as long (${Math.min(...small).toFixed(1)} ms, ${Math.min(...large).toFixed(1)} ms)`);
 	});
 
 	test("merged ** keeps the meaning and is fast", () => {
