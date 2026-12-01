@@ -2,7 +2,8 @@
   "name": "northernaut-pi",
   "version": "0.4.0",
   "private": true,
-  "description": "Shared Pi skills, prompt templates and extensions for all Northernaut projects",
+  "description": "Permission gate, model router, skills and prompt templates for the Pi coding agent",
+  "license": "Apache-2.0",
   "keywords": [
     "pi-package"
   ],
