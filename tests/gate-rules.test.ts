@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { DEFAULT_TIER2, RealPaths, crewTier2Extra,expandBraces, globMatcher, inCrewState, globMayExpandToOption, isDangerous, isReadOnly, isTier2Path, outsidePathsInCommand, parseTier2Globs, tier2Globs, tier2PathsInCommand, touchesCrewState } from "../extensions/lib/gate-rules.ts";
 import { sh } from "./sh.ts";
+import { timeInUnits } from "./time-budget.ts";
 
 describe("isDangerous", () => {
 	for (const cmd of [
@@ -483,16 +484,21 @@ describe("globMatcher: linear time, same meaning", () => {
 		assert.ok(m("a[1].txt", "a[1].txt") && !m("a[1].txt", "a1.txt"));
 		assert.ok(globMatcher("a[!0-9]", true).test("ab") && !globMatcher("a[!0-9]", true).test("a1"));
 	});
-	test("M2: **a x10 + b runs under 50 ms", () => {
-		// Best of 3 against the same bound: a backtracking blow-up is exponential and misses 50 ms in every run, a loaded machine only in some.
+	test("M2: **a x10 + b runs in linear time", async () => {
+		// Best of 3, in units of this machine's speed (tests/time-budget.ts, #117; about 1 today): a backtracking blow-up is exponential and misses the
+		// limit in every run, a loaded machine only in some.
 		const took: number[] = [];
 		for (let i = 0; i < 3; i++) {
-			const start = Date.now();
-			assert.equal(globMatcher(`${"**a".repeat(10)}b`).test("a".repeat(5000)), false);
-			assert.equal(globMatcher(`${"*a".repeat(30)}b`, true).test("a".repeat(255)), false);
-			took.push(Date.now() - start);
+			// 10 rounds, so the call takes about as long as one unit and a slice of the scheduler weighs the same on both.
+			const { units } = await timeInUnits(() => {
+				for (let r = 0; r < 10; r++) {
+					assert.equal(globMatcher(`${"**a".repeat(10)}b`).test("a".repeat(5000)), false);
+					assert.equal(globMatcher(`${"*a".repeat(30)}b`, true).test("a".repeat(255)), false);
+				}
+			});
+			took.push(units);
 		}
-		assert.ok(Math.min(...took) < 50, `took ${took.join(", ")} ms`);
+		assert.ok(Math.min(...took) < 4, `took ${took.map((u) => u.toFixed(2)).join(", ")} units`);
 	});
 
 	test("merged ** keeps the meaning and is fast", () => {

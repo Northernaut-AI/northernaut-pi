@@ -451,7 +451,9 @@ describe("per-entry pins (decision 1): a planted repo file makes a listed tool d
 		}
 		assert.deepEqual(readdirSync(pin, { recursive: true }).map(String).sort(), planted, "no tool made or removed a file");
 	});
-	test("docker: `docker info` runs the plugin files of its config folder, so DOCKER_CONFIG unlists docker; with it unset docker reads ~/.docker only, never the project", (t) => {
+	// Without Docker this pin cannot run: it skips, unless NPI_DOCKER_REQUIRED=1 (the Linux CI job) makes the missing tool a failure (#116).
+	const noDocker = process.env.NPI_DOCKER_REQUIRED !== "1" && spawnSync("docker", ["version"], { timeout: 30_000 }).error !== undefined;
+	test("docker: `docker info` runs the plugin files of its config folder, so DOCKER_CONFIG unlists docker; with it unset docker reads ~/.docker only, never the project", { skip: noDocker && "no docker" }, (t) => {
 		const [config, dhome, dproj] = ["pin-docker-config", "pin-docker-home", "pin-docker-proj"].map((d) => join(root, d));
 		const plugin = (folder: string, name: string) => {
 			mkdirSync(join(folder, "cli-plugins"), { recursive: true });

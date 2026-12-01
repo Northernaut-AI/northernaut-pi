@@ -74,8 +74,10 @@ describe("crew#389: a plain rm inside crew's job worktree runs", () => {
 			assert.deepEqual([verdict(c).verdict, verdict(c).rule], ["allow", "worktree-delete"], c);
 		}
 		assert.ok(GATE_ROWS.some((r) => r.id === "worktree-delete" && r.locked && r.kind === "repo"));
-		// The long options pass this check, but `isDangerous` does not match them, so the command never reaches it: it goes to Jev as before.
+		// The long options pass this check, and `isDangerous` matches them since #114, so they run here as the short ones do.
 		assert.equal(deletes("rm --recursive --force build"), true);
+		assert.deepEqual([verdict("rm --recursive --force build").verdict, verdict("rm --recursive --force build").rule], ["allow", "worktree-delete"]);
+		assert.equal(verdict("rm --rec build").rule, "danger:rm-rf", "an abbreviation is not one of the plain options: it stays dangerous");
 	});
 	test(".git, a credential file, a Tier 2 path, the worktree itself or anything outside stays dangerous", () => {
 		for (const c of ["rm -rf .git", "rm -rf .git-real/../.git", "rm -r cfg", "rm cfg/.env", "rm -r pkg", "rm -rf .", "rm -rf ..", "rm -rf /", `rm -rf ${outside}`, "rm -rf ../plain", "rm -rf build/", "rm -rf *", "rm -rf ~/x", "rm -rf $HOME", "rm -rf 'build'", "rm -rf build && ls", "rm -rf build; rm -rf ..", "rm -rf --no-preserve-root build", "rm -ri build", "rm -rf -d build", "rm -rf .env.example", "rm -rf"]) {

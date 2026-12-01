@@ -84,11 +84,11 @@ describe("GATE_ROWS", () => {
 	});
 	test("`locked` is false exactly for the checkout-only rows of ADR 0008 decision 4.4 (ruling 2)", () => {
 		const open = GATE_ROWS.filter((r) => !r.locked && r.kind !== "list").map((r) => r.id).sort(); // the allow-list rows: tests/gate-allow-list.test.ts
-		assert.deepEqual(open, ["danger:find-delete", "danger:git-branch-d", "danger:git-checkout-dot", "danger:git-clean", "danger:git-reset-hard", "danger:git-restore", "danger:git-stash-drop", "danger:remove-item", "danger:rm-rf", "danger:rmdir-s", "danger:xargs-rm"].sort());
+		assert.deepEqual(open, ["danger:find-delete", "danger:git-branch-d", "danger:git-checkout-dot", "danger:git-clean", "danger:git-reset-hard", "danger:git-restore", "danger:git-rm", "danger:git-stash-drop", "danger:remove-item", "danger:rm-rf", "danger:rmdir-s", "danger:xargs-rm"].sort());
 	});
 	// One command per dangerous row, run as a person so the outbound step does not take the push rows.
 	const samples: Record<string, string> = {
-		"danger:rm-rf": "rm -rf dist", "danger:find-delete": "find . -name x -delete", "danger:find-exec": "find . -exec ls {} ;", "danger:disk-wipe": "shred x",
+		"danger:rm-rf": "rm -rf dist", "danger:git-rm": "git rm -r dist", "danger:find-delete": "find . -name x -delete", "danger:find-exec": "find . -exec ls {} ;", "danger:disk-wipe": "shred x",
 		"danger:xargs-rm": "ls | xargs rm", "danger:rmdir-s": "rmdir /s x", "danger:remove-item": "Remove-Item x", "danger:sudo": "sudo ls", "danger:chmod-777": "chmod 777 x",
 		"danger:push-force": "git push --force", "danger:push-main": "git push origin main", "danger:git-reset-hard": "git reset --hard", "danger:git-clean": "git clean -fd",
 		"danger:git-branch-d": "git branch -D x", "danger:git-checkout-dot": "git checkout .", "danger:git-restore": "git restore x", "danger:git-stash-drop": "git stash drop",
@@ -98,7 +98,7 @@ describe("GATE_ROWS", () => {
 		const dangerRows = GATE_ROWS.filter((r) => r.kind === "danger").map((r) => r.id).sort();
 		assert.deepEqual(Object.keys(samples).sort(), dangerRows);
 		for (const [id, command] of Object.entries(samples)) assert.deepEqual([isDangerous(command), verdict(command, null).rule], [true, id], command);
-		assert.equal(DANGEROUS.length, 19);
+		assert.equal(DANGEROUS.length, 20);
 		for (const command of ["ls", "git status", "git log --oneline", "git stash", "git branch -a", "find . -name x", "echo restore", "npm test"]) {
 			assert.equal(isDangerous(command), false, command);
 			assert.ok(!verdict(command, null).rule.startsWith("danger:"), command);

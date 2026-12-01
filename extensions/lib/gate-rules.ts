@@ -10,7 +10,8 @@ import { basename, delimiter, dirname, isAbsolute, join, parse, posix, relative,
 import { fileURLToPath } from "node:url";
 
 export const DANGEROUS: RegExp[] = [
-	/\brm\s+-[a-z]*[rf]/i,
+	/(?<![\w.-]|\bgit\s+)rm\s+(.*\s)?(-[a-z]*[rf]|--[rf])/i,
+	/\bgit\s+rm(?!(?:[ \t]+(?!--(?:[ \t\n]|$))[^ \t\n]+)*?[ \t]+--cached(?:[ \t\n]|$))[ \t]+(.*[ \t])?(-[a-z]*[rf]|--[rf])/i,
 	/\bfind\b.*\s-(delete|exec(dir)?\s)/i,
 	/\b(shred|wipefs|mkfs)\b|\bdd\s+if=/i,
 	/\bxargs\b.*\brm\b/i,
@@ -97,7 +98,8 @@ const ENV_DRIVE = /(^|[\s(;|&,=])env:|\benvironment::|\b(hkcu|hklm|hkey_current_
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform), crew = false): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command) || (!bash && ENV_DRIVE.test(command.replace(/['"`]/g, ""))) || homeCredentialPaths(command, cwd).length) return false;
 	// sed is read-only for bash only: PowerShell splits `x,-e,1wfile` into more words than the gate reads (crew#338 review).
-	if (!bash) return !SHELL_SYNTAX.test(command) && !/^\s*sed(\s|$)/i.test(command) && isSingleReadOnly(command) && !globMayExpandToOption(cwd, command, fsr) && !readsLinkedEnviron(cwd, command, fsr, crew);
+	// PowerShell reads a bare `,` as an array and `@` as a splat: `rg x a,--pre=prog` gives rg a second word, `--pre=prog` (#115).
+	if (!bash) return !SHELL_SYNTAX.test(command) && !/[,@]/.test(blankQuoted(command)) && !/^\s*sed(\s|$)/i.test(command) && isSingleReadOnly(command) && !globMayExpandToOption(cwd, command, fsr) && !readsLinkedEnviron(cwd, command, fsr, crew);
 	const parts = readOnlyParts(dropHarmless(command));
 	if (!parts) return false;
 	for (const part of parts) {
@@ -4923,7 +4925,8 @@ export interface GateRow {
  */
 const DANGER_ROWS: (GateRow & { pattern: RegExp })[] = (
 	[
-		["rm-rf", false, /\brm\s+-[a-z]*[rf]/i, "rm -r or rm -f deletes files and folders"],
+		["rm-rf", false, /(?<![\w.-]|\bgit\s+)rm\s+(.*\s)?(-[a-z]*[rf]|--[rf])/i, "rm -r or rm -f deletes files and folders"],
+		["git-rm", false, /\bgit\s+rm(?!(?:[ \t]+(?!--(?:[ \t\n]|$))[^ \t\n]+)*?[ \t]+--cached(?:[ \t\n]|$))[ \t]+(.*[ \t])?(-[a-z]*[rf]|--[rf])/i, "git rm -r or -f deletes files and folders (not with --cached)"],
 		["find-delete", false, /\bfind\b.*\s-delete/i, "find -delete deletes every match"],
 		["find-exec", true, /\bfind\b.*\s-exec(dir)?\s/i, "find -exec runs a program on every match"],
 		["disk-wipe", true, /\b(shred|wipefs|mkfs)\b|\bdd\s+if=/i, "wipes or formats a disk or a file"],
