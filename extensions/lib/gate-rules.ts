@@ -9,8 +9,28 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
+/** The command word `rm` (`/bin/rm`, `\rm`, `rm.exe`; not `git rm`, `--rm` or `x.rm`) with `-r` or `-f`, or a long flag that starts `--r` or `--f`, anywhere after it (#112, #114). `git` counts only as a whole word: `X=git rm` is rm. */
+const RM_PATTERN = /(?<![\w.-]|(?:^|[\s;&|(])git\s+)rm(\.exe)?\s+(.*\s)?(-[a-z]*[rf]|--[rf])/i;
+/** A path character: not a space, comment, redirect, shell character, brace or glob (bash would turn `{--no-cached,a}` or `*` into new words). */
+const GIT_RM_PATH = String.raw`[^ \t\n#<>;&|()$\`'"\\{}*?[\]~]`;
+const GIT_RM_SAFE = String.raw`-[rfqn]+|--(?:quiet|ignore-unmatch|dry-run|sparse|force|recursive)|(?!-)${GIT_RM_PATH}+`;
+/** Before `--cached` a word may not be `--cached` itself, so the search does not try every split of a repeated `--cached` (review: quadratic). */
+const GIT_RM_WORD_BEFORE = `(?:${GIT_RM_SAFE})`;
+/** The plain words of a `git rm` that only untracks: `--cached`, a known safe option, or a path. */
+const GIT_RM_WORD = `(?:--cached|${GIT_RM_SAFE})`;
+/**
+ * `git rm` (or `git-rm`) with `-r`, `-f` or a long `--r`/`--f` flag, unless the whole part is a plain untracking: `--cached` before any `--`,
+ * and every other word a safe option or a plain path. Anything else (`--no-cached`, `--end-of-options`, `--pathspec-from-file`, a `#` or a
+ * redirect) keeps it dangerous (#112, ADR 0011).
+ */
+const GIT_RM_PATTERN = new RegExp(
+	String.raw`\bgit(?:[ \t]+|-)rm(?![ \t]+(?:${GIT_RM_WORD_BEFORE}[ \t]+)*--cached(?:[ \t]+${GIT_RM_WORD})*(?:[ \t]+--(?:[ \t]+${GIT_RM_PATH}+)*)?[ \t]*(?:\n|$))[ \t]+(.*[ \t])?(-[a-z]*[rf]|--[rf])`,
+	"i",
+);
+
 export const DANGEROUS: RegExp[] = [
-	/\brm\s+-[a-z]*[rf]/i,
+	RM_PATTERN,
+	GIT_RM_PATTERN,
 	/\bfind\b.*\s-(delete|exec(dir)?\s)/i,
 	/\b(shred|wipefs|mkfs)\b|\bdd\s+if=/i,
 	/\bxargs\b.*\brm\b/i,
@@ -97,7 +117,8 @@ const ENV_DRIVE = /(^|[\s(;|&,=])env:|\benvironment::|\b(hkcu|hklm|hkey_current_
 export function isReadOnly(command: string, cwd?: string, bash = false, platform: NodeJS.Platform = process.platform, fsr = new RealPaths(Infinity, platform), crew = false): boolean {
 	if (NOT_PLAIN.test(command) || readsEnvironmentFile(command) || (!bash && ENV_DRIVE.test(command.replace(/['"`]/g, ""))) || homeCredentialPaths(command, cwd).length) return false;
 	// sed is read-only for bash only: PowerShell splits `x,-e,1wfile` into more words than the gate reads (crew#338 review).
-	if (!bash) return !SHELL_SYNTAX.test(command) && !/^\s*sed(\s|$)/i.test(command) && isSingleReadOnly(command) && !globMayExpandToOption(cwd, command, fsr) && !readsLinkedEnviron(cwd, command, fsr, crew);
+	// PowerShell reads a bare `,` as an array and `@` as a splat: `rg x a,--pre=prog` gives rg a second word, `--pre=prog` (#115).
+	if (!bash) return !SHELL_SYNTAX.test(command) && !/[,@]/.test(blankQuoted(command)) && !/^\s*sed(\s|$)/i.test(command) && isSingleReadOnly(command) && !globMayExpandToOption(cwd, command, fsr) && !readsLinkedEnviron(cwd, command, fsr, crew);
 	const parts = readOnlyParts(dropHarmless(command));
 	if (!parts) return false;
 	for (const part of parts) {
@@ -4923,7 +4944,8 @@ export interface GateRow {
  */
 const DANGER_ROWS: (GateRow & { pattern: RegExp })[] = (
 	[
-		["rm-rf", false, /\brm\s+-[a-z]*[rf]/i, "rm -r or rm -f deletes files and folders"],
+		["rm-rf", false, RM_PATTERN, "rm -r or rm -f deletes files and folders"],
+		["git-rm", false, GIT_RM_PATTERN, "git rm -r or -f deletes files and folders (not with --cached)"],
 		["find-delete", false, /\bfind\b.*\s-delete/i, "find -delete deletes every match"],
 		["find-exec", true, /\bfind\b.*\s-exec(dir)?\s/i, "find -exec runs a program on every match"],
 		["disk-wipe", true, /\b(shred|wipefs|mkfs)\b|\bdd\s+if=/i, "wipes or formats a disk or a file"],

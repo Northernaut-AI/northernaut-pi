@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test, type TestContext } from "node:test";
 import gate from "../extensions/permission-gate.ts";
+import { timeInUnits } from "./time-budget.ts";
 import { MAX_CHECKED_COMMAND, isOutbound, isReadOnly, outsidePathsInCommand, isTier2Path, shellSegments, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 
 const proj = mkdtempSync(join(tmpdir(), "gate-cmd2-"));
@@ -852,13 +853,13 @@ describe("crew state: forms the shell expands (security review)", () => {
 	test("M1: a command over the size limit blocks; one just under it is checked", async () => {
 		const r = await gateIn(env, bash(`echo ${"a".repeat(MAX_CHECKED_COMMAND)}`), c);
 		assert.match(r?.reason ?? "", /crew's own state.*too large to check/);
-		const start = Date.now();
 		const many = `cat ${Array.from({ length: MAX_CHECKED_COMMAND / 14 }, (_, i) => `src/f${i}.ts`).join(" ")}`.slice(0, MAX_CHECKED_COMMAND);
-		const { result: under, calls } = await countFsCalls(() => gateIn(env, bash(many), c));
+		const { result: { result: under, calls }, units } = await timeInUnits(() => countFsCalls(() => gateIn(env, bash(many), c)));
 		assert.doesNotMatch(under?.reason ?? "", /too large|could not be checked/);
 		// About 3500 distinct paths in one folder: each folder is listed once, so the calls do not grow with the paths.
 		assert.ok(calls > 0 && calls <= 60, `${calls} file-system calls`);
-		assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`);
+		// About 40 units today on Linux, 50 on an Apple M-series Mac and 80 on Windows, where each file-system call costs more (tests/time-budget.ts, #117).
+		assert.ok(units < 320, `took ${units.toFixed(1)} units`);
 	});
 	test("over the file-system budget a crew command blocks as too large to check", async () => {
 		for (let i = 0; i < 600; i++) mkdirSync(join(wt, "src", `d${i}`), { recursive: true });

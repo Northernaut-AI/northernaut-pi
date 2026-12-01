@@ -6,6 +6,7 @@ import { after, describe, test } from "node:test";
 import gate from "../extensions/permission-gate.ts";
 import { MAX_READ_CHARS, readsFileOperands, environFileLink, isOutbound, isReadOnly, outsidePathsInCommand, readsEnvironment, readsEnvironmentFile, recursiveEnvironReader, shellWords, tier2PathsInCommand } from "../extensions/lib/gate-rules.ts";
 import { noProcFs } from "./proc.ts";
+import { timeInUnits } from "./time-budget.ts";
 
 /** #41: a command that reads the process environment never reaches Jev. Lists ported from crew tests/jev.test.ts (crew #205). */
 const proj = mkdtempSync(join(tmpdir(), "gate-env-"));
@@ -149,11 +150,13 @@ describe("a process's environment file is an environment reader and never read-o
 		assert.equal(readsEnvironment("cat /proc/cpuinfo"), false);
 		assert.equal(readsEnvironmentFile("cd /proc && ls *"), false, "a cd into /proc, then a glob that cannot be environ");
 	});
-	test("a path with too many parts to follow counts (fails closed), in time", () => {
-		const started = Date.now();
-		assert.equal(readsEnvironmentFile(`cat ${"/proc/x/root".repeat(4000)}`), true);
-		assert.equal(readsEnvironmentFile(`cat ${"/a/b ".repeat(9000)}`), false);
-		assert.ok(Date.now() - started < 2000, "read in time");
+	test("a path with too many parts to follow counts (fails closed), in time", async () => {
+		const { units } = await timeInUnits(() => {
+			assert.equal(readsEnvironmentFile(`cat ${"/proc/x/root".repeat(4000)}`), true);
+			assert.equal(readsEnvironmentFile(`cat ${"/a/b ".repeat(9000)}`), false);
+		});
+		// About 18 units today on Linux and Windows, 28 on an Apple M-series Mac (tests/time-budget.ts, #117).
+		assert.ok(units < 110, `read in ${units.toFixed(1)} units`);
 	});
 	test("the gate: a person session is asked, never Jev; with no UI it is blocked", async () => {
 		for (const c of ["cat /proc/self/environ", "tr '\\0' '\\n' < /proc/self/environ", "head -c 4096 /proc/thread-self/environ", "cat /dev/fd/../env*"]) {
