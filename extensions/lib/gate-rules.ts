@@ -86,9 +86,10 @@ const WORD_ROWS = new Set([RM_PATTERN, GIT_RM_PATTERN]);
 export function isDangerous(command: string): boolean {
 	const forms = dangerForms(command);
 	const words = dangerForms(command, false).slice(1);
-	// shellSegments ends a part at every `(` and `)` (also in `$(…)`, `<(…)`, `$((…))`) and does not read `${…}`, so `-rf` can land in a
-	// part of its own there (`rm <(true) -rf d`): with that syntax the rows read the command as typed too, as before (#120 review).
-	const wordForms = /[()]|\$\{/.test(command) ? [...forms, ...words] : words;
+	// shellSegments ends a part at every `(`, `)` and at a separator inside backticks, and does not read `${…}`, `$'…'` or `{a,b}`, so
+	// `-rf` can land in a part of its own (`rm <(true) -rf d`, ``rm `true;` -rf d``): with any of `(`, `)`, backtick, `$`, `{` or `}` the rows
+	// read the command as typed too, as before (#120 review).
+	const wordForms = /[()`${}]/.test(command) ? [...forms, ...words] : words;
 	return DANGEROUS.some((p) => (WORD_ROWS.has(p) ? wordForms : forms).some((f) => p.test(f)));
 }
 

@@ -81,6 +81,7 @@ describe("#120: the rm rows read bash's words, not the command as typed", () => 
 	});
 	test("review: `(`, `)` and `${…}` split bash's words, so with them the command as typed counts too", () => {
 		// Each of these deletes d in real bash (checked in the review).
-		for (const c of ["rm <(true) -rf d", "rm $(true) -rf d", "rm x$(true) -rf d", "rm >(true) -rf d", "rm $((1>2)) -rf d", "rm ${x:-> -rf} d", "rm ${x:-< -rf} d", "git rm -r --cached --ignore-unmatch x<(true) --no-cached d", "git rm -r --cached --ignore-unmatch x>(true) --no-cached d"]) assert.equal(isDangerous(c), true, c);
+		for (const c of ["rm <(true) -rf d", "rm $(true) -rf d", "rm x$(true) -rf d", "rm >(true) -rf d", "rm $((1>2)) -rf d", "rm ${x:-> -rf} d", "rm ${x:-< -rf} d", "git rm -r --cached --ignore-unmatch x<(true) --no-cached d", "git rm -r --cached --ignore-unmatch x>(true) --no-cached d",
+			"rm `true;` -rf d", "rm `true|true` -rf d", "rm `true&&true` -rf d", "rm `true&` -rf d", "rm x`true;`y -rf d"]) assert.equal(isDangerous(c), true, c);
 	});
 });
