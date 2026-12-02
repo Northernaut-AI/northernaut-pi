@@ -86,7 +86,10 @@ const WORD_ROWS = new Set([RM_PATTERN, GIT_RM_PATTERN]);
 export function isDangerous(command: string): boolean {
 	const forms = dangerForms(command);
 	const words = dangerForms(command, false).slice(1);
-	return DANGEROUS.some((p) => (WORD_ROWS.has(p) ? words : forms).some((f) => p.test(f)));
+	// shellSegments ends a part at every `(` and `)` (also in `$(…)`, `<(…)`, `$((…))`) and does not read `${…}`, so `-rf` can land in a
+	// part of its own there (`rm <(true) -rf d`): with that syntax the rows read the command as typed too, as before (#120 review).
+	const wordForms = /[()]|\$\{/.test(command) ? [...forms, ...words] : words;
+	return DANGEROUS.some((p) => (WORD_ROWS.has(p) ? wordForms : forms).some((f) => p.test(f)));
 }
 
 /** `git branch` and `git remote` are read-only only in their listing forms. */

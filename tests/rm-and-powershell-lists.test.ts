@@ -79,4 +79,8 @@ describe("#120: the rm rows read bash's words, not the command as typed", () => 
 	test("rm and git rm with their own flags stay dangerous in every shape", () => {
 		for (const c of ["ls -l; rm -rf a", "rm -rf a; ls", "rm 'a;b' -rf", "rm -r\\f a", "rm -rf $(echo /)", "(rm -rf a)", "{ rm -rf a; }", "x=1 rm -rf a", "bash -c 'rm -rf a'", "git rm a; git rm -rf b", "git rm -r --cached a; rm -rf b", "rm -rf / \""]) assert.equal(isDangerous(c), true, c);
 	});
+	test("review: `(`, `)` and `${…}` split bash's words, so with them the command as typed counts too", () => {
+		// Each of these deletes d in real bash (checked in the review).
+		for (const c of ["rm <(true) -rf d", "rm $(true) -rf d", "rm x$(true) -rf d", "rm >(true) -rf d", "rm $((1>2)) -rf d", "rm ${x:-> -rf} d", "rm ${x:-< -rf} d", "git rm -r --cached --ignore-unmatch x<(true) --no-cached d", "git rm -r --cached --ignore-unmatch x>(true) --no-cached d"]) assert.equal(isDangerous(c), true, c);
+	});
 });
