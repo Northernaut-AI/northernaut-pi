@@ -13,7 +13,6 @@ const rule = (command: string) => commandVerdict({ tool: "bash", input: { comman
 describe("#112: `git rm --cached` keeps the files, so it is not the rm row", () => {
 	test("git rm -r --cached is not dangerous", () => {
 		for (const c of ["git rm -r --cached -- a b", "git rm -r --cached a", "git rm --cached -rf a", "git  rm -r a --cached"]) assert.equal(isDangerous(c), false, c);
-		assert.equal(isDangerous("git rm -r '--cached' a"), true, "a quoted --cached is read as typed too, so it stays dangerous (fails closed)");
 	});
 	test("git rm that deletes files is its own row", () => {
 		for (const c of ["git rm -r a", "git rm -rf a", "git rm -f a", "git rm --force a", "git rm --recursive a", "git rm -r -- --cached", "git rm -rf a; echo --cached", "git rm -rf a && git rm --cached b"]) {
@@ -70,5 +69,19 @@ describe("#115: PowerShell reads `,` as an array and `@` as a splat", () => {
 		assert.equal(r.status, 0, r.stderr);
 		assert.deepEqual(JSON.parse(r.stdout.trim()), ["a", "--pre=prog"]);
 		assert.equal(isReadOnly("rg x a, --pre=prog", proj, false), false);
+	});
+});
+
+describe("#120: the rm rows read bash's words, not the command as typed", () => {
+	test("a later command's flag or a quoted --cached does not make rm dangerous", () => {
+		for (const c of ["rm a; ls -r", "git rm a; ls -r", "rm a && grep -rn x .", "rm a | sort -r", "git rm -r '--cached' a", 'git rm -r "--cached" a']) assert.equal(isDangerous(c), false, c);
+	});
+	test("rm and git rm with their own flags stay dangerous in every shape", () => {
+		for (const c of ["ls -l; rm -rf a", "rm -rf a; ls", "rm 'a;b' -rf", "rm -r\\f a", "rm -rf $(echo /)", "(rm -rf a)", "{ rm -rf a; }", "x=1 rm -rf a", "bash -c 'rm -rf a'", "git rm a; git rm -rf b", "git rm -r --cached a; rm -rf b", "rm -rf / \""]) assert.equal(isDangerous(c), true, c);
+	});
+	test("review: `(`, `)` and `${…}` split bash's words, so with them the command as typed counts too", () => {
+		// Each of these deletes d in real bash (checked in the review).
+		for (const c of ["rm <(true) -rf d", "rm $(true) -rf d", "rm x$(true) -rf d", "rm >(true) -rf d", "rm $((1>2)) -rf d", "rm ${x:-> -rf} d", "rm ${x:-< -rf} d", "git rm -r --cached --ignore-unmatch x<(true) --no-cached d", "git rm -r --cached --ignore-unmatch x>(true) --no-cached d",
+			"rm `true;` -rf d", "rm `true|true` -rf d", "rm `true&&true` -rf d", "rm `true&` -rf d", "rm x`true;`y -rf d"]) assert.equal(isDangerous(c), true, c);
 	});
 });
