@@ -70,15 +70,23 @@ const READ_ONLY =
 	/^\s*(ls|dir|pwd|cat|type|head|tail|od|hexdump|xxd|sort|jq|echo|printf|which|where|grep|rg|wc|git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)|node\s+--version|npm\s+(ls|--version)|bun\s+--version|pi\s+(--version|list))(\s|$)/;
 
 /** The command as typed, and as bash reads its words (quotes and `\` removed: `s''udo`, `su""do`, `su\do`), one part per line, so a split name still matches (#101); the same for each script it runs (`bash -c "s''udo ls"`). */
-const dangerForms = (command: string) => {
+const dangerForms = (command: string, redirects = true) => {
 	const texts: string[] = [];
 	withNested(shellSegments(command, false), 0, texts);
-	return [command, ...[command, ...texts].map((t) => shellSegments(t).map((w) => w.join(" ")).join("\n;\n"))];
+	return [command, ...[command, ...texts].map((t) => shellSegments(t, redirects).map((w) => w.join(" ")).join("\n;\n"))];
 };
+
+/**
+ * Rows that read several words: tested only on the words bash passes to the program (one part per line, no redirect target), never on
+ * the command as typed, where `.*` crosses `;`, `&&` and `|` (`rm a; ls -r`), quotes hide what bash removes (`git rm -r '--cached' a`),
+ * and a redirect target looks like an option (`git rm -rf d > --cached`) (#120, ADR 0012).
+ */
+const WORD_ROWS = new Set([RM_PATTERN, GIT_RM_PATTERN]);
 
 export function isDangerous(command: string): boolean {
 	const forms = dangerForms(command);
-	return DANGEROUS.some((p) => forms.some((f) => p.test(f)));
+	const words = dangerForms(command, false).slice(1);
+	return DANGEROUS.some((p) => (WORD_ROWS.has(p) ? words : forms).some((f) => p.test(f)));
 }
 
 /** `git branch` and `git remote` are read-only only in their listing forms. */
