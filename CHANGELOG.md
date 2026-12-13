@@ -91,6 +91,7 @@ All notable changes. Newest first. Versions follow SemVer.
 - `northernaut/auto` rates every new user message, not only the first, and only ever moves up a level. Once Jev calls a message risky, the session thinks at least at `high` (ADR 0006, #37).
 
 ### Fixed
+- Release workflow: when the release already exists (made in the web page, which also makes the tag), the workflow fills in its notes instead of failing.
 - On Windows, an outside block or ask row with no drive now also covers UNC paths (`\\srv\share\x`), and works when Pi runs from a share; UNC paths compare in one case with `/` (#124, ADR 0013).
 - Permission gate (#123, ADR 0013; `Tier 2: extensions/**`): on Windows, an outside `block` or `ask` row with no drive (`/`, `/*`) covers that path on every drive; before, it covered only the drive of Pi's folder, and an `allow` row on another drive won.
 - Permission gate (#120, ADR 0012; `Tier 2: extensions/**`): the `danger:rm-rf` and `danger:git-rm` rows read only the words bash passes to the program, so a later command's flag (`rm a; ls -r`) and a quoted `--cached` no longer ask, and a redirect target (`git rm -rf d > --cached`) is not read as git's option. A command with `(`, `)`, a backtick, `$`, `{` or `}` is still read as typed too, since crew's word split is not bash's there.
