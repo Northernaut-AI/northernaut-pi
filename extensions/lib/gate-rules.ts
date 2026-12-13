@@ -5763,7 +5763,12 @@ function liveOutsideRows(rows: OutsideRow[], env: Readonly<Record<string, string
 		const real = flatPath(star && /[\\/]$/.test(stem) && !dir.endsWith(sep) ? dir + sep : dir);
 		// Only an allow row is dropped (the parser already refuses one that reaches there, so this is a link now): a block or ask row on any path stays, and wins.
 		if (row.do === "allow" && rowReachesProtected(real, star, prot)) return [];
-		return [{ row, covers: (p: string) => (star ? flatPath(p).startsWith(real) : underPath(flatPath(p), real)) }];
+		// On Windows `resolve("/x")` gives the drive of Pi's folder, so a block or ask row on `/` missed a path on another drive. Such a row
+		// (one with no drive) covers that path on every drive; an allow row keeps its one drive, so no row reaches wider than before (#123).
+		const anyDrive = process.platform === "win32" && row.do !== "allow" && /^[\\/](?![\\/])/.test(stem); // not a UNC path (`//srv/sh`)
+		const drop = (x: string) => (anyDrive ? x.replace(/^[A-Za-z]:/, "") : x);
+		const top = drop(real);
+		return [{ row, covers: (p: string) => (star ? drop(flatPath(p)).startsWith(top) : underPath(drop(flatPath(p)), top)) }];
 	});
 }
 
