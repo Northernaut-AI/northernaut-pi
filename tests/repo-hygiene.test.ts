@@ -62,3 +62,12 @@ test("every prompt template names a skill that exists", () => {
 		assert.match(read(`skills/${skill}/SKILL.md`), new RegExp(`^name: ${skill}$`, "m"), `${file}: skills/${skill}/SKILL.md`);
 	}
 });
+
+test("the release workflow installs every peer dependency before its tests, as CI does", () => {
+	// Tests import the peers (sandbox-bash.ts, tool-paths): without them the release job failed on v0.5.0.
+	const peers = Object.keys(JSON.parse(read("package.json")).peerDependencies);
+	const release = read(".github/workflows/release.yml");
+	const install = release.match(/npm install --no-save [^\n]*/)?.[0] ?? "";
+	assert.ok(release.indexOf(install) >= 0 && install && release.indexOf(install) < release.indexOf("npm test"), "release.yml installs the peers before npm test");
+	for (const p of peers) assert.match(install, new RegExp(` ${p.replace("/", "\\/")}@`), p);
+});
