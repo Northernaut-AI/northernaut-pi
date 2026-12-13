@@ -4,9 +4,6 @@ All notable changes. Newest first. Versions follow SemVer.
 
 ## [Unreleased]
 
-### Fixed
-- On Windows, an outside block or ask row with no drive now also covers UNC paths (`\\srv\share\x`), and works when Pi runs from a share; UNC paths compare in one case with `/` (#124, ADR 0013).
-
 ## [0.5.0] - 2026-12-13
 ### Added
 - README rebuilt for new users: a banner, a How the gate decides diagram, a short install and a feature table. The gate rules for crew roles and the sandbox moved to `docs/reference.md`; nothing was removed.
@@ -94,6 +91,7 @@ All notable changes. Newest first. Versions follow SemVer.
 - `northernaut/auto` rates every new user message, not only the first, and only ever moves up a level. Once Jev calls a message risky, the session thinks at least at `high` (ADR 0006, #37).
 
 ### Fixed
+- On Windows, an outside block or ask row with no drive now also covers UNC paths (`\\srv\share\x`), and works when Pi runs from a share; UNC paths compare in one case with `/` (#124, ADR 0013).
 - Permission gate (#123, ADR 0013; `Tier 2: extensions/**`): on Windows, an outside `block` or `ask` row with no drive (`/`, `/*`) covers that path on every drive; before, it covered only the drive of Pi's folder, and an `allow` row on another drive won.
 - Permission gate (#120, ADR 0012; `Tier 2: extensions/**`): the `danger:rm-rf` and `danger:git-rm` rows read only the words bash passes to the program, so a later command's flag (`rm a; ls -r`) and a quoted `--cached` no longer ask, and a redirect target (`git rm -rf d > --cached`) is not read as git's option. A command with `(`, `)`, a backtick, `$`, `{` or `}` is still read as typed too, since crew's word split is not bash's there.
 - Permission gate (#112, #114, #115, ADR 0011; `Tier 2: extensions/**`): `git rm -r --cached` is no longer refused as a delete: the `danger:rm-rf` row matches the command word `rm` only, and a new row `danger:git-rm` refuses `git rm` with `-r`, `-f`, `--recursive` or `--force` unless `--cached` stands before any `--`. `rm --recursive`, `rm --force`, their abbreviations (`--rec`) and a flag after the operands (`rm x -rf`) are dangerous now; in crew's job worktree `rm --recursive --force build` runs with rule `worktree-delete`, as `rm -rf build` does. In PowerShell, a command with `,` or `@` outside quotes is not read-only (an array or a splat: `rg x a, --pre=prog` gave rg a `--pre` program).
