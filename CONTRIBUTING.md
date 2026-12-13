@@ -17,7 +17,7 @@ By contributing, you agree that your contribution is licensed under the [Apache 
 
 1. Branch from `main` (`phase-N-...`, `fix/...`). Direct pushes to `main` are blocked by `.githooks/pre-push`; run `scripts/setup.sh` once.
 2. Plan first (`/plan`), tests first, small commits.
-3. Run `npm test` before pushing. For now, CI runs by hand only (Actions, CI, Run workflow). The ruleset `protect-main` requires the status `test` on the PR head, up to date with `main`; it is posted (`gh api repos/Northernaut-AI/northernaut-pi/statuses/<sha> -f state=success -f context=test -f description="..."`) only after the local gate passed on that exact commit: Linux `npx tsc -p tsconfig.json` and `npm test` with `NPI_E2E_PI` (Pi as pinned in `ci.yml`) and `CREW_E2E_REQUIRED=1`, and `npm test` on Windows. The description names the counts. To bring the PR run back, add `pull_request:` to `ci.yml`.
+3. Run `npm test` before pushing. CI runs on every pull request (a first-time contributor's run waits for a maintainer's approval). The ruleset `protect-main` requires the status `test` on the PR head, up to date with `main`; the CI job `test` gives it (Linux, typecheck and `npm test` with the end-to-end tests on the pinned Pi). Maintainers also run `npm test` on Windows before a merge.
 4. Open a PR. A different model reviews it (`/review`); a maintainer approves. Tier 2 paths (`risk-map.yml`) always need that human approval.
 5. Squash-merge. Record significant decisions as ADRs (`/skill:doc-adr`).
 

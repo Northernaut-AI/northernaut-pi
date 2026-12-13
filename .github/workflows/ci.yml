@@ -1,7 +1,8 @@
 name: CI
-# Manual only (Actions > CI > Run workflow): the required status `test` is the owner's local run (Linux with the end-to-end tests
-# required, and Windows), posted on the PR head (CONTRIBUTING, "The local gate"). Adding `pull_request:` back brings the PR run.
+# On every pull request, and by hand (the repo is public, so GitHub-hosted minutes are free). The `test` job gives the status `test` that the
+# ruleset `protect-main` requires on the PR head.
 on:
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
