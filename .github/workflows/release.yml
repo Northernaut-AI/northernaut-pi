@@ -30,4 +30,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           notes="$(node scripts/release-notes.mjs "${TAG#v}")"
-          gh release create "$TAG" --title "$TAG" --notes "$notes"
+          # A release made in the web page made the tag itself: fill in its notes instead of failing.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes "$notes"
+          else
+            gh release create "$TAG" --title "$TAG" --notes "$notes"
+          fi
