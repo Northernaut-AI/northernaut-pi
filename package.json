@@ -1,6 +1,6 @@
 {
   "name": "northernaut-pi",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Permission gate, model router, skills and prompt templates for the Pi coding agent",
   "license": "Apache-2.0",
