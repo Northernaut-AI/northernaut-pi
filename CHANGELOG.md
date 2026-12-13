@@ -4,6 +4,9 @@ All notable changes. Newest first. Versions follow SemVer.
 
 ## [Unreleased]
 
+### Fixed
+- Release workflow: installs the peer dependencies before `npm test`, as CI does; the v0.5.0 release job failed on 4 tests that import them. A test keeps the two in step.
+
 ## [0.5.0] - 2026-12-13
 ### Added
 - README rebuilt for new users: a banner, a How the gate decides diagram, a short install and a feature table. The gate rules for crew roles and the sandbox moved to `docs/reference.md`; nothing was removed.
