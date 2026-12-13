@@ -4,6 +4,9 @@ All notable changes. Newest first. Versions follow SemVer.
 
 ## [Unreleased]
 
+### Fixed
+- On Windows, an outside block or ask row with no drive now also covers UNC paths (`\\srv\share\x`), and works when Pi runs from a share; UNC paths compare in one case with `/` (#124, ADR 0013).
+
 ## [0.5.0] - 2026-12-13
 ### Added
 - README rebuilt for new users: a banner, a How the gate decides diagram, a short install and a feature table. The gate rules for crew roles and the sandbox moved to `docs/reference.md`; nothing was removed.

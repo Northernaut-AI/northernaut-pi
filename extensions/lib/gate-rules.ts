@@ -5327,8 +5327,10 @@ const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 const CMD_OPERATORS = /[;&|<>$`(){}\\\r\n]/;
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** A path for comparison: a Windows drive path in one case with `/`, any other as it is. */
-const flatPath = (p: string) => (/^[A-Za-z]:/.test(p) ? p.replace(/\\/g, "/").toLowerCase() : p);
+/** A path for comparison: a Windows drive or UNC path (`\\srv\sh`) in one case with `/`, any other as it is. */
+const flatPath = (p: string) => (/^[A-Za-z]:|^\\\\[^\\]/.test(p) ? p.replace(/\\/g, "/").toLowerCase() : p);
+/** The root of a flattened Windows path: a drive, or a UNC share (`//srv/sh`). */
+const WIN_ROOT = /^(?:[a-z]:|\/\/[^/]+\/[^/]+)/;
 const underPath = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 const ancestorsOf = (p: string): string[] => {
 	const out = [p];
@@ -5763,13 +5765,20 @@ function liveOutsideRows(rows: OutsideRow[], env: Readonly<Record<string, string
 		const real = flatPath(star && /[\\/]$/.test(stem) && !dir.endsWith(sep) ? dir + sep : dir);
 		// Only an allow row is dropped (the parser already refuses one that reaches there, so this is a link now): a block or ask row on any path stays, and wins.
 		if (row.do === "allow" && rowReachesProtected(real, star, prot)) return [];
-		// On Windows `resolve("/x")` gives the drive of Pi's folder, so a block or ask row on `/` missed a path on another drive. Such a row
-		// (one with no drive) covers that path on every drive; an allow row keeps its one drive, so no row reaches wider than before (#123).
-		const anyDrive = process.platform === "win32" && row.do !== "allow" && /^[\\/](?![\\/])/.test(stem); // not a UNC path (`//srv/sh`)
-		const drop = (x: string) => (anyDrive ? x.replace(/^[A-Za-z]:/, "") : x);
-		const top = drop(real);
-		return [{ row, covers: (p: string) => (star ? drop(flatPath(p)).startsWith(top) : underPath(drop(flatPath(p)), top)) }];
+		return [{ row, covers: outsideCovers(row, real, process.platform === "win32") }];
 	});
+}
+
+/**
+ * The test of one outside row that resolves (through links) to `real`. On Windows `resolve("/x")` gives the root of Pi's folder (a drive
+ * or a UNC share), so a block or ask row with no root covers its path under every root; an allow row keeps its one root (#123, #124).
+ */
+export function outsideCovers(row: OutsideRow, real: string, win: boolean): (p: string) => boolean {
+	const star = row.path.endsWith("*");
+	const anyRoot = win && row.do !== "allow" && /^[\\/](?![\\/])/.test(star ? row.path.slice(0, -1) : row.path);
+	const drop = (x: string) => (anyRoot ? x.replace(WIN_ROOT, "") || "/" : x);
+	const top = drop(flatPath(real));
+	return (p) => (star ? drop(flatPath(p)).startsWith(top) : underPath(drop(flatPath(p)), top));
 }
 
 /** The ids of the outside rows that are dead at the gate (`liveOutsideRows`), for the gate marker's `rowsIgnored` (#101); when they cannot be resolved, every allow row. */
